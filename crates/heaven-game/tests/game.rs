@@ -854,3 +854,193 @@ fn whoever_comes_back_finds_his_last_game() {
     assert!(menu.is_new(), "he came into the next scene");
     std::fs::remove_dir_all(&home).ok();
 }
+
+/// Something that he only sits on in a game that was kept that way, and that nobody can move or leave.
+#[derive(Clone, Default)]
+struct Sledge(Arc<Mutex<Option<Vec3>>>);
+
+impl Ride for Sledge {
+    fn begins(&mut self, _: &str, _: Option<&Value>, _: Spots) -> Result<()> {
+        Ok(())
+    }
+    fn tick(&mut self, _: &Held, _: Vec3, _: Vec3, _: f32, _: Spots) -> Vec<String> {
+        Vec::new()
+    }
+    fn prompt(&self, _: Vec3) -> Option<String> {
+        None
+    }
+    fn uses(&mut self) {}
+    fn view(&self) -> Option<heaven_asset::Camera> {
+        None
+    }
+    fn stands(&self) -> Option<Lies> {
+        self.0.lock().unwrap().map(|at| Lies::new(at, 0.0))
+    }
+    fn drawn(&self) -> Drawn {
+        Drawn::default()
+    }
+    fn hums(&self) -> Vec<Hums> {
+        Vec::new()
+    }
+    fn save(&self) -> Value {
+        json!(self.0.lock().unwrap().map(|it| it.to_array()))
+    }
+    fn load(&mut self, from: &Value) -> Result<()> {
+        *self.0.lock().unwrap() = serde_json::from_value::<Option<[f32; 3]>>(from.clone())?.map(Vec3::from);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_game_from_a_moment_that_is_gone_begins_its_scene_with_what_he_carries_and_nothing_else() {
+    let (folder, mut game, _) = game("gone").unwrap();
+    let cue = json!({"take": 1, "loop": 2, "waits": {"at": "door"}, "vehicle": {"name": "Sledge"}});
+    let staging = json!({"starts": {"after": "First"}, "player": {"at": "start"}, "cues": {"she_waits": cue}});
+    folder.write("BuildData/Story/Second/montage.json", staging.to_string());
+    let plan = folder.plan("Second", &[("she_waits", "Cue", 3, Some(30), -1), ("second_a", "Line", 1, None, 0)], json!([]));
+    let mut now = 0.0;
+    let begins = |game: &mut Game, story: Story, now: f64| {
+        game.forgets();
+        game.enter("Second", story, now).unwrap();
+        let sledge = Sledge::default();
+        game.ride = Some(Box::new(sledge.clone()));
+        game.takes_up("Second", Some(Box::new(Pockets(vec!["a match".into()]))));
+        sledge
+    };
+    // He sits on it far from the door when the scene is over, and that is the last one.
+    let sledge = begins(&mut game, Story::default(), now);
+    game.roam.as_mut().unwrap().put(Lies::new([0.0, 3.0, 0.0].into(), 0.0));
+    go(&mut game, &plan, &mut now, 1.2);
+    let middle = game.save();
+    go(&mut game, &plan, &mut now, 1.0);
+    assert!(game.play.is_over() && game.next().is_none());
+    *sledge.0.lock().unwrap() = Some(Vec3::new(4.0, -4.0, 0.0));
+    go(&mut game, &plan, &mut now, 0.1);
+    let after = game.save();
+    assert!(after.story.now.is_none() && !after.ride.is_null() && after.mark.is_some());
+    // The same from a cue that has another name since, at which he was where it waited for him.
+    let mut renamed = heaven_game::saves::Saved { story: Story { now: middle.story.now.clone(), ..Story::default() }, came: true, ..after.clone() };
+    renamed.story.now.as_mut().unwrap().at = "she_hides".into();
+    for (what, kept) in [("after the end", after), ("a cue with another name", renamed)] {
+        // As it stands on a disk since before this was repaired.
+        let kept: heaven_game::saves::Saved = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+        let sledge = begins(&mut game, kept.story.clone(), now);
+        game.stands_again(&kept);
+        go(&mut game, &plan, &mut now, 4.0);
+        assert_eq!(sledge.stands(), None, "{what}: he is not on what he drove then");
+        let feet = game.roam.as_ref().unwrap().walker.feet;
+        assert!(feet.length() < 0.2, "{what}: he stands at {feet} and not where the scene begins");
+        assert_eq!(game.play.story.now.as_ref().unwrap().at, "she_waits", "{what}: nobody was at the door yet");
+        assert_eq!(game.save().hands[0], json!("a match"), "{what}: what he has with him stays");
+        assert_eq!(game.save().hands[2], json!("Second"), "{what}: and what he did with it in this scene begins again");
+        game.roam.as_mut().unwrap().put(Lies::new([0.0, 3.0, 0.0].into(), 0.0));
+        go(&mut game, &plan, &mut now, 2.0);
+        assert!(game.play.is_over(), "{what}: and the scene can be finished");
+    }
+}
+
+/// The second scene, with these words under `waits` in its first cue and a door as `door` says.
+fn waits_so(name: &str, waits: &Value, door: &Value) -> (Folder, Game, Plan) {
+    let (folder, first, _) = game(name).unwrap();
+    folder.write(
+        "BuildData/Places/Box.json",
+        json!({"spots": {"start": {"at": [0, 0, 0]}, "table": {"at": [1, 1, 0]}, "door": door}, "boxes": [{"at": [0, 0, -0.1], "size": [40, 40, 0.2]}]})
+            .to_string(),
+    );
+    let staging = json!({"player": {"at": "start"}, "cues": {"she_waits": {"take": 1, "loop": 2, "waits": waits}}});
+    folder.write("BuildData/Story/Second/montage.json", staging.to_string());
+    let plan = folder.plan("Second", &[("she_waits", "Cue", 3, Some(30), -1), ("second_a", "Line", 90, None, 0)], json!([]));
+    let game = Game::new(first.files.clone(), &folder.0.join("home"), Fonts::empty(), "Second", Story::default()).unwrap();
+    (folder, game, plan)
+}
+
+#[test]
+fn a_cue_says_how_near_its_spot_he_has_to_be() {
+    let (small, box_) = (json!({"at": [0, 5, 0]}), json!({"at": [0, 5, 0], "size": [1, 3, 2]}));
+    let cases = [
+        (&small, None, [0.0, 4.2], true),
+        (&small, None, [0.0, 3.5], false),
+        (&small, Some(2.5), [0.0, 2.7], true),
+        (&small, Some(2.5), [2.3, 5.0], true),
+        (&small, Some(2.5), [0.0, 2.3], false),
+        (&small, Some(0.4), [0.0, 4.4], false),
+        // A box of its own stays one, unless the cue says otherwise.
+        (&box_, None, [0.0, 3.7], true),
+        (&box_, None, [0.7, 5.0], false),
+        (&box_, Some(2.0), [1.8, 5.0], true),
+    ];
+    for (index, (door, within, at, there)) in cases.into_iter().enumerate() {
+        let waits = within.map_or(json!({"at": "door"}), |it| json!({"at": "door", "within": it}));
+        for drives in [false, true] {
+            let (_folder, mut game, plan) = waits_so(&format!("within{index}{drives}"), &waits, door);
+            let at = Vec3::new(at[0], at[1], 0.0);
+            if drives {
+                game.ride = Some(Box::new(Raft(Arc::new(Mutex::new((at, Vec::new()))))));
+            } else {
+                game.roam.as_mut().unwrap().put(Lies::new(at, 0.0));
+            }
+            go(&mut game, &plan, &mut 0.0, 2.0);
+            let on = game.play.story.now.as_ref().unwrap().at.clone();
+            assert_eq!(on == "second_a", there, "{waits} at {at}, on something that he drives: {drives}");
+        }
+    }
+}
+
+#[test]
+fn whoever_is_led_goes_as_near_as_the_cue_says() {
+    for (name, within) in [("led_far", Some(3.0)), ("led_near", Some(0.5)), ("led_so", None)] {
+        let waits = within.map_or(json!({"at": "door"}), |it| json!({"at": "door", "within": it}));
+        let (_folder, mut game, plan) = waits_so(name, &waits, &json!({"at": [0, 6, 0]}));
+        let most = within.unwrap_or(1.0);
+        let (mut now, mut goal) = (0.0, 0.0);
+        while game.play.story.now.as_ref().is_some_and(|it| it.at == "she_waits") {
+            now += 1.0 / 30.0;
+            assert!(now < 12.0, "{waits}: he never comes there");
+            let there = around(&plan, game.play.second(&plan));
+            goal = game.waits_at(&there).unwrap().1;
+            game.leads(&plan, None, &there, 1.0 / 30.0);
+            game.until(&plan, now, &there);
+        }
+        let off = game.roam.as_ref().unwrap().walker.feet.distance(Vec3::new(0.0, 6.0, 0.0));
+        // The guide and whoever stands in go some way past the edge, so that he is there for sure.
+        assert!(goal > 0.0 && goal < most && off <= most && off > most - 0.6, "{waits}: he is led to {goal} m, and it went on at {off} m");
+        assert!(game.notes.is_empty(), "{:?}", game.notes);
+    }
+}
+
+#[test]
+fn his_hands_begin_in_a_cue_with_a_vehicle_that_asks_nothing_of_him() {
+    // What stands under `vehicle`, and whether his hands have the cue.
+    let cases = [
+        (json!({"name": "Cart", "parked": "table"}), true),
+        (json!({"name": "Cart", "holds": true}), true),
+        (json!({"name": "Cart", "drives": false, "does": []}), true),
+        (json!({"name": "Cart", "drives": true}), false),
+        (json!({"name": "Cart", "does": [{"get_on": "left"}]}), false),
+        (json!({"name": "Cart", "looks_at": "mirror"}), false),
+        (json!({"name": "Cart", "goes_on": {"event": "Starts"}}), false),
+    ];
+    for (index, (asks, begins)) in cases.into_iter().enumerate() {
+        for cue in ["she_waits", "he_lights"] {
+            let (folder, mut game, _) = game(&format!("asks_nothing{index}{cue}")).unwrap();
+            // He is where the first one waits for him, so that only his hands or the vehicle can hold it.
+            let cues = if cue == "she_waits" { json!({"take": 1, "vehicle": asks, "waits": {"at": "start"}}) } else { json!({"take": 1, "vehicle": asks}) };
+            let staging = json!({"starts": {"after": "First"}, "player": {"at": "start"}, "cues": {cue: cues}});
+            folder.write("BuildData/Story/Second/montage.json", staging.to_string());
+            let beats = [("she_waits", "Cue", 2, None, -1), ("he_lights", "Cue", 2, None, 0), ("second_a", "Line", 90, None, 1)];
+            let plan = folder.plan("Second", &beats, json!([]));
+            let (starts, done) = (Arc::new(AtomicBool::new(true)), Arc::<AtomicBool>::default());
+            game.enter("Second", Story::default(), 0.0).unwrap();
+            game.ride = Some(Box::new(Cart(starts)));
+            game.handles = Some(Box::new(Buckle(cue, done.clone())));
+            let mut now = 0.0;
+            go(&mut game, &plan, &mut now, 6.0);
+            // He has not done it yet. So the scene waits for his hands, or never heard of them.
+            let waits = if cue == "he_lights" { game.play.held(&plan).is_some() } else { game.play.there == f64::INFINITY };
+            assert_eq!(waits, begins, "{asks} in {cue}");
+            done.store(true, Relaxed);
+            go(&mut game, &plan, &mut now, 5.0);
+            assert!(!game.play.is_over() && game.play.held(&plan).is_none() && game.play.second(&plan) > 4.0, "{asks} in {cue} goes on");
+        }
+    }
+}

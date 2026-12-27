@@ -12,6 +12,7 @@ use glam::{Affine3A, Vec2, Vec3, Vec3Swizzles, vec2};
 use heaven_asset::{Camera, Eyes, Fonts, Rect, Stroke, live, seen::Seen};
 use heaven_scene::{
     Around, Atlas, Lies, Store,
+    atlas::Spot,
     plan::{Kind as Beats, Plan, View},
 };
 use serde_json::Value;
@@ -360,7 +361,7 @@ impl Game {
         let done = &self.play.scene.name;
         let begins = |it: &Staging, scene: &Scene| match &it.begins {
             Some(Begins::After(other)) => other == done,
-            Some(Begins::At(spot)) => self.stands_on(&scene.place, spot),
+            Some(Begins::At(spot)) => self.stands_on(&scene.place, spot, None),
             Some(_) => false,
             // A scene that nobody staged yet follows the one that its text waits for.
             None => scene.after.last() == Some(done),
@@ -368,15 +369,20 @@ impl Game {
         self.scenes.values().find(|(scene, staging)| scene.name != *done && begins(staging, scene) && self.play.story.may(scene)).map(|it| it.0.name.clone())
     }
 
-    fn stands_on(&self, place: &str, spot: &str) -> bool {
-        let Some(roam) = &self.roam else { return false };
-        let here = &roam.ground.name;
-        let found = self.atlas.spot(place, spot).and_then(|it| if here == place { Some(it) } else { self.shifted(it, here, place) });
-        found.is_some_and(|it| it.holds(roam.walker.feet))
+    fn stands_on(&self, place: &str, spot: &str, within: Option<f32>) -> bool {
+        self.roam.as_ref().zip(self.spot(place, spot, within)).is_some_and(|(roam, it)| it.holds(roam.walker.feet))
     }
 
-    fn shifted(&self, mut spot: heaven_scene::atlas::Spot, here: &str, there: &str) -> Option<heaven_scene::atlas::Spot> {
-        spot.lies = spot.lies.within(&self.atlas.across(here, there)?);
+    /// A spot of this place on the axes of the map that he walks in, and as large as a circle of `within` when somebody says so.
+    fn spot(&self, place: &str, name: &str, within: Option<f32>) -> Option<Spot> {
+        let here = &self.roam.as_ref()?.ground.name;
+        let mut spot = self.atlas.spot(place, name)?;
+        if here != place {
+            spot.lies = spot.lies.within(&self.atlas.across(here, place)?);
+        }
+        if let Some(within) = within {
+            (spot.radius, spot.half) = (within, Vec2::ZERO);
+        }
         Some(spot)
     }
 
@@ -426,9 +432,9 @@ impl Game {
         let directed = self.is_directed(plan);
         let (Some(hands), Some(roam)) = (&mut self.handles, &mut self.roam) else { return false };
         if self.play.begins.is_none() {
-            // The staging does it for him in a directed part, and a vehicle has a prompt of its own.
+            // The staging does it for him in a directed part.
             let own = |it: &&heaven_scene::plan::Beat| {
-                it.runs_on && !plan.directs((f64::from(it.from) + 1e-6) / plan.fps()) && !self.staging.vehicles.contains_key(&it.id)
+                it.runs_on && !plan.directs((f64::from(it.from) + 1e-6) / plan.fps()) && self.staging.frees_hands(&it.id)
             };
             let asks = plan.beats().iter().filter(own).filter(|it| hands.asks(&it.id)).map(|it| it.id.clone());
             self.play.begins = Some(if self.play.scene.free { asks.collect() } else { Default::default() });
@@ -440,8 +446,7 @@ impl Game {
             if let Some((before, ..)) = &self.handled {
                 hands.ends(before);
             }
-            // What a vehicle asks for in the same cue has a prompt of its own.
-            let lasts = !self.staging.vehicles.contains_key(&cue) && hands.begins(&cue);
+            let lasts = self.staging.frees_hands(&cue) && hands.begins(&cue);
             self.handled = Some((cue, lasts, now, f64::NEG_INFINITY));
         }
         let (atlas, place, here) = (&self.atlas, &self.play.scene.place, &roam.ground.name);
@@ -508,7 +513,7 @@ impl Game {
                 // Somebody who comes in halfway has a vehicle that heard none of what was asked before.
                 for before in moment.past.iter().chain(moment.passed.iter().take_while(|it| **it != name)) {
                     let Some((asks, _)) = self.staging.vehicles.get(before) else { continue };
-                    let ends = self.staging.waits.get(before).and_then(|it| if let Reach::At(spot) = &it.0 { spots(spot) } else { None });
+                    let ends = self.staging.waits.get(before).and_then(|it| if let Reach::At { spot, .. } = &it.0 { spots(spot) } else { None });
                     if let Err(why) = ride.passes(before, asks, ends, &spots) {
                         eprintln!("`vehicle` of {before}: {why:#}");
                     }
@@ -568,10 +573,8 @@ impl Game {
     pub fn waits_at(&self, around: &Around) -> Option<(Vec3, f32, Option<Vec3>)> {
         let at = &self.play.story.now.as_ref()?.at;
         match &self.staging.waits.get(at)?.0 {
-            Reach::At(spot) => {
-                let place = &self.roam.as_ref()?.ground.name;
-                let spot = self.atlas.spot(&self.play.scene.place, spot)?;
-                let spot = if *place == self.play.scene.place { spot } else { self.shifted(spot, place, &self.play.scene.place)? };
+            Reach::At { spot, within } => {
+                let spot = self.spot(&self.play.scene.place, spot, *within)?;
                 let faces = spot.turned.then(|| spot.lies.at + spot.lies.ahead() * crate::staging::REACHES + Vec3::Z * 1.3);
                 Some((spot.lies.at + Vec3::Z * 1.3, spot.reach() * 0.6, faces))
             }
@@ -779,7 +782,7 @@ impl Game {
         let there =
             done || match (reach, &self.roam) {
                 (_, None) => true,
-                (Reach::At(spot), Some(_)) => self.stands_on(&self.play.scene.place, spot),
+                (Reach::At { spot, within }, Some(_)) => self.stands_on(&self.play.scene.place, spot, *within),
                 (Reach::Near { who, within }, Some(roam)) => around
                     .people
                     .iter()
@@ -1101,15 +1104,24 @@ impl Game {
         Saved { story: self.play.story.clone(), mark, ride, hands, came }
     }
 
-    /// Puts the player back where a kept game has him, with what he drives.
+    /// Puts the player back where a kept game has him, with what he drives. Somebody who kept it after the end of the scene, or at a moment
+    /// that the text does not have any more, begins the scene again. Where he stood and what he drove belong to that other moment and can
+    /// lock this one, so he only has what he carries.
     pub fn stands_again(&mut self, saved: &Saved) {
         // How far up he looked before he saw his hands was in the game that he leaves.
         self.glance = Default::default();
-        self.parked = saved.ride.clone();
-        self.came = self.play.story.now.as_ref().filter(|_| saved.came).map(|it| (it.at.clone(), self.play.now()));
         if let Some(why) = self.handles.as_mut().filter(|_| !saved.hands.is_null()).and_then(|it| it.load(&saved.hands).err()) {
             eprintln!("what he had with him in a kept game is not there any more: {why:#}");
         }
+        let on = |story: &Story| story.now.as_ref().map(|it| (it.scene.clone(), it.at.clone()));
+        if on(&self.play.story) != on(&saved.story) {
+            // What he did with his hands in it begins again too.
+            let scene = self.play.scene.name.clone();
+            self.takes_up(&scene, None);
+            return;
+        }
+        self.parked = saved.ride.clone();
+        self.came = self.play.story.now.as_ref().filter(|_| saved.came).map(|it| (it.at.clone(), self.play.now()));
         let Some(mark) = &saved.mark else { return };
         self.moves_to(&mark.place);
         if let Some(roam) = self.roam.as_mut().filter(|it| it.ground.name == mark.place) {
