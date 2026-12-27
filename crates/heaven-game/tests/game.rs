@@ -1200,70 +1200,30 @@ fn the_page_says_why_the_next_scene_does_not_open_and_he_tries_again_or_quits() 
     assert!(menu.is_new() && !menu.holds_back() && rows(&menu)[0] == "Autosave");
 }
 
-/// How a game lies on the disk that was kept in the scene after the first one, inside it or after its end, by somebody who knows this.
-fn lies_in(knows: &[&str], at: u64, ends: bool) -> heaven_game::saves::Kept {
-    let mut story = Story { finished: ["First".into()].into(), facts: knows.iter().copied().collect(), now: None };
-    if ends {
-        story.finished.insert("Second".into());
-    } else {
-        story.now = Some(heaven_game::story::Moment { scene: "Second".into(), at: "opens".into(), since: 0.0, from: None, passed: vec![], past: vec![] });
-    }
-    heaven_game::saves::Kept { scene: "Second".into(), at, saved: heaven_game::saves::Saved { story, ..Default::default() }, ..Default::default() }
-}
-
 #[test]
-fn a_game_from_after_the_end_is_kept_unless_the_next_start_opens_the_same_story_inside_the_scene() {
+fn a_game_from_after_the_end_is_always_kept() {
     use heaven_game::{
         menu::Menu,
-        saves::{Kept, Lies as Found, Slot},
+        saves::{Kept, Saved, Slot},
     };
-    let all = |menu: &Menu| -> Vec<Kept> {
-        let slots = Slot::autos().chain([Slot::Own(1)]);
-        slots.filter_map(|it| if let Found::Game(kept) = menu.shelf.look(it) { Some(kept) } else { None }).collect()
+    let kept = |knows: &[&str], at: u64, ends: bool| {
+        let now = heaven_game::story::Moment { scene: "First".into(), at: "opens".into(), since: 0.0, from: None, passed: vec![], past: vec![] };
+        let finished = if ends { ["First".into()].into() } else { Default::default() };
+        let story = Story { finished, facts: knows.iter().copied().collect(), now: (!ends).then_some(now) };
+        Kept { scene: "First".into(), at, saved: Saved { story, ..Default::default() }, ..Default::default() }
     };
-    let inside = |at| lies_in(&["Key"], at, false);
-    let autos = |kept: &dyn Fn(u64) -> Kept| Slot::autos().zip(1..).map(|(slot, at)| (slot, kept(200 + at))).collect::<Vec<_>>();
-    let elsewhere = |at| Kept { scene: "First".into(), ..lies_in(&[], at, false) };
-    // Which games lie there from the start, and whether the one of now is written when he quits after the end.
-    let cases = [
-        ("he continued one from inside the scene", vec![(Slot::Auto(1), inside(100))], false),
-        ("he keeps it in a slot of his own", vec![(Slot::Own(1), inside(100))], false),
-        ("every autosave is taken", autos(&inside), false),
-        ("what he took in the scene is forgotten at its end", vec![(Slot::Auto(1), lies_in(&["Key", "Talk.Took.One", "Talk.Hesitated"], 100, false))], false),
-        ("nothing lies there", vec![], true),
-        ("a newer one of another game would open", [vec![(Slot::Own(1), inside(100))], autos(&elsewhere)].concat(), true),
-        ("somebody else stands in that scene with another story", vec![(Slot::Own(1), lies_in(&["Lock"], 100, false))], true),
-        (
-            "he comes from other scenes there",
-            vec![(Slot::Own(1), {
-                let mut kept = inside(100);
-                kept.saved.story.finished = ["Third".into()].into();
-                kept
-            })],
-            true,
-        ),
-        ("it was played for longer than this one", vec![(Slot::Own(1), Kept { played: 9e4, ..inside(100) })], true),
-        ("his own is from another scene", vec![(Slot::Auto(1), elsewhere(100))], true),
-        ("his own is from after the end as well", vec![(Slot::Auto(1), lies_in(&["Key"], 100, true))], true),
-    ];
-    for (index, (what, before, writes)) in cases.into_iter().enumerate() {
-        let home = Folder(std::env::temp_dir().join(format!("heaven-game-after{index}-{}", std::process::id())));
-        let mut menu = Menu::new(&home.0);
-        for (slot, kept) in before {
-            menu.shelf.keep(slot, kept, None).unwrap();
-        }
-        let was = all(&menu);
-        menu.begins(100.0);
-        menu.plays(200.0);
-        menu.stops("Harbour has no plan");
-        assert!(menu.is_new());
-        menu.keeps_itself(Kept { played: 300.0, ..lies_in(&["Key", "Name"], 9000, true) }, None);
-        assert!(menu.leaves(), "{what}");
-        let newest = menu.shelf.newest().unwrap();
-        assert_eq!(newest.at == 9000, writes, "{what}");
-        assert!(writes || all(&menu) == was && newest.saved.story.now.is_some(), "{what}: the next start opens the scene where he was");
-        assert!(!writes || newest.saved.story.finished.contains("Second"), "{what}: the story up to here is there");
-    }
+    let home = Folder(std::env::temp_dir().join(format!("heaven-game-after-{}", std::process::id())));
+    let mut menu = Menu::new(&home.0);
+    // Another game stands in the same scene, and nothing on the disk tells the two apart for certain.
+    Slot::autos().zip(1..).for_each(|(slot, at)| menu.shelf.keep(slot, kept(&[], 100 + at, false), None).unwrap());
+    menu.begins(100.0);
+    menu.plays(200.0);
+    menu.stops("Harbour has no plan");
+    assert!(menu.is_new());
+    menu.keeps_itself(kept(&["Key"], 9000, true), None);
+    assert!(menu.leaves());
+    let story = menu.shelf.newest().unwrap().saved.story;
+    assert!(story.facts.know("Key") && story.finished.contains("First"), "the next start knows everything up to here");
 }
 
 #[test]

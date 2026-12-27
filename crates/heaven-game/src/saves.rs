@@ -15,11 +15,7 @@ use heaven_asset::Photo;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{
-    facts::{HESITATED, TOOK},
-    settings,
-    story::Story,
-};
+use crate::{settings, story::Story};
 
 /// How a game is written down now. Raise it when an older one has to be read in another way, and do that in [`read`].
 pub const VERSION: u64 = 1;
@@ -97,22 +93,6 @@ pub struct Kept {
     pub saved: Saved,
 }
 
-impl Kept {
-    /// Whether this one is the same story inside the scene that is over in `later`. That one would only begin the scene again.
-    fn is_inside(&self, later: &Self) -> bool {
-        let (story, after) = (&self.saved.story, &later.saved.story);
-        // What only counts within a scene is forgotten at its end.
-        let lasts = |tag: &&str| *tag != HESITATED && !tag.starts_with(TOOK);
-        story.now.is_some()
-            && after.now.is_none()
-            && self.scene == later.scene
-            && self.played <= later.played
-            && story.finished.is_subset(&after.finished)
-            && after.finished.difference(&story.finished).all(|it| *it == later.scene)
-            && story.facts.iter().filter(lasts).all(|tag| after.facts.iter().any(|it| it == tag))
-    }
-}
-
 /// Why a file is no game that can be played. In plain words, because he reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wrong {
@@ -188,13 +168,6 @@ fn turn(folder: &Path) -> Slot {
     Slot::autos().min_by_key(old).unwrap_or(Slot::Auto(1))
 }
 
-/// The game that somebody played last, when it can be opened. The one that kept itself counts first when two are as old.
-fn newest(folder: &Path) -> Option<Kept> {
-    let own = (1..=SLOTS).rev().map(Slot::Own);
-    let games = own.chain(Slot::autos()).filter_map(|it| if let Lies::Game(kept) = look(folder, it) { Some(kept) } else { None });
-    games.max_by(|a, b| a.at.cmp(&b.at).then(a.played.total_cmp(&b.played)))
-}
-
 /// Everything that is kept on this computer.
 pub struct Shelf {
     folder: PathBuf,
@@ -222,7 +195,9 @@ impl Shelf {
 
     /// The game that somebody played last, when it can be opened. The one that kept itself counts first when two are as old.
     pub fn newest(&self) -> Option<Kept> {
-        newest(&self.folder)
+        let own = (1..=SLOTS).rev().map(Slot::Own);
+        let games = own.chain(Slot::autos()).filter_map(|it| if let Lies::Game(kept) = self.look(it) { Some(kept) } else { None });
+        games.max_by(|a, b| a.at.cmp(&b.at).then(a.played.total_cmp(&b.played)))
     }
 
     /// The picture of a game, or none when it is gone or damaged.
@@ -238,14 +213,10 @@ impl Shelf {
 
     /// Writes a game down. The picture goes first under a name of its own, and only then the file that names it. So at every
     /// moment there is a whole game with its own picture.
-    /// Without a slot it is one of those that the game keeps by itself, and then one from after the end is not
-    /// written while the next start opens the same story inside that scene.
+    /// Without a slot it is one of those that the game keeps by itself.
     fn write(folder: &Path, slot: Option<Slot>, mut kept: Kept, picture: Option<Photo>) -> Result<()> {
         fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;
         let _alone = alone(folder);
-        if slot.is_none() && newest(folder).is_some_and(|it| it.is_inside(&kept)) {
-            return Ok(());
-        }
         let name = slot.unwrap_or_else(|| turn(folder)).name();
         kept.version = VERSION;
         kept.picture.clear();
@@ -415,7 +386,7 @@ pub fn now() -> u64 {
 }
 
 /// The same in thousandths of a second.
-pub fn stamp() -> u64 {
+fn stamp() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_millis() as u64
 }
 
