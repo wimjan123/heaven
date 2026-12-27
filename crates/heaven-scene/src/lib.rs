@@ -9,6 +9,7 @@ mod cast;
 mod change;
 pub mod climate;
 mod collar;
+mod cushions;
 pub mod dress;
 pub mod gait;
 pub mod ground;

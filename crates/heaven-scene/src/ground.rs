@@ -86,7 +86,7 @@ fn bounds(store: &Store, mesh: &str) -> Result<(Vec3, Vec3)> {
         .map(|it| *it)
 }
 
-fn triangles(store: &Store, mesh: &str) -> Result<Vec<Triangle>> {
+pub(crate) fn triangles(store: &Store, mesh: &str) -> Result<Vec<Triangle>> {
     let blobs = store.solid(mesh)?;
     let about: raw::Skin = blobs.header()?;
     let from = axes::From::read(&about.axes);

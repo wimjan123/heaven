@@ -22,6 +22,7 @@ use crate::{
     before::{at_lips, brought, follows},
     body::Body,
     climate::{self, Leg, Reel, Sorts},
+    cushions::Cushions,
     ground::Ground,
     location::Location,
     owned::Uses,
@@ -206,6 +207,8 @@ pub struct Stage {
     prints: Vec<Prints>,
     /// The same ground for runners.
     snow: Vec<Snow>,
+    /// What gives way under whoever sits on it.
+    cushions: Cushions,
 }
 
 /// Where everybody and everything of a scene is, for a player who walks in it.
@@ -373,6 +376,8 @@ impl Stage {
             prints.push(trod);
             snow.push(Snow::new(&root.join("BuildData"), &gives, ground)?);
         }
+        let built = || plan.cast().map(|who| Built::of(who, &people).ok()).collect();
+        let cushions = Cushions::open(&root.join("BuildData"), &plan, built, |mesh| crate::ground::triangles(&store, mesh))?;
         Ok(Self {
             plan,
             place,
@@ -410,6 +415,7 @@ impl Stage {
             shines,
             prints,
             snow,
+            cushions,
         })
     }
 
@@ -476,10 +482,12 @@ impl Stage {
 
         let names: Vec<&str> = self.plan.things().map(|(name, ..)| name).collect();
         let mut moved: HashMap<&str, Option<Affine3A>> = HashMap::new();
+        let mut shown = vec![false; names.len()];
         for (index, (name, thing)) in names.iter().zip(&moment.things).enumerate() {
             // A thing that somebody puts down later is there from that moment on.
             let there = worn.iter().find(|it| it.who.strip_prefix("Prop_") == Some(name) && it.switch == "there").map(|it| it.state == Some("yes"));
             let at = (thing.visible && there.unwrap_or(true)).then(|| thing.place.matrix());
+            shown[index] = at.is_some();
             match (&self.props[index].thing, at) {
                 (Some((shape, materials)), Some(place)) => frame.things.push(Thing {
                     id: number(index),
@@ -575,6 +583,15 @@ impl Stage {
             way.extend(self.plan.beat_at(second).filter(|it| !way.contains(it)));
             frame.soft.extend(prints.lay(&way, self.plan.behind(second), second, frame.camera.eye));
         }
+        // A thing of the scene has a number of its own, and one that belongs to the place has that of the place where everybody is now.
+        let (props, next) = (&self.props, next.map(|it| &self.next[it]));
+        let here = |thing: usize| match next {
+            _ if !shown[thing] => None,
+            _ if props[thing].thing.is_some() => Some(number(thing)),
+            Some(it) => it.place.number(&it.actors[thing]),
+            None => self.place.number(&props[thing].actor),
+        };
+        frame.soft.extend(self.cushions.lay(second, &self.moment, here));
     }
 
     /// Whoever stands in soft ground sinks, with what she holds. What the staging moves by itself goes along as far as a hand is at it, and no

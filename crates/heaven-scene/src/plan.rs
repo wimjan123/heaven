@@ -512,9 +512,25 @@ impl Plan {
         let (a, b) = (view.path.slice(first), view.path.slice(next));
         debug_assert_eq!(a.len(), view.width);
         let place = |row: &[f32]| self.path(std::array::from_fn(|i| row[i]));
+        // Half way between two shots there is no picture, so the first one stays until the next begins.
+        let share = if share > 0.0 && self.is_cut(view, first) { 0.0 } else { share };
         let Place { at, turn, .. } = place(a).blend(&place(b), share);
         let [fov, fstop, focus, blur, light, lids, smear] = view.columns.map(|column| a[column] + (b[column] - a[column]) * share);
         View { at, turn, fov, fstop, focus, blur, light, lids, smear }
+    }
+
+    /// Whether another shot begins after this row. A camera that rides along is as fast before and after it, and a cut is not.
+    fn is_cut(&self, view: &Camera, row: usize) -> bool {
+        let fov = view.columns[0];
+        let step = |from: usize| -> [f32; 3] {
+            let next = (from + 1).min(view.path.rows() - 1);
+            let [a, b] = [from, next].map(|it| (self.path(std::array::from_fn(|i| view.path.slice(it)[i])), view.path.slice(it)[fov]));
+            [a.0.at.distance(b.0.at) / 0.4, a.0.turn.angle_between(b.0.turn) / 0.35, (a.1 - b.1).abs() / 8.0]
+        };
+        let (here, before, after) = (step(row), step(row.saturating_sub(1)), step((row + 1).min(view.path.rows() - 1)));
+        // The first row has nothing before it, and what comes before it would be the cut itself.
+        let before = if row == 0 { [0.0; 3] } else { before };
+        (0..3).any(|it| here[it] > 1.0 && here[it] > 3.0 * before[it].max(after[it]))
     }
 
     /// The sounds that begin from one second up to another.
@@ -688,6 +704,26 @@ mod tests {
         assert_eq!([0.0, 1.5, 3.0].map(|second| plan.at(second).people[0].busy), [[0.0, 0.0], [1.0, 0.0], [0.0, 0.0]]);
         assert!(open("Berta", "hand_l").is_err_and(|it| it.to_string().contains("Berta")), "a slip in a name is said");
         assert!(open("Anna", "foot_l").is_err_and(|it| it.to_string().contains("foot_l")));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_cut_has_no_picture_half_way_and_a_fast_camera_has() {
+        let folder = std::env::temp_dir().join(format!("heaven-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // It stands still, is three metres further at once, and rides off from there with half a metre for each frame.
+        let away = |frame: usize| if frame < 10 { 0.0 } else { 300.0 + 50.0 * frame.saturating_sub(20) as f32 };
+        let rows = (0..=40).flat_map(|frame| [away(frame), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 50.0, 4.0, 100.0, 0.0, 1.0, 1.0, 0.0]);
+        std::fs::write(folder.join("Camera.bin"), rows.flat_map(f32::to_le_bytes).collect::<Vec<_>>()).unwrap();
+        let plan = serde_json::json!({
+            "scene": "Room", "key": "", "fps": 30, "frames": 40, "place": "Room", "origin": [0, 0, 0], "yaw": 0, "cast": [], "sounds": [], "lamps": [], "props": [], "beats": [],
+            "camera": {"file": "Camera.bin", "channels": ["fov", "fstop", "focus", "blur", "light", "lids", "smear"]}
+        });
+        std::fs::write(folder.join("plan.json"), plan.to_string()).unwrap();
+        let plan = Plan::open(&folder.join("plan.json"), |_| anyhow::bail!("nobody speaks")).unwrap();
+        let far = |frame: f64| (plan.at(frame / 30.0).view.unwrap().at.length() * 100.0).round() / 100.0;
+        assert_eq!([9.0, 9.5, 9.9, 10.0].map(far), [0.0, 0.0, 0.0, 3.0], "nobody flies from one shot to the next");
+        assert_eq!([30.0, 30.5].map(far), [8.0, 8.25], "a camera that rides goes on between two frames");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

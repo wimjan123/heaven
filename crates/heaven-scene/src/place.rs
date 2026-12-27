@@ -374,6 +374,14 @@ impl Place {
         self.things.iter().filter(|it| crate::prints::is_one(names, &it.mesh)).map(|it| it.thing.id).collect()
     }
 
+    /// The number in a picture of one actor. An empty name is none.
+    pub fn number(&self, actor: &str) -> Option<u64> {
+        if actor.is_empty() {
+            return None;
+        }
+        self.things.iter().find(|it| it.is(actor)).map(|it| it.thing.id)
+    }
+
     pub fn has(&self, actor: &str) -> bool {
         self.things.iter().any(|it| it.is(actor))
     }
