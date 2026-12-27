@@ -482,10 +482,12 @@ impl Stage {
 
         let names: Vec<&str> = self.plan.things().map(|(name, ..)| name).collect();
         let mut moved: HashMap<&str, Option<Affine3A>> = HashMap::new();
+        let mut shown = vec![false; names.len()];
         for (index, (name, thing)) in names.iter().zip(&moment.things).enumerate() {
             // A thing that somebody puts down later is there from that moment on.
             let there = worn.iter().find(|it| it.who.strip_prefix("Prop_") == Some(name) && it.switch == "there").map(|it| it.state == Some("yes"));
             let at = (thing.visible && there.unwrap_or(true)).then(|| thing.place.matrix());
+            shown[index] = at.is_some();
             match (&self.props[index].thing, at) {
                 (Some((shape, materials)), Some(place)) => frame.things.push(Thing {
                     id: number(index),
@@ -584,6 +586,7 @@ impl Stage {
         // A thing of the scene has a number of its own, and one that belongs to the place has that of the place where everybody is now.
         let (props, next) = (&self.props, next.map(|it| &self.next[it]));
         let here = |thing: usize| match next {
+            _ if !shown[thing] => None,
             _ if props[thing].thing.is_some() => Some(number(thing)),
             Some(it) => it.place.number(&it.actors[thing]),
             None => self.place.number(&props[thing].actor),

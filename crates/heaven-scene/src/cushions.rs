@@ -47,6 +47,7 @@ struct Gives {
 impl Gives {
     fn check(&self) -> Result<()> {
         ensure!(self.up.is_finite() && self.up.length() > 0.01, "`up` is no way");
+        ensure!(self.deepest < 0.6, "`deepest` is {} metres, and that is no cushion", self.deepest);
         let numbers = [("deepest", self.deepest), ("padded", self.padded), ("springs", self.springs), ("keeps", self.keeps), ("fills", self.fills)];
         for (name, it) in numbers {
             ensure!(it.is_finite() && it >= 0.0, "`{name}` is {it}, and has to be zero or more");
@@ -98,6 +99,8 @@ struct Cushion {
     /// The hollows, and for each frame of the strip which of them it has.
     hollows: Vec<Hollow>,
     frames: Vec<Option<u32>>,
+    /// How it lay at the last frame that was worked out, to the last digit. A hollow fills up by less than what makes another picture.
+    lay: Option<(usize, Vec<f32>)>,
     shown: Option<([Option<u32>; 2], f32, Arc<Dents>)>,
 }
 
@@ -108,8 +111,9 @@ struct Cover {
     /// How high it is, and how far it can give way. Nothing where there is no cushion.
     high: Vec<f32>,
     most: Vec<f32>,
-    /// The height of its underside. What lies under that is no weight on it, such as the feet of somebody who pulls them in under his chair.
-    under: f32,
+    /// The most that it gives way anywhere. What lies whole under that is no weight on it, such as the feet of somebody who pulls them in under
+    /// his chair.
+    deepest: f32,
 }
 
 impl Cover {
@@ -122,7 +126,6 @@ impl Cover {
         if top.is_empty() || !(low.is_finite() && most.is_finite()) {
             return None;
         }
-        let under = triangles.iter().flatten().map(|it| it.z).fold(f32::INFINITY, f32::min);
         let first = (low / CELL).floor().as_ivec2() - 1;
         let size = ((most / CELL).ceil().as_ivec2() - first + 2).as_uvec2();
         let size = [size.x as usize, size.y as usize];
@@ -158,7 +161,7 @@ impl Cover {
         (0..high.len()).for_each(|at| near(at, [(-1, 1.0), (-row, 1.0), (-row - 1, aside), (-row + 1, aside)]));
         (0..high.len()).rev().for_each(|at| near(at, [(1, 1.0), (row, 1.0), (row + 1, aside), (row - 1, aside)]));
         let most = far.iter().map(|it| (it * CELL / SEAM).min(1.0)).map(|it| deepest * it * it * (3.0 - 2.0 * it)).collect();
-        Some(Self { first, size, high, most, under })
+        Some(Self { first, size, high, most, deepest })
     }
 
     /// The hollow under limbs that lie on the axes of the squares. None when nobody touches it.
@@ -167,7 +170,7 @@ impl Cover {
         for limb in limbs {
             let count = (limb.from.distance(limb.to) / STEP).ceil().max(1.0) as usize;
             let places = (0..=count).map(|it| limb.from.lerp(limb.to, it as f32 / count as f32));
-            for at in places.filter(|it| it.z > self.under) {
+            for at in places {
                 let from = (((at.xy() - limb.radius) / CELL).ceil().as_ivec2() - self.first).max(IVec2::ZERO);
                 let to = (((at.xy() + limb.radius) / CELL).floor().as_ivec2() - self.first).min(IVec2::new(self.size[0] as i32, self.size[1] as i32) - 1);
                 for y in from.y..=to.y {
@@ -178,6 +181,9 @@ impl Cover {
                             continue;
                         }
                         let cell = y as usize * self.size[0] + x as usize;
+                        if at.z + limb.radius <= self.high[cell] - self.deepest {
+                            continue;
+                        }
                         let low = at.z - left.sqrt();
                         deep[cell] = deep[cell].max((self.high[cell] - low).min(self.most[cell]));
                     }
@@ -204,6 +210,12 @@ impl Cover {
         }
         Some(deep)
     }
+}
+
+/// From the axes of a mesh to those of the squares. `up` is the way that a side of the mesh looks, and that turns the other way round from its
+/// corners when the thing is stretched or mirrored.
+fn lies(up: Vec3, scale: Vec3) -> Quat {
+    Quat::from_rotation_arc((up.normalize() / scale).normalize(), Vec3::Z)
 }
 
 /// How a hollow comes up again after `passed` seconds that nobody holds it down.
@@ -302,7 +314,7 @@ impl Cushions {
             if !scale.is_finite() || scale.abs().min_element() < 1e-3 {
                 continue;
             }
-            let lies = Quat::from_rotation_arc(gives.up.normalize(), Vec3::Z);
+            let lies = lies(gives.up, scale);
             let mirrored = scale.x * scale.y * scale.z < 0.0;
             let turned = |[a, b, c]: Triangle| if mirrored { [a, c, b] } else { [a, b, c] };
             let triangles: Vec<Triangle> = mesh(name)?.into_iter().map(|it| turned(it.map(|at| lies * (at * scale)))).collect();
@@ -321,7 +333,17 @@ impl Cushions {
             .iter()
             .map(|(thing, lies, _, cover)| {
                 let below = cover.high.iter().copied().fold(f32::NEG_INFINITY, f32::max) + 0.02;
-                Cushion { thing: *thing, lies: *lies, first: cover.first, size: cover.size, below, hollows: Vec::new(), frames: vec![None; count], shown: None }
+                Cushion {
+                    thing: *thing,
+                    lies: *lies,
+                    first: cover.first,
+                    size: cover.size,
+                    below,
+                    hollows: Vec::new(),
+                    frames: vec![None; count],
+                    lay: None,
+                    shown: None,
+                }
             })
             .collect();
         for frames in order.chunks(AT_ONCE) {
@@ -335,7 +357,7 @@ impl Cushions {
                 .collect();
             for (frame, held) in frames.iter().zip(held) {
                 for ((held, it), (_, _, gives, _)) in held.into_iter().zip(&mut all).zip(&found) {
-                    it.frames[*frame] = it.next(before[*frame], held, gives, 1.0 / plan.fps() as f32);
+                    it.next(*frame, before[*frame], held, gives, 1.0 / plan.fps() as f32);
                 }
             }
         }
@@ -350,9 +372,10 @@ impl Cushions {
         let follows = &self.follows;
         self.all.iter_mut().enumerate().filter_map(move |(index, it)| {
             let thing = moment.things.get(it.thing).filter(|it| it.visible)?;
+            let on = number(it.thing)?;
             let dents = it.dents(at, follows)?;
             let place = Affine3A::from_rotation_translation(thing.place.turn * it.lies.conjugate(), thing.place.at);
-            Some(Soft { place, below: it.below, ..Soft::new(NUMBER + index as u64, dents, vec![number(it.thing)?]) })
+            Some(Soft { place, below: it.below, ..Soft::new(NUMBER + index as u64, dents, vec![on]) })
         })
     }
 }
@@ -387,40 +410,40 @@ impl Cover {
 }
 
 impl Cushion {
-    /// How it lies one frame after `before`, with somebody who holds it down so far. Gives which of its hollows that is.
-    fn next(&mut self, before: Option<usize>, held: Option<Vec<f32>>, gives: &Gives, passed: f32) -> Option<u32> {
-        let was = before.and_then(|it| self.frames[it]);
-        let now = match (was, held) {
-            (None, held) => held?,
-            (Some(was), held) => {
-                let was = self.hollows[was as usize].iter().map(|it| rises(f32::from(*it) / FINE, gives, passed));
-                match held {
-                    Some(held) => was.zip(held).map(|(was, held)| was.max(held)).collect(),
-                    None => was.collect(),
-                }
-            }
+    /// How it lies at a frame that comes after `before`, with somebody who holds it down so far.
+    fn next(&mut self, frame: usize, before: Option<usize>, held: Option<Vec<f32>>, gives: &Gives, passed: f32) {
+        let number = before.and_then(|it| self.frames[it]);
+        // Nearly every frame comes right after the last one that was worked out. A new beat goes on from what is kept.
+        let was = match (self.lay.take(), number) {
+            (Some((last, lay)), Some(_)) if before == Some(last) => Some(lay),
+            (_, number) => number.map(|it| self.hollows[it as usize].iter().map(|it| f32::from(*it) / FINE).collect()),
         };
-        if now.iter().all(|it| *it < LEAST) {
-            return None;
-        }
-        let now: Hollow = now.iter().map(|it| (it * FINE).round() as u16).collect();
+        let now: Option<Vec<f32>> = match (was, held) {
+            (None, held) => held,
+            (Some(was), None) => Some(was.iter().map(|it| rises(*it, gives, passed)).collect()),
+            (Some(was), Some(held)) => Some(was.iter().zip(held).map(|(was, held)| rises(*was, gives, passed).max(held)).collect()),
+        };
+        let Some(now) = now.filter(|it| it.iter().any(|it| *it >= LEAST)) else { return };
         // Somebody who sits still costs nothing.
-        let close = |last: &Hollow| last.iter().zip(&now).all(|(a, b)| f32::from(a.abs_diff(*b)) < LEAST / 4.0 * FINE);
-        if let Some(was) = was.filter(|it| close(&self.hollows[*it as usize])) {
-            return Some(was);
-        }
-        self.hollows.push(now);
-        Some(self.hollows.len() as u32 - 1)
+        let close = |last: &Hollow| last.iter().zip(&now).all(|(a, b)| (f32::from(*a) / FINE - b).abs() < LEAST / 4.0);
+        self.frames[frame] = number.filter(|it| close(&self.hollows[*it as usize])).or_else(|| {
+            self.hollows.push(now.iter().map(|it| (it * FINE).round() as u16).collect());
+            Some(self.hollows.len() as u32 - 1)
+        });
+        self.lay = Some((frame, now));
     }
 
     /// Between two frames of the strip it lies between both.
     fn dents(&mut self, at: f64, follows: &[bool]) -> Option<Arc<Dents>> {
         let last = self.frames.len().checked_sub(1)?;
+        // A second that is a frame is that frame, as it is for the plan.
+        let at = if (at - at.round()).abs() < 1e-6 { at.round() } else { at };
         let frame = (at as usize).min(last);
         let next = (frame + 1).min(last);
         // The one before a cut stays until the next begins, as the camera does.
         let share = if next == frame || !follows[next] || self.frames[frame] == self.frames[next] { 0.0 } else { (at - frame as f64) as f32 };
         let share = (share * 64.0).round() / 64.0;
+        let (frame, share) = if share == 1.0 { (next, 0.0) } else { (frame, share) };
         let ends = [self.frames[frame], self.frames[if share == 0.0 { frame } else { next }]];
         if ends == [None; 2] {
             return None;
@@ -504,11 +527,28 @@ mod tests {
         let cover = Cover::new(&triangles, 0.08).unwrap();
         let shin = Pill::new(vec3(0.0, 0.0, -0.45), vec3(0.0, 0.1, -0.2), 0.05);
         assert!(cover.pressed(&[shin]).is_none(), "feet that she pulls in under her chair");
+        // The legs of a chair that is one mesh reach the floor, and a pad is thinner than what lies on it.
+        let mut whole = triangles.to_vec();
+        whole.extend([0, 1].map(|it| [0, 1, 2].map(|corner| triangles[2 + it][corner] - Vec3::Z * 0.33)));
+        assert!(Cover::new(&whole, 0.08).unwrap().pressed(&[shin]).is_none(), "feet that she pulls in between its legs");
+        let thigh = Pill::new(vec3(0.0, -0.1, -0.03), vec3(0.0, 0.1, -0.03), 0.07);
+        let deep = seat().pressed(&[thigh]).unwrap();
+        assert!((at(&seat(), &deep, 0.0, 0.0) - 0.08).abs() < 1e-3, "it gives way as far as it can: {}", at(&seat(), &deep, 0.0, 0.0));
         let deep = cover.pressed(&[Pill::new(vec3(0.0, 0.0, 0.03), vec3(0.0, 0.0, 0.03), 0.06)]).unwrap();
         assert!((at(&cover, &deep, 0.0, 0.0) - 0.03).abs() < 1e-3);
         // A round limb leaves a round hollow, without corners.
         let (beside, corner) = (at(&cover, &deep, 0.06, 0.0), at(&cover, &deep, 0.06, 0.06));
         assert!(corner < beside, "{corner} in the corner and {beside} beside it");
+    }
+
+    #[test]
+    fn a_cushion_that_is_mirrored_or_stretched_looks_the_way_its_side_does() {
+        for (up, scale) in [(Vec3::Y, vec3(1.0, -1.0, 1.0)), (vec3(0.0, -0.9, 0.4), vec3(1.0, 1.0, -2.0)), (vec3(0.3, 0.2, 1.0), vec3(3.0, 1.0, 0.5))] {
+            // Two ways along the side, which are still along it once it is stretched.
+            let (along, aside) = up.normalize().any_orthonormal_pair();
+            let side = (along * scale).cross(aside * scale).normalize() * scale.element_product().signum() * along.cross(aside).dot(up).signum();
+            assert!((lies(up, scale) * side).distance(Vec3::Z) < 1e-5, "{up} at {scale}: {}", lies(up, scale) * side);
+        }
     }
 
     fn beat(from: u32, until: u32, before: i64, runs_on: bool) -> Beat {
@@ -552,11 +592,12 @@ mod tests {
             below: 0.02,
             hollows: Vec::new(),
             frames: vec![None; deep.len()],
+            lay: None,
             shown: None,
         };
         for (frame, deep) in deep.iter().enumerate() {
             let held = (*deep > 0.0).then(|| vec![*deep; cover.high.len()]);
-            made.frames[frame] = made.next(None, held, &gives(), 1.0 / 30.0);
+            made.next(frame, None, held, &gives(), 1.0 / 30.0);
         }
         made
     }
@@ -569,6 +610,16 @@ mod tests {
             assert!((deep(at) - want).abs() < 2e-4, "{} at {at}, and not {want}", deep(at));
         }
         assert!(cushion(&[]).dents(0.0, &[]).is_none());
+        // Frame 123 of a strip begins a hair before itself as a second, and has nothing of the one before the cut.
+        let second = 123.0 / 30.0 * 30.0;
+        assert!(second < 123.0);
+        let mut long = [0.0; 124];
+        long[122] = 0.04;
+        let mut follows = [true; 124];
+        follows[123] = false;
+        assert!(cushion(&long).dents(second, &follows).is_none(), "the hollow of the beat before");
+        // As good as on the next frame, where nobody lies in it any more.
+        assert!(cushion(&[0.04, 0.0]).dents(0.999, &[false, true]).is_none());
     }
 
     #[test]
@@ -578,12 +629,32 @@ mod tests {
         let mut before = None;
         for frame in 0..40 {
             let held = (frame < 20).then(|| vec![0.05; cover.high.len()]);
-            made.frames[frame] = made.next(before, held, &gives(), 1.0 / 30.0);
+            made.next(frame, before, held, &gives(), 1.0 / 30.0);
             before = Some(frame);
         }
         assert!((1..20).all(|it| made.frames[it] == made.frames[0]), "she sits still");
         let left = |frame: usize| f32::from(made.hollows[made.frames[frame].unwrap() as usize][0]) / FINE;
         assert!(left(20) < 0.05 && left(39) < left(20) && left(39) > 0.008, "{} and then {}", left(20), left(39));
+    }
+
+    #[test]
+    fn what_fills_up_slower_than_one_sees_still_comes_all_the_way_up() {
+        let cover = seat();
+        let mut made = cushion(&[0.0; 1200]);
+        for frame in 0..1200 {
+            made.next(frame, frame.checked_sub(1), (frame == 0).then(|| vec![0.05; cover.high.len()]), &gives(), 1.0 / 30.0);
+        }
+        let left = |second: usize| made.frames[second * 30].map_or(0.0, |it| f32::from(made.hollows[it as usize][0]) / FINE);
+        // Half of what stays is gone in each four seconds, whatever makes another picture.
+        for (from, to) in [(2, 6), (6, 10), (10, 14)] {
+            assert!((left(to) / left(from) - 0.5).abs() < 0.03, "{} at {from} s and {} at {to} s", left(from), left(to));
+        }
+        assert_eq!(left(39), 0.0);
+        assert!(made.hollows.len() < 200, "{} hollows", made.hollows.len());
+        // A beat that goes on from another place in the strip begins with what lay there.
+        let after = left(2);
+        made.next(5, Some(60), None, &gives(), 1.0 / 30.0);
+        assert!((f32::from(made.hollows[made.frames[5].unwrap() as usize][0]) / FINE - after).abs() < 2e-4);
     }
 
     #[test]
