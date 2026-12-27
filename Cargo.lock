@@ -893,6 +893,7 @@ dependencies = [
  "heaven-scene",
  "png",
  "sdl3-sys",
+ "serde",
  "serde_json",
  "winit",
 ]
