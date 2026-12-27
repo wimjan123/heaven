@@ -329,6 +329,27 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_has_its_level_each_time_it_is_told() {
+        let root = std::env::temp_dir().join(format!("heaven-level-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("BuildData")).unwrap();
+        std::fs::create_dir_all(root.join("assets/audio/foley")).unwrap();
+        std::fs::write(root.join("BuildData/Sounds.json"), r#"{"sounds": {"Motor": {"files": ["Soft", "Loud", "Silent"], "level": -20.0}}}"#).unwrap();
+        for (name, strong) in [("Soft", 0.25), ("Loud", 0.5), ("Silent", 0.0)] {
+            crate::sound::write(&root.join(format!("assets/audio/foley/{name}.wav")), &[[0.0, 0.1 * strong], [-strong, 0.0]]).unwrap();
+        }
+        let mut world = World::open(&root).unwrap();
+        let told: Vec<_> = (0..6).map(|_| world.wave("Motor").unwrap()).collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        for ((wave, loud), strong) in told.iter().zip([0.25f32, 0.5, 0.0].into_iter().cycle()) {
+            // As the file has it, in 16 bits. Silence is not made louder without end.
+            let peak = (strong * 32767.0).round() / 32768.0;
+            assert_eq!(wave.peak(), peak);
+            assert_eq!(*loud, 10f32.powf(-1.0) / peak.max(1e-3));
+        }
+        assert!((0..3).all(|it| Arc::ptr_eq(&told[it].0, &told[it + 3].0)), "a recording is read once, and so is its peak");
+    }
+
+    #[test]
     fn what_he_rides_gives_way_to_who_talks() {
         let half = gives(1.0, true, GIVES / 2.0);
         assert!((half - 0.75).abs() < 1e-6);

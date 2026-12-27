@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -25,6 +25,11 @@ pub(crate) const OVER: &str = " + ";
 pub(crate) const UNDER: &str = " under ";
 /// In front of the name of a slot that has a look of its own.
 pub(crate) const SLOT: &str = "slot ";
+
+/// Bytes that are packed for the card at once, and the most that waits there before it leaves: see [`Renderer::unload_when_full`].
+const GROUP: u64 = 256 << 20;
+/// How wide a texture is at most when a [`Packer`] first brings it. Only an estimate for [`GROUP`] hangs on it.
+const BEGINS: u32 = 1024;
 
 /// A material, and how wide each of its pictures may be on the card.
 type Look = (pack::Material, BTreeMap<String, u32>);
@@ -177,6 +182,32 @@ pub(crate) fn parts(blobs: &Blobs) -> Result<Vec<pack::MeshPart>> {
     Ok(blobs.header::<Parts>()?.parts)
 }
 
+/// Bytes of a texture that travel at first, when nobody wants it wider than `most`.
+fn texture_size(blobs: &Blobs, most: u32) -> u64 {
+    // Whoever packs a file that cannot be read says what is wrong with it.
+    let Ok(about) = blobs.header::<pack::Texture>() else { return 0 };
+    let sizes = || (0..about.mips).map(|mip| (about.width.checked_shr(mip).unwrap_or(0).max(1), about.height.checked_shr(mip).unwrap_or(0).max(1)));
+    let skip = sizes().position(|(w, h)| w.max(h) <= most.min(BEGINS)).unwrap_or(0);
+    sizes().skip(skip).map(|(w, h)| about.format.size(w, h) as u64).sum()
+}
+
+/// The same for a mesh. Blocks fetch themselves later.
+fn mesh_size(blobs: &Blobs) -> u64 {
+    if blobs.kind() == "blocks" { 0 } else { blobs.names().filter_map(|(name, _)| blobs.bytes(name).ok()).map(|it| it.len() as u64).sum() }
+}
+
+/// What is packed together next, in the same order: up to the one that fills [`GROUP`] together with what `waits` for the card
+/// already. So everything leaves in the same trips as one by one, and no more of it is in memory at once.
+fn group<T>(left: &mut VecDeque<T>, waits: u64, size: impl Fn(&T) -> u64) -> Vec<T> {
+    let (mut out, mut sum) = (Vec::new(), waits);
+    while out.is_empty() || sum <= GROUP {
+        let Some(next) = left.pop_front() else { break };
+        sum += size(&next);
+        out.push(next);
+    }
+    out
+}
+
 impl Library {
     pub(crate) fn note(&mut self, what: String) {
         trail::lost(what.clone());
@@ -293,7 +324,7 @@ impl Library {
         }
     }
 
-    /// The textures of some materials, baked side by side.
+    /// The textures of some materials, baked and packed side by side.
     fn bring(&mut self, gpu: &mut Gpu, renderer: &mut Renderer, looks: &[&Look]) -> Result<()> {
         // Who needs more of a picture than somebody else decides.
         let mut wanted: BTreeMap<&str, u32> = BTreeMap::new();
@@ -304,13 +335,27 @@ impl Library {
             }
         }
         let baked: Vec<_> = wanted.into_par_iter().map(|(name, most)| (name, most, self.store.texture(name))).collect();
-        for (name, most, blobs) in baked {
-            match blobs {
-                Ok(blobs) => {
-                    renderer.texture(gpu, name, most, || Ok(blobs))?;
-                    self.stamps.insert(name.into(), self.store.stamp(name)?);
+        // One that is there already is not packed again, and only its stamp is new.
+        let mut left: VecDeque<_> =
+            baked.into_iter().map(|(name, most, blobs)| (name, most.min(renderer.sharpest), blobs, renderer.has_texture(name))).collect();
+        let packer = Packer::new(gpu);
+        while !left.is_empty() {
+            let some = group(&mut left, renderer.waits(), |(_, most, blobs, there)| match blobs {
+                Ok(blobs) if !there => texture_size(blobs, *most),
+                _ => 0,
+            });
+            let packed: Vec<_> = some
+                .into_par_iter()
+                .map(|(name, most, blobs, there)| (name, blobs.map(|blobs| (!there).then(|| packer.texture(name, blobs, most)).transpose())))
+                .collect();
+            for (name, load) in packed {
+                match load {
+                    Ok(load) => {
+                        self.texture_of(renderer, name, load?)?;
+                        renderer.unload_when_full(gpu)?;
+                    }
+                    Err(error) => self.note(format!("{error:#}")),
                 }
-                Err(error) => self.note(format!("{error:#}")),
             }
         }
         Ok(())
@@ -394,27 +439,30 @@ impl Library {
     ) -> Result<(Vec<Option<(ShapeId, Vec<MaterialId>)>>, Uses)> {
         let new: Vec<_> =
             meshes.iter().map(|(mesh, _)| plain(mesh)).filter(|mesh| !self.shapes.contains_key(*mesh)).collect::<BTreeSet<_>>().into_iter().collect();
-        let baked: HashMap<&str, _> = new.par_iter().map(|mesh| (*mesh, self.shape(mesh))).collect();
+        let baked: Vec<_> = new.into_par_iter().map(|mesh| (mesh, self.shape(mesh))).collect();
         let mut wanted = self.wears(meshes);
-        for blobs in baked.values().flatten() {
+        for blobs in baked.iter().filter_map(|it| it.1.as_ref().ok()) {
             wanted.extend(parts(blobs)?.iter().map(|part| self.paint_of(&part.slot, &part.material)));
         }
         self.paint(gpu, renderer, wanted.iter().cloned())?;
-        for (mesh, blobs) in baked {
-            let blobs = match blobs {
-                Ok(blobs) => blobs,
-                Err(error) => {
-                    self.note(format!("{error:#}"));
-                    continue;
-                }
+        let (packer, mut left) = (Packer::new(gpu), VecDeque::from(baked));
+        while !left.is_empty() {
+            let some = group(&mut left, renderer.waits(), |(_, blobs)| blobs.as_ref().map_or(0, mesh_size));
+            let pack = |mesh: &str, blobs: Blobs| -> Result<(Vec<String>, Goods)> {
+                let own = parts(&blobs)?.iter().map(|part| self.paint_of(&part.slot, &part.material)).collect();
+                Ok((own, if blobs.kind() == "blocks" { Goods::Blocks(blobs) } else { Goods::Shape(packer.shape(mesh, &blobs)?) }))
             };
-            let materials =
-                parts(&blobs)?.iter().map(|part| self.materials.get(&self.paint_of(&part.slot, &part.material)).copied().flatten()).collect::<Vec<_>>();
-            let hidden = self.hidden(renderer);
-            let materials = materials.into_iter().map(|it| it.unwrap_or(hidden)).collect();
-            let shape = if blobs.kind() == "blocks" { renderer.blocks(blobs, materials)? } else { renderer.shape(gpu, mesh, &blobs, materials)? };
-            self.shapes.insert(mesh.into(), shape);
-            self.stamps.insert(mesh.into(), self.store.stamp(mesh)?);
+            let packed: Vec<_> = some.into_par_iter().map(|(mesh, blobs)| (mesh, blobs.map(|blobs| pack(mesh, blobs)))).collect();
+            for (mesh, load) in packed {
+                match load {
+                    Ok(load) => {
+                        let (own, goods) = load?;
+                        self.shape_of(renderer, mesh, &own, Some(goods))?;
+                        renderer.unload_when_full(gpu)?;
+                    }
+                    Err(error) => self.note(format!("{error:#}")),
+                }
+            }
         }
         // Its materials stand on the list, and each of them for its textures.
         let shapes = meshes.iter().map(|(mesh, _)| plain(mesh).to_owned());
@@ -798,8 +846,157 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use heaven_asset::blob::Writer;
+    use heaven_render::Settle;
 
     use super::*;
+
+    /// How many go to the card in each trip when they are packed in groups, and when each is packed by itself.
+    fn trips(sizes: &[u64], mut waits: u64) -> [Vec<usize>; 2] {
+        let mut alone = (Vec::new(), waits, 0);
+        for size in sizes {
+            alone = (alone.0, alone.1 + size, alone.2 + 1);
+            if alone.1 > GROUP {
+                alone.0.push(std::mem::take(&mut alone.2));
+                alone.1 = 0;
+            }
+        }
+        let (mut left, mut out, mut count) = (sizes.iter().copied().enumerate().collect::<VecDeque<_>>(), Vec::new(), 0);
+        let mut next = 0;
+        while !left.is_empty() {
+            let some = group(&mut left, waits, |it| it.1);
+            let most = some.iter().map(|it| it.1).max().unwrap();
+            assert!(waits + some.iter().map(|it| it.1).sum::<u64>() <= GROUP.max(waits) + most, "too much in memory at once");
+            for (index, size) in some {
+                assert_eq!(index, next, "another order");
+                (next, waits, count) = (next + 1, waits + size, count + 1);
+                if waits > GROUP {
+                    out.push(std::mem::take(&mut count));
+                    waits = 0;
+                }
+            }
+        }
+        assert_eq!(next, sizes.len());
+        [out, alone.0]
+    }
+
+    #[test]
+    fn groups_leave_in_the_same_trips_as_one_by_one() {
+        let mega = 1 << 20;
+        for (sizes, waits, wanted) in [
+            (vec![100 * mega; 8], 0, vec![3, 3]),
+            (vec![100 * mega; 8], 200 * mega, vec![1, 3, 3]),
+            (vec![mega, 700 * mega, 0, mega], 0, vec![2]),
+            (vec![0; 5], 0, vec![]),
+            (vec![mega; 3], 300 * mega, vec![1]),
+            (vec![], 0, vec![]),
+        ] {
+            let [groups, alone] = trips(&sizes, waits);
+            assert_eq!(groups, wanted);
+            assert_eq!(groups, alone);
+        }
+    }
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("heaven-library-{name}-{}", std::process::id())))
+        }
+
+        /// Stripes of that size.
+        fn texture(&self, name: &str, width: u32, height: u32) {
+            let texels: Vec<u8> = (0..width * height).map(|it| (it % 251) as u8).collect();
+            let about = raw::Texture { width, height, format: "r8".into(), ..Default::default() };
+            let mut out = Writer::default();
+            out.put("texels", "u8", &texels);
+            out.save(&Store::new(&self.0).raw_path(name), "texture", &about).unwrap();
+        }
+
+        /// So many triangles that may bend.
+        fn mesh(&self, name: &str, count: u32) {
+            let mut out = Writer::default();
+            let points: Vec<[f32; 3]> = (0..count).flat_map(|it| [[it as f32, 0.0, 0.0], [it as f32, 10.0, 0.0], [it as f32, 0.0, 10.0]]).collect();
+            out.put("points", "f32x3", &points).put("normals", "f32x3", &vec![[1.0f32, 0.0, 0.0]; points.len()]);
+            out.put("indices", "u32", &(0..3 * count).collect::<Vec<_>>());
+            let about = raw::Skin { sections: vec![raw::Section { count: 3 * count, ..Default::default() }], ..Default::default() };
+            out.save(&Store::new(&self.0).raw_path(name), "skin", &about).unwrap();
+        }
+
+        fn library(&self) -> Library {
+            Library::new(&self.0, &self.0, &[]).unwrap()
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_texture_counts_as_wide_as_it_begins() {
+        let folder = Folder::new("size");
+        folder.texture("/Game/T_Wide", 2048, 8);
+        let blobs = Store::new(&folder.0).texture("/Game/T_Wide").unwrap();
+        let about: pack::Texture = blobs.header().unwrap();
+        let from = |mip: u32| (mip..about.mips).map(|mip| about.format.size((2048 >> mip).max(1), (8 >> mip).max(1)) as u64).sum::<u64>();
+        assert_eq!([4096, 1024, 300, 0].map(|most| texture_size(&blobs, most)), [from(1), from(1), from(3), from(0)], "what fits nowhere comes whole");
+    }
+
+    /// On a machine without a graphics card set HEAVEN_NO_CARD=1.
+    #[test]
+    fn what_is_packed_side_by_side_arrives_as_one_by_one() {
+        if std::env::var_os("HEAVEN_NO_CARD").is_some() {
+            return;
+        }
+        let folder = Folder::new("card");
+        let names = ["/Game/T_A", "/Game/T_B", "/Game/T_C", "/Game/T_D"];
+        for (name, width) in names.into_iter().zip([2048, 512, 64, 1024]) {
+            folder.texture(name, width, 16);
+        }
+        for (name, count) in [("/Game/SK_C", 5), ("/Game/SK_A", 9), ("/Game/SK_B", 2)] {
+            folder.mesh(name, count);
+        }
+        let mut library = folder.library();
+        let mut gpu = Gpu::new(None).unwrap();
+        let shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
+        let [mut renderer, mut alone] = [(); 2].map(|()| Renderer::new(&mut gpu, &shaders, [64, 64], Settle::Patience(1)).unwrap());
+        // One of them is there already, one is missing, one may never be wide, and the card is told to keep all of them small.
+        let look = |names: &[&str], widest: &[(&str, u32)]| -> Look {
+            let textures = names.iter().map(|it| ((*it).to_owned(), (*it).to_owned())).collect();
+            (pack::Material { textures, ..Default::default() }, widest.iter().map(|(name, most)| ((*name).to_owned(), *most)).collect())
+        };
+        for sharpest in [4096, 256] {
+            for it in [&mut renderer, &mut alone] {
+                it.let_go_of_textures(&names.map(str::to_owned));
+                it.sharpest = sharpest;
+                it.texture(&mut gpu, names[2], u32::MAX, || library.store.texture(names[2])).unwrap();
+            }
+            (library.stamps, library.notes) = Default::default();
+            let before = [renderer.waits(), alone.waits()];
+            library.bring(&mut gpu, &mut renderer, &[&look(&["/Game/T_None", names[0], names[1], names[2], names[3]], &[(names[3], 128)])]).unwrap();
+            for (name, most) in [(names[0], u32::MAX), (names[1], u32::MAX), (names[3], 128)] {
+                alone.texture(&mut gpu, name, most, || library.store.texture(name)).unwrap();
+            }
+            assert!(names.iter().all(|it| renderer.has_texture(it)));
+            assert_eq!(renderer.waits() - before[0], alone.waits() - before[1], "they begin as wide");
+            assert_eq!(library.stamps.keys().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from(names));
+            assert!(library.notes.len() == 1 && library.notes[0].contains("T_None"), "{:?}", library.notes);
+        }
+        library.notes.clear();
+        let place = ["/Game/SK_C", "/Game/SK_None", "/Game/SK_B", "/Game/SK_A"].map(|it| (it.to_owned(), Vec::new()));
+        let before = renderer.waits();
+        let (loaded, _uses) = library.load(&mut gpu, &mut renderer, &place).unwrap();
+        assert_eq!(loaded.iter().map(|it| it.as_ref().map(|it| it.0.0)).collect::<Vec<_>>(), [Some(2), None, Some(1), Some(0)], "numbered by name");
+        assert!(library.notes.len() == 1 && library.notes[0].contains("SK_None"), "{:?}", library.notes);
+        assert!(place.iter().all(|(name, _)| library.stamps.contains_key(name) == (name != "/Game/SK_None")));
+        let paint = alone.material(pack::Material::default());
+        let came = alone.waits();
+        for name in ["/Game/SK_A", "/Game/SK_B", "/Game/SK_C"] {
+            alone.shape(&mut gpu, name, &library.store.mesh(name).unwrap(), vec![paint]).unwrap();
+        }
+        assert_eq!(renderer.waits() - before, alone.waits() - came);
+    }
 
     #[test]
     fn a_second_scene_in_a_place_needs_its_paint_as_well() {
