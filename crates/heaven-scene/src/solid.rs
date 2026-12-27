@@ -2,9 +2,13 @@
 //!
 //! Every shape is read when somebody first comes near it. A city has ten million triangles, and nobody ever touches most of them.
 
-use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use glam::{Affine3A, Vec2, Vec3, Vec3Swizzles, vec2, vec3};
@@ -161,9 +165,67 @@ impl Shape {
 /// Reads the triangles of a mesh by its name.
 pub type Fetch = Arc<dyn Fn(&str) -> Option<Vec<Triangle>> + Send + Sync>;
 
+/// The file that a mesh comes from and its stamp. An edited file has another stamp, so it is another source.
+pub(crate) type Source = (PathBuf, String);
+/// Says where a mesh comes from, or none for one that no other place may have.
+pub(crate) type Origin = Arc<dyn Fn(&str) -> Option<Source> + Send + Sync>;
+
+/// The triangles of a mesh, as soon as somebody came near it. Whoever asks for them while another reads them waits for those.
+#[derive(Default)]
+struct Slot {
+    shape: OnceLock<Shape>,
+    source: Option<Source>,
+}
+
+/// The slots of every place that is open, by their source.
+///
+/// It only holds them weakly. The places of a scene are open together, and the next one opens while the player still stands in the
+/// last, so a shape goes from one to the other without anybody who keeps it. What no place has any more leaves memory with the last
+/// one that had it, and nobody has to say when a scene is over.
+#[derive(Default)]
+struct Slots {
+    all: HashMap<Source, Weak<Slot>>,
+    /// Names of what is gone are swept out when there are this many.
+    sweep: usize,
+}
+
+static SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+
+fn slots<T>(work: impl FnOnce(&mut Slots) -> T) -> T {
+    work(SLOTS.lock().unwrap_or_else(|it| it.into_inner()).get_or_insert_default())
+}
+
+impl Slots {
+    fn of(&mut self, source: Source) -> Arc<Slot> {
+        if let Some(known) = self.all.get(&source).and_then(Weak::upgrade) {
+            return known;
+        }
+        if self.all.len() >= self.sweep {
+            self.all.retain(|_, it| it.strong_count() > 0);
+            self.sweep = (2 * self.all.len()).max(256);
+        }
+        let made = Arc::new(Slot { shape: OnceLock::new(), source: Some(source.clone()) });
+        self.all.insert(source, Arc::downgrade(&made));
+        made
+    }
+}
+
+impl Slot {
+    fn get(&self, name: &str, fetch: &Fetch) -> &Shape {
+        self.shape.get_or_init(|| {
+            let read = fetch(name);
+            if let (None, Some(source)) = (&read, &self.source) {
+                // It may work the next time, so the next place tries again.
+                slots(|it| it.all.remove(source));
+            }
+            Shape::new(read.unwrap_or_default())
+        })
+    }
+}
+
 struct Mesh {
     name: String,
-    shape: OnceLock<Shape>,
+    slot: Arc<Slot>,
 }
 
 /// One mesh where it stands.
@@ -178,6 +240,10 @@ struct Piece {
     away: bool,
     /// Nobody sees it. It keeps people out of the water, and lets things through.
     unseen: bool,
+    /// It was put down as one that moves, whether it ever did or not.
+    moves: bool,
+    /// It stands on the list of loose ones, and what a tree says of it is no longer so.
+    loose: bool,
 }
 
 /// How wide somebody is at which height above the ground: from, until and radius. Narrower at both ends, so that he comes over
@@ -200,16 +266,21 @@ pub struct Floor {
 
 /// Everything solid in a place.
 pub struct Solids {
-    meshes: Vec<Arc<Mesh>>,
+    meshes: Vec<Mesh>,
     pieces: Vec<Piece>,
+    /// What never moves.
     tree: Tree,
-    /// Pieces that move, so they are in no tree.
-    moving: Vec<usize>,
+    /// What may move. A wood has thousands of those, and hardly any ever does.
+    resting: Tree,
+    /// Pieces that moved or came since the trees were made. Everybody looks at each of them.
+    loose: Vec<usize>,
+    is_ready: bool,
     /// No two places have the same, also when one was read again.
     pub id: u32,
     /// Goes up when something is there no more, or again.
     pub changed: u32,
     fetch: Fetch,
+    origin: Option<Origin>,
 }
 
 fn spread(low: Vec3, high: Vec3, place: &Affine3A) -> (Vec3, Vec3) {
@@ -219,48 +290,77 @@ fn spread(low: Vec3, high: Vec3, place: &Affine3A) -> (Vec3, Vec3) {
 }
 
 impl Solids {
+    /// Its shapes are its own. Two places can have another mesh under the same name, such as the boxes that somebody generates.
     pub fn new(fetch: Fetch) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), meshes: Vec::new(), pieces: Vec::new(), tree: Tree::default(), moving: Vec::new(), changed: 0, fetch }
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            meshes: Vec::new(),
+            pieces: Vec::new(),
+            tree: Tree::default(),
+            resting: Tree::default(),
+            loose: Vec::new(),
+            is_ready: false,
+            changed: 0,
+            fetch,
+            origin: None,
+        }
+    }
+
+    /// Has the shapes that `origin` knows in common with every other place that is open.
+    pub(crate) fn common(fetch: Fetch, origin: Origin) -> Self {
+        Self { origin: Some(origin), ..Self::new(fetch) }
     }
 
     /// Puts a mesh somewhere. `bounds` is how large it is on its own axes, and `moves` is for something that will not stay there.
     pub fn stand(&mut self, mesh: &str, place: Affine3A, bounds: (Vec3, Vec3), moves: bool) -> usize {
         let known = self.meshes.iter().position(|it| it.name == mesh).unwrap_or_else(|| {
-            self.meshes.push(Arc::new(Mesh { name: mesh.into(), shape: OnceLock::new() }));
+            let source = self.origin.as_ref().and_then(|it| it(mesh));
+            self.meshes.push(Mesh { name: mesh.into(), slot: source.map_or_else(Arc::default, |it| slots(|all| all.of(it))) });
             self.meshes.len() - 1
         });
         let (low, high) = spread(bounds.0, bounds.1, &place);
-        self.pieces.push(Piece { mesh: known as u32, place, back: place.inverse(), low, high, away: false, unseen: false });
-        if moves {
-            self.moving.push(self.pieces.len() - 1);
+        let loose = moves || self.is_ready;
+        self.pieces.push(Piece { mesh: known as u32, place, back: place.inverse(), low, high, away: false, unseen: false, moves, loose });
+        if loose {
+            self.loose.push(self.pieces.len() - 1);
         }
         self.pieces.len() - 1
     }
 
-    /// Call this once after everything stands.
+    /// Call this once after everything stands. What comes or moves later is found as well, only not as fast.
     pub fn ready(&mut self) {
-        let still: Vec<usize> = (0..self.pieces.len()).filter(|index| !self.moving.contains(index)).collect();
-        self.tree = Tree::new(&still.iter().map(|index| (self.pieces[*index].low, self.pieces[*index].high)).collect::<Vec<_>>());
-        self.tree.order.iter_mut().for_each(|it| *it = still[*it as usize] as u32);
+        self.loose.clear();
+        self.pieces.iter_mut().for_each(|it| it.loose = false);
+        [self.tree, self.resting] = [false, true].map(|moves| {
+            let own: Vec<usize> = (0..self.pieces.len()).filter(|index| self.pieces[*index].moves == moves).collect();
+            let mut tree = Tree::new(&own.iter().map(|index| self.bounds(*index)).collect::<Vec<_>>());
+            tree.order.iter_mut().for_each(|it| *it = own[*it as usize] as u32);
+            tree
+        });
+        self.is_ready = true;
     }
 
     /// Takes the shapes over that somebody already read for the place as it was. `changed` says which meshes are others now.
     pub fn share(&mut self, before: &Self, changed: impl Fn(&str) -> bool) {
-        let known: std::collections::HashMap<&str, &Arc<Mesh>> = before.meshes.iter().map(|it| (it.name.as_str(), it)).collect();
+        let known: HashMap<&str, &Arc<Slot>> = before.meshes.iter().map(|it| (it.name.as_str(), &it.slot)).collect();
         for mesh in &mut self.meshes {
-            if let Some(before) = known.get(mesh.name.as_str()).filter(|it| it.shape.get().is_some() && !changed(&it.name)) {
-                *mesh = (*before).clone();
+            if let Some(before) = known.get(mesh.name.as_str()).filter(|it| it.shape.get().is_some() && !changed(&mesh.name)) {
+                mesh.slot = (*before).clone();
             }
         }
     }
 
-    /// Moves a piece that was put down as one that moves.
+    /// Moves a piece. Say it when putting the piece down, because others ask what may move.
     pub fn shift(&mut self, piece: usize, place: Affine3A) {
         let shape = self.shape(piece);
         let (low, high) = spread(shape.low, shape.high, &place);
         let it = &mut self.pieces[piece];
         (it.place, it.back, it.low, it.high) = (place, place.inverse(), low, high);
+        if self.is_ready && !it.loose {
+            it.loose = true;
+            self.loose.push(piece);
+        }
     }
 
     /// This piece only keeps people out, and a thing flies through it.
@@ -305,14 +405,14 @@ impl Solids {
 
     fn shape(&self, piece: usize) -> &Shape {
         let mesh = &self.meshes[self.pieces[piece].mesh as usize];
-        mesh.shape.get_or_init(|| Shape::new((self.fetch)(&mesh.name).unwrap_or_default()))
+        mesh.slot.get(&mesh.name, &self.fetch)
     }
 
     /// Reads everything this near on all cores, before somebody bumps into it.
     pub fn fetch(&self, at: Vec3, reach: f32) {
         let mut near = Vec::new();
         self.near(at - Vec3::splat(reach), at + Vec3::splat(reach), &|_| false, |piece| {
-            if self.meshes[self.pieces[piece].mesh as usize].shape.get().is_none() {
+            if !self.is_here(piece) {
                 near.push(piece);
             }
         });
@@ -323,12 +423,12 @@ impl Solids {
 
     /// The same beside the game, the nearest first, for what somebody may come near later.
     pub fn fetch_ahead(&self, at: Vec3, reach: f32) {
-        let mut near: Vec<(f32, Arc<Mesh>)> = Vec::new();
+        let mut near: Vec<(f32, String, Arc<Slot>)> = Vec::new();
         self.near(at - Vec3::splat(reach), at + Vec3::splat(reach), &|_| false, |piece| {
             let it = &self.pieces[piece];
             let mesh = &self.meshes[it.mesh as usize];
-            if mesh.shape.get().is_none() && !near.iter().any(|other| Arc::ptr_eq(&other.1, mesh)) {
-                near.push((at.clamp(it.low, it.high).distance(at), mesh.clone()));
+            if !self.is_here(piece) && !near.iter().any(|other| Arc::ptr_eq(&other.2, &mesh.slot)) {
+                near.push((at.clamp(it.low, it.high).distance(at), mesh.name.clone(), mesh.slot.clone()));
             }
         });
         if near.is_empty() {
@@ -337,15 +437,15 @@ impl Solids {
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         let fetch = self.fetch.clone();
         std::thread::spawn(move || {
-            near.into_iter().for_each(|(_, mesh)| {
-                mesh.shape.get_or_init(|| Shape::new(fetch(&mesh.name).unwrap_or_default()));
+            near.into_iter().for_each(|(_, name, slot)| {
+                slot.get(&name, &fetch);
             })
         });
     }
 
     /// Whether the triangles of a piece are here already. Whoever only listens does not wait for them.
     pub fn is_here(&self, piece: usize) -> bool {
-        self.meshes[self.pieces[piece].mesh as usize].shape.get().is_some()
+        self.meshes[self.pieces[piece].mesh as usize].slot.shape.get().is_some()
     }
 
     fn near(&self, low: Vec3, high: Vec3, skip: &dyn Fn(usize) -> bool, mut each: impl FnMut(usize)) {
@@ -355,8 +455,14 @@ impl Solids {
                 each(index);
             }
         };
-        self.tree.near(low, high, &mut look);
-        self.moving.iter().for_each(|index| look(*index));
+        for tree in [&self.tree, &self.resting] {
+            tree.near(low, high, |index| {
+                if !self.pieces[index].loose {
+                    look(index);
+                }
+            });
+        }
+        self.loose.iter().for_each(|index| look(*index));
     }
 
     /// Every triangle near a box, where it stands.
@@ -377,20 +483,17 @@ impl Solids {
 
     /// Every triangle near a box, of what never moves.
     pub fn still(&self, low: Vec3, high: Vec3, mut each: impl FnMut(Triangle)) {
-        self.tree.near(low, high, |index| {
-            let it = &self.pieces[index];
-            if !it.away && !it.unseen && !it.low.cmpgt(high).any() && !it.high.cmplt(low).any() {
-                self.of(index, &it.place, low, high, &mut each);
-            }
+        self.near(low, high, &|index| self.pieces[index].moves || self.pieces[index].unseen, |index| {
+            self.of(index, &self.pieces[index].place, low, high, &mut each);
         });
     }
 
-    /// The pieces that move and are near a box now.
+    /// The pieces that may move and are near a box now.
     pub fn moving(&self, low: Vec3, high: Vec3) -> impl Iterator<Item = usize> + '_ {
-        self.moving.iter().copied().filter(move |index| {
-            let it = &self.pieces[*index];
-            !it.away && !it.low.cmpgt(high).any() && !it.high.cmplt(low).any()
-        })
+        let mut found = Vec::new();
+        self.near(low, high, &|index| !self.pieces[index].moves, |index| found.push(index));
+        found.sort_unstable();
+        found.into_iter()
     }
 
     /// The corners of a mesh on its own axes, also of one that stands nowhere.
@@ -399,7 +502,7 @@ impl Solids {
     }
 
     pub fn moves(&self, piece: usize) -> bool {
-        self.moving.contains(&piece)
+        self.pieces[piece].moves
     }
 
     /// Every triangle of one piece near a box. Both are on its own axes, in metres of the world.
@@ -444,8 +547,14 @@ impl Solids {
             }
         };
         let mut most = 1.0;
-        self.tree.along(from, to - from, &mut most, &mut look);
-        for index in &self.moving {
+        for tree in [&self.tree, &self.resting] {
+            tree.along(from, to - from, &mut most, |index, most| {
+                if !self.pieces[index].loose {
+                    look(index, most);
+                }
+            });
+        }
+        for index in &self.loose {
             look(*index, &mut most);
         }
         (best.piece != usize::MAX).then_some(best)
@@ -647,5 +756,163 @@ mod tests {
             assert_eq!(made.floor(Vec3::ZERO, 0.28, 0.28, 0.0).is_some(), walks);
             assert_eq!(made.push(Vec3::ZERO, &body, &|_| false).is_none(), walks, "{degrees}");
         }
+    }
+
+    /// The same numbers every time, from 0 to 1.
+    fn numbers(seed: u32) -> impl FnMut() -> f32 {
+        let mut state = seed;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 8) as f32 / (1u32 << 24) as f32
+        }
+    }
+
+    /// The first thing on a way when somebody tries every triangle of everything that is there.
+    fn by_hand(made: &Solids, from: Vec3, to: Vec3, skip: &dyn Fn(usize) -> bool) -> f32 {
+        let there = (0..made.len()).filter(|it| !made.is_away(*it) && !skip(*it));
+        let all = there.flat_map(|it| made.shape(it).triangles.iter().map(move |corners| corners.map(|at| made.place(it).transform_point3(at))));
+        all.filter_map(|it| meets(from, to - from, &it)).fold(1.0, f32::min)
+    }
+
+    #[test]
+    fn every_question_has_the_answer_of_somebody_who_tries_everything() {
+        let mut dice = numbers(7);
+        let half = vec3(0.6, 0.3, 1.0);
+        let mut made = Solids::new(Arc::new(move |_: &str| Some(Shape::block(Vec3::ZERO, half * 2.0))));
+        let mut somewhere = || {
+            let turn = Quat::from_rotation_z(dice() * 6.0) * Quat::from_rotation_x(dice());
+            Affine3A::from_rotation_translation(turn, vec3(dice(), dice(), dice() * 0.2) * 40.0)
+        };
+        let stand = |made: &mut Solids, count: usize, place: &mut dyn FnMut() -> Affine3A| {
+            for index in 0..count {
+                made.stand("post", place(), (-half, half), index % 4 > 0);
+            }
+        };
+        stand(&mut made, 400, &mut somewhere);
+        // Some stand elsewhere before the trees are there, as an open door does.
+        (0..20).for_each(|it| made.shift(it * 3, somewhere()));
+        let mut roll = numbers(99);
+        let mut check = |made: &Solids, loose: usize, when: &str| {
+            assert_eq!(made.loose.len(), loose, "{when}");
+            let mut hits = 0;
+            for _ in 0..300 {
+                let [from, to] = [(); 2].map(|()| vec3(roll(), roll(), roll() * 0.2) * 40.0);
+                for skip in [&(|_| false) as &dyn Fn(usize) -> bool, &|it| it % 5 == 0] {
+                    let (found, wants) = (made.ray(from, to, skip), by_hand(made, from, to, skip));
+                    let share = found.map_or(1.0, |it| it.share);
+                    assert!((share - wants).abs() < 1e-3, "{when}: {found:?} and not {wants}");
+                    assert!(found.is_none_or(|it| !made.is_away(it.piece) && !skip(it.piece)), "{when}");
+                    hits += usize::from(found.is_some());
+                }
+                let (low, high) = (from.min(from + (to - from) * 0.2), from.max(from + (to - from) * 0.2));
+                let touches = |it: &usize| {
+                    let (a, b) = made.bounds(*it);
+                    !made.is_away(*it) && a.cmple(high).all() && b.cmpge(low).all()
+                };
+                let mut near = Vec::new();
+                made.near(low, high, &|_| false, |it| near.push(it));
+                near.sort_unstable();
+                assert_eq!(near, (0..made.len()).filter(touches).collect::<Vec<_>>(), "{when}: each of them, and only once");
+                let moving: Vec<_> = made.moving(low, high).collect();
+                assert_eq!(moving, near.iter().copied().filter(|it| made.moves(*it)).collect::<Vec<_>>(), "{when}");
+                let (mut still, mut wants) = (0, 0);
+                made.still(low, high, |_| still += 1);
+                near.iter().filter(|it| !made.moves(**it)).for_each(|it| made.of(*it, &made.place(*it), low, high, &mut |_| wants += 1));
+                assert_eq!(still, wants, "{when}");
+            }
+            assert!(hits > 100, "{when}: only {hits} of them met something");
+        };
+        made.ready();
+        check(&made, 0, "at rest");
+        // Each of them twice, and still once on the list.
+        (0..40).chain(0..40).for_each(|it| made.shift(it * 7, somewhere()));
+        check(&made, 40, "shifted");
+        (0..90).for_each(|it| made.hide(it * 3, true));
+        check(&made, 40, "hidden");
+        (0..30).for_each(|it| made.hide(it * 6, false));
+        stand(&mut made, 60, &mut somewhere);
+        (0..10).for_each(|it| made.shift(400 + it, somewhere()));
+        check(&made, 100, "with late ones");
+        assert!((0..made.len()).all(|it| made.moves(it) == (it % 4 > 0)), "a shift changes nothing about what may move");
+        made.ready();
+        check(&made, 0, "at rest again");
+    }
+
+    /// Counts how often a mesh is read, and takes a while over it.
+    fn counting(count: &Arc<AtomicU32>, works: bool) -> Fetch {
+        let count = count.clone();
+        Arc::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            works.then(|| Shape::block(Vec3::ZERO, Vec3::ONE))
+        })
+    }
+
+    fn common(count: &Arc<AtomicU32>, works: bool, file: &str, stamp: &str) -> Solids {
+        let source = (PathBuf::from(file), stamp.to_owned());
+        let mut made = Solids::common(counting(count, works), Arc::new(move |name| (name != "own").then(|| source.clone())));
+        made.stand("post", Affine3A::IDENTITY, (Vec3::splat(-0.5), Vec3::splat(0.5)), false);
+        made.ready();
+        made
+    }
+
+    #[test]
+    fn places_that_are_open_together_read_a_mesh_once() {
+        let count = Arc::new(AtomicU32::new(0));
+        let all: Vec<Solids> = (0..8).map(|_| common(&count, true, "once", "1")).collect();
+        let start = std::sync::Barrier::new(all.len());
+        std::thread::scope(|scope| {
+            for it in &all {
+                scope.spawn(|| {
+                    start.wait();
+                    assert!(!it.clear(Vec3::X * 2.0, Vec3::X * -2.0, &|_| false));
+                });
+            }
+        });
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        // The file is another one now, and whoever is there already keeps what he has.
+        let edited = common(&count, true, "once", "2");
+        assert!(!edited.is_here(0) && all[0].is_here(0));
+        edited.fetch(Vec3::ZERO, 1.0);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        assert!(!Arc::ptr_eq(&edited.meshes[0].slot, &all[0].meshes[0].slot));
+    }
+
+    #[test]
+    fn a_shape_leaves_with_the_last_place_that_has_it() {
+        let count = Arc::new(AtomicU32::new(0));
+        let first = common(&count, true, "leaves", "1");
+        first.fetch(Vec3::ZERO, 1.0);
+        let slot = Arc::downgrade(&first.meshes[0].slot);
+        let next = common(&count, true, "leaves", "1");
+        drop(first);
+        assert!(next.is_here(0) && count.load(Ordering::Relaxed) == 1);
+        drop(next);
+        assert!(slot.upgrade().is_none());
+        // The names of what is gone do not add up either.
+        let mut slots = Slots::default();
+        for index in 0..5000 {
+            slots.of((PathBuf::from("many"), index.to_string()));
+            assert!(slots.all.len() <= 256);
+        }
+    }
+
+    #[test]
+    fn what_could_not_be_read_or_has_no_source_is_nobody_elses() {
+        let count = Arc::new(AtomicU32::new(0));
+        let broken = common(&count, false, "broken", "1");
+        broken.fetch(Vec3::ZERO, 1.0);
+        let next = common(&count, true, "broken", "1");
+        assert!(broken.is_here(0) && !next.is_here(0));
+        next.fetch(Vec3::ZERO, 1.0);
+        assert!(!next.clear(Vec3::X * 2.0, Vec3::X * -2.0, &|_| false));
+        let [one, two] = [(); 2].map(|()| {
+            let mut made = common(&count, true, "own", "1");
+            let own = made.stand("own", Affine3A::IDENTITY, (Vec3::splat(-0.5), Vec3::splat(0.5)), true);
+            made.meshes[made.pieces[own].mesh as usize].slot.clone()
+        });
+        assert!(!Arc::ptr_eq(&one, &two));
     }
 }

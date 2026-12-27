@@ -4,7 +4,7 @@
 //! tools/editor/pieces.py builds the same thing in Unreal from the same files.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
 };
 
@@ -105,6 +105,36 @@ fn names(from: &Value) -> Vec<&str> {
 
 fn upright(at: Vec3, degrees: f32) -> Affine3A {
     Affine3A::from_rotation_translation(Quat::from_rotation_z(degrees.to_radians()), at)
+}
+
+/// What of each mesh stands somewhere already, so that nobody walks over all pieces again to number the next one.
+#[derive(Default)]
+struct Standing(HashMap<String, (usize, HashMap<[u32; 12], usize>)>);
+
+/// The same for two places that are equal, and none for one that equals nothing, not even itself.
+fn spot(place: &Affine3A) -> Option<[u32; 12]> {
+    let numbers = place.to_cols_array();
+    // There are two zeros, and they are equal. Adding a zero gives the same one for both.
+    numbers.iter().all(|it| !it.is_nan()).then(|| numbers.map(|it| (it + 0.0).to_bits()))
+}
+
+impl Standing {
+    fn add(&mut self, mesh: &str, place: &Affine3A) {
+        if !self.0.contains_key(mesh) {
+            self.0.insert(mesh.to_owned(), Default::default());
+        }
+        if let Some((all, spots)) = self.0.get_mut(mesh) {
+            *all += 1;
+            if let Some(spot) = spot(place) {
+                *spots.entry(spot).or_default() += 1;
+            }
+        }
+    }
+
+    /// How many of this mesh stand in another place than this one.
+    fn elsewhere(&self, mesh: &str, place: &Affine3A) -> usize {
+        self.0.get(mesh).map_or(0, |(all, spots)| all - spot(place).and_then(|it| spots.get(&it)).copied().unwrap_or(0))
+    }
 }
 
 impl Location {
@@ -228,6 +258,10 @@ impl Location {
         let movable = &export["movable"];
         let glow = Glows::new(moods(&self.read("montage")?)?.into_iter().filter(|it| !it.1.glow.is_empty()).map(|(name, it)| (name, it.glow)).collect());
         let latches: Vec<&str> = movable.as_object().into_iter().flatten().filter_map(|(_, it)| it["latch"].as_str()).collect();
+        // Another part can have brought pieces of this same folder.
+        let folder = format!("/Game/{}/Meshes/", self.name);
+        let mut standing = Standing::default();
+        out.pieces.iter().filter(|it| it.mesh.starts_with(&folder)).for_each(|it| standing.add(&it.mesh, &it.place));
         for row in layout["placements"].as_array().context("a layout without placements")? {
             let name = row[0].as_str().context("a placement without a mesh")?;
             let shown = movable[name]["shown"].as_bool().unwrap_or(true);
@@ -241,7 +275,7 @@ impl Location {
             }
             let moves = movable.get(name).is_some();
             // The second of a kind that moves is `LiftLongSide_2`, as Unreal called it and scenes know it.
-            let same = 1 + out.pieces.iter().filter(|it| moves && it.place != place && it.mesh == format!("/Game/{}/Meshes/{name}", self.name)).count();
+            let same = if moves { 1 + standing.elsewhere(&format!("{folder}{name}"), &place) } else { 1 };
             let actor = match (moves, same) {
                 (false, _) => format!("{name}_{count}"),
                 (true, 1) => name.to_owned(),
@@ -251,13 +285,16 @@ impl Location {
             // A bolt belongs to its door and stands where that stands.
             for mesh in std::iter::once(name).chain(movable[name]["latch"].as_str()) {
                 let far = distant.iter().any(|it| it == mesh);
+                let shadow = !far && !dark.contains(&mesh);
+                let mesh = format!("{folder}{mesh}");
+                standing.add(&mesh, &place);
                 out.pieces.push(Piece {
                     actor: actor.clone(),
-                    mesh: format!("/Game/{}/Meshes/{mesh}", self.name),
+                    mesh,
                     materials: Vec::new(),
                     place,
                     seen: true,
-                    shadow: !far && !dark.contains(&mesh),
+                    shadow,
                     bay: at.get(4).copied(),
                     glow: glow.clone(),
                 });
@@ -440,5 +477,79 @@ fn floors(form: &Value, name: &str) -> Vec<Affine3A> {
     match set["in"].as_str() {
         Some(other) => floors(form, other).into_iter().flat_map(|floor| own.iter().map(move |it| floor * *it).collect::<Vec<_>>()).collect(),
         None => own,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// How a piece got its name before there was a [`Standing`]: by a walk over everything that was there.
+    fn by_walking(before: &[Piece], count: usize, mesh: &str, place: Affine3A, moves: bool) -> String {
+        let name = mesh.rsplit('/').next().unwrap();
+        let same = 1 + before.iter().filter(|it| moves && it.place != place && it.mesh == mesh).count();
+        match (moves, same) {
+            (false, _) => format!("{name}_{count}"),
+            (true, 1) => name.to_owned(),
+            (true, same) => format!("{name}_{same}"),
+        }
+    }
+
+    #[test]
+    fn a_piece_has_the_name_that_a_walk_over_all_of_them_gives() {
+        let data = std::env::temp_dir().join(format!("heaven-location-{}", std::process::id()));
+        let write = |name: &str, what: Value| {
+            std::fs::create_dir_all(data.join(name).parent().unwrap()).unwrap();
+            std::fs::write(data.join(name), what.to_string()).unwrap();
+        };
+        // The hall stands there twice, the second time where the first one is, and a third time elsewhere.
+        write("Places/All.json", json!({"joined": {"Hall": [{}, {}, {"at": [50, 0, 0], "yaw": 90}], "Cellar": {"at": [0, 9, 0]}}}));
+        let mut rows = vec![
+            json!(["Wall", 0, 0, 0]),
+            json!(["Door", 1, 0, 0]),
+            json!(["Door", 2, 0, 0]),
+            // On the same spot as the first, also with the other zero.
+            json!(["Door", 1, 0, 0]),
+            json!(["Door", 1, -0.0, 0]),
+            json!(["Bolt", 7, 7, 7]),
+            json!(["Door", 3, 0, 0, 45]),
+            json!(["Wall", 0, 0, 0]),
+        ];
+        rows.extend((0..300).map(|it| json!([(["Post", "Tree", "Wall"][it % 3]), (it * 7 % 90), (it / 90), 0])));
+        for name in ["Hall", "Cellar"] {
+            write(&format!("{name}/layout.json"), json!({ "placements": rows }));
+            write(&format!("{name}/montage.json"), json!({}));
+            write(&format!("{name}/export.json"), json!({"movable": {"Door": {"latch": "Bolt"}, "Post": {}, "Tree": {}}}));
+        }
+        let [alone, all] = ["Hall", "All"].map(|it| Location::new(&data, it).describe(&data).unwrap().pieces);
+        std::fs::remove_dir_all(&data).unwrap();
+        let names: Vec<_> = alone.iter().take(11).map(|it| (it.mesh.rsplit('/').next().unwrap(), it.actor.as_str())).collect();
+        // With every door comes its bolt, under the name of the door.
+        let doors = ["Door", "Door_2", "Door_2", "Door_2", "Door_5"].into_iter().flat_map(|it| [("Door", it), ("Bolt", it)]);
+        assert_eq!(names[0], ("Wall", "Wall_0"));
+        assert_eq!(names[1..], doors.collect::<Vec<_>>());
+        assert_eq!((alone.len(), all.len()), (312, 4 * 312));
+        for pieces in [alone, all] {
+            let mut count = 0;
+            for (index, it) in pieces.iter().enumerate() {
+                if it.mesh.ends_with("/Bolt") {
+                    assert_eq!(it.actor, pieces[index - 1].actor);
+                    continue;
+                }
+                assert_eq!(it.actor, by_walking(&pieces[..index], count, &it.mesh, it.place, !it.mesh.ends_with("/Wall")), "piece {index}");
+                count += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn a_place_that_is_no_number_equals_none() {
+        let [here, nowhere] = [0.0, f32::NAN].map(|it| Affine3A::from_translation(Vec3::X * it));
+        let mut standing = Standing::default();
+        [here, here, nowhere].iter().for_each(|it| standing.add("post", it));
+        assert_eq!([here, nowhere].map(|it| standing.elsewhere("post", &it)), [1, 3]);
+        assert_eq!(standing.elsewhere("tree", &here), 0);
     }
 }
