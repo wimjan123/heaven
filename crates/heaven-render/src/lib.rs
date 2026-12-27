@@ -397,10 +397,8 @@ pub struct Renderer {
     material_bytes: Vec<[u8; looks::BYTES]>,
     material_buffer: Option<Buffer>,
     stale_materials: bool,
-    /// Looks currently used by loaded materials, so development shaders skip compiling unused looks.
-    active_kinds: BTreeSet<String>,
+    kinds: Kinds,
     followed: Followed,
-    kinds_dirty: bool,
     textures: HashMap<String, Arc<Image>>,
     bent: HashMap<u64, Bent>,
     follow_scratch: Option<Buffer>,
@@ -458,6 +456,34 @@ enum Draw {
     /// Over all of the others, in a picture of its own.
     Veil,
     Never,
+}
+
+/// Which looks the large shaders are compiled with: all of them, as in a packed game, so that no scene waits for a build because of
+/// the ones before it. With HEAVEN_PRUNE_KINDS only those of materials that were loaded, which builds faster for whoever edits one
+/// look, and again for each new one.
+struct Kinds {
+    prunes: bool,
+    worn: BTreeSet<String>,
+    /// The shaders do not know yet what is worn.
+    stale: bool,
+}
+
+impl Kinds {
+    fn new(prunes: bool) -> Self {
+        Self { prunes, worn: BTreeSet::new(), stale: prunes }
+    }
+
+    fn wear(&mut self, kind: &str) {
+        if self.prunes && !self.worn.contains(kind) {
+            self.worn.insert(kind.into());
+            self.stale = true;
+        }
+    }
+
+    /// What the shaders have to be compiled with from now on, or none when they stay as they are.
+    fn defines(&mut self) -> Option<Vec<String>> {
+        std::mem::take(&mut self.stale).then(|| ["PRUNE_KINDS".into()].into_iter().chain(self.worn.iter().map(|it| format!("KIND_{it}"))).collect())
+    }
 }
 
 /// The look of cloth that one sees through.
@@ -716,9 +742,8 @@ impl Renderer {
             material_bytes: Vec::new(),
             material_buffer: None,
             stale_materials: true,
-            active_kinds: BTreeSet::new(),
+            kinds: Kinds::new(packed().is_none() && std::env::var_os("HEAVEN_PRUNE_KINDS").is_some()),
             followed: Followed::default(),
-            kinds_dirty: packed().is_none(),
             textures: HashMap::new(),
             bent: HashMap::new(),
             follow_scratch: None,
@@ -826,9 +851,7 @@ impl Renderer {
 
     /// Its textures have to be loaded by [`Renderer::texture`] before the next picture, or it shows without them.
     pub fn material(&mut self, material: pack::Material) -> MaterialId {
-        if self.active_kinds.insert(material.kind.clone()) {
-            self.kinds_dirty = true;
-        }
+        self.kinds.wear(&material.kind);
         self.materials.push(material);
         self.stale_materials = true;
         MaterialId(self.materials.len() as u32 - 1)
@@ -840,9 +863,7 @@ impl Renderer {
 
     /// Change how something looks while it stands there.
     pub fn repaint(&mut self, id: MaterialId, material: pack::Material) {
-        if self.active_kinds.insert(material.kind.clone()) {
-            self.kinds_dirty = true;
-        }
+        self.kinds.wear(&material.kind);
         self.materials[id.0 as usize] = material;
         if let Some(it) = self.placed.get_mut(id.0 as usize) {
             *it = false;
@@ -1012,12 +1033,8 @@ impl Renderer {
         if self.stale_materials {
             self.dress(gpu)?;
         }
-        if packed().is_none() && self.kinds_dirty {
-            self.kinds_dirty = false;
-            let names: Vec<String> = self.active_kinds.iter().map(|it| format!("KIND_{it}")).collect();
-            let mut defs: Vec<(&str, &str)> = Vec::with_capacity(names.len() + 2);
-            defs.push(("PRUNE_KINDS", "1"));
-            defs.extend(names.iter().map(|it| (it.as_str(), "1")));
+        if let Some(names) = self.kinds.defines() {
+            let mut defs: Vec<(&str, &str)> = names.iter().map(|it| (it.as_str(), "1")).collect();
             passes.gather.set_defines(&defs);
             passes.shade.set_defines(&defs);
             passes.hung.set_defines(&defs);
@@ -2804,4 +2821,29 @@ fn inside(view: &shared::View, at: Vec3, radius: f32) -> bool {
     ]
     .iter()
     .all(|side| there.dot(side.normalize()) > -radius)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_scene_waits_for_shaders_because_of_the_ones_before_it() {
+        let mut kinds = Kinds::new(false);
+        for kind in ["plain", "skin", "plain", "glass"] {
+            kinds.wear(kind);
+            assert_eq!(kinds.defines(), None, "all looks are there from the beginning");
+        }
+    }
+
+    #[test]
+    fn whoever_edits_one_look_gets_only_what_is_worn() {
+        let mut kinds = Kinds::new(true);
+        assert_eq!(kinds.defines().unwrap(), ["PRUNE_KINDS"]);
+        kinds.wear("skin");
+        kinds.wear("plain");
+        assert_eq!(kinds.defines().unwrap(), ["PRUNE_KINDS", "KIND_plain", "KIND_skin"]);
+        kinds.wear("skin");
+        assert_eq!(kinds.defines(), None, "nothing new");
+    }
 }

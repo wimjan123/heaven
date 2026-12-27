@@ -1,6 +1,6 @@
 //! Recordings on the disk.
 
-use std::{fs::File, io::Write, ops::Range, path::Path};
+use std::{fs::File, io::Write, ops::Range, path::Path, sync::OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use memmap2::Mmap;
@@ -15,6 +15,8 @@ pub struct Wave {
     channels: usize,
     /// Bytes of one number.
     width: usize,
+    /// See [`Wave::peak`].
+    peak: OnceLock<f32>,
 }
 
 impl std::fmt::Debug for Wave {
@@ -46,7 +48,7 @@ impl Wave {
         for (to, it) in map.chunks_exact_mut(2).zip(sound) {
             to.copy_from_slice(&((it.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
         }
-        Ok(Self { data: 0..map.len(), map: map.make_read_only()?, channels: 1, width: 2 })
+        Ok(Self { data: 0..map.len(), map: map.make_read_only()?, channels: 1, width: 2, peak: OnceLock::new() })
     }
 
     /// A sound out of Unreal, as the exporter writes it.
@@ -62,7 +64,7 @@ impl Wave {
         );
         let from = (16 + long).next_multiple_of(64) + number(&blob["at"])?;
         ensure!(count > 0 && from + count * channels * 2 <= map.len(), "the file is cut off");
-        Ok(Self { data: from..from + count * channels * 2, map, channels, width: 2 })
+        Ok(Self { data: from..from + count * channels * 2, map, channels, width: 2, peak: OnceLock::new() })
     }
 
     fn read(map: Mmap) -> Result<Self> {
@@ -86,7 +88,7 @@ impl Wave {
                 ensure!(size <= map.len() - body, "the file is cut off");
                 let size = size - size % (channels * width);
                 ensure!(size > 0, "there is no sound in it");
-                return Ok(Self { data: body..body + size, map, channels, width });
+                return Ok(Self { data: body..body + size, map, channels, width, peak: OnceLock::new() });
             }
             at = body + size + size % 2;
         }
@@ -126,9 +128,9 @@ impl Wave {
         if self.channels == 2 { (self.number(index) + self.number(index + 1)) / 2.0 } else { self.number(index) }
     }
 
-    /// The strongest sample of it.
+    /// The strongest sample of it. The first call reads all of it, and the others only this number.
     pub fn peak(&self) -> f32 {
-        (0..self.data.len() / self.width).map(|it| self.number(it).abs()).fold(0.0, f32::max)
+        *self.peak.get_or_init(|| (0..self.data.len() / self.width).map(|it| self.number(it).abs()).fold(0.0, f32::max))
     }
 
     pub fn seconds(&self) -> f64 {
@@ -163,4 +165,24 @@ pub fn write(path: &Path, sound: &[Sample]) -> Result<()> {
     out.extend((size as u32).to_le_bytes());
     out.extend(sound.iter().flatten().flat_map(|it| ((it.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()));
     File::create(path).and_then(|mut file| file.write_all(&out)).with_context(|| format!("writing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_peak_is_worked_out_once_and_not_before_somebody_asks() {
+        let path = std::env::temp_dir().join(format!("heaven-peak-{}.wav", std::process::id()));
+        write(&path, &[[0.1, -0.2], [0.25, -0.5], [0.0, 0.3]]).unwrap();
+        let waves = [Wave::open(&path).unwrap(), Wave::whole(&path).unwrap(), Wave::made(&[0.1, -0.5, 0.3]).unwrap()];
+        std::fs::remove_file(&path).unwrap();
+        for mut wave in waves {
+            assert_eq!(wave.peak.get(), None, "nothing is read from the disk for it early");
+            assert!((wave.peak() - 0.5).abs() < 1e-4);
+            // Another scan would find the samples again, and not this.
+            wave.peak = OnceLock::from(0.125);
+            assert_eq!(wave.peak(), 0.125);
+        }
+    }
 }
