@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use glam::{Affine3A, Vec3};
+use glam::{Affine3A, Quat, Vec3};
 use heaven_asset::live::{self, Live};
 use heaven_bake::Store;
 use heaven_gpu::Gpu;
@@ -35,12 +35,45 @@ struct Standing {
     thing: Thing,
     /// The thing that it stands on or hangs from.
     on: Option<usize>,
+    /// When it hangs on that with one end only.
+    slides: Option<Slides>,
     /// Its materials in a mood in which they glow more or less.
     moods: BTreeMap<String, Vec<MaterialId>>,
 }
 
-/// What the places themselves say about things that move: what rides on what, and the kinds of lamps that hang on it.
-fn riders(data: &Path) -> Vec<(String, Option<String>, Vec<String>)> {
+/// Something that rides with one end only, such as the arm of a door closer. It turns round its own origin, which stays on what it rides on,
+/// and its far end runs in a rail that stands still. The rail lies along the X of what it rides on, as that stands when nobody moved it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Slides {
+    /// Metres from its origin to the end in the rail, along its own X.
+    long: f32,
+    /// Where the rail lies, in metres along the Y of what it rides on.
+    along: f32,
+}
+
+impl Slides {
+    fn read(about: &Value) -> Option<Self> {
+        Some(Self { long: number(about, "long")?, along: number(about, "along")? })
+    }
+
+    /// Where it lies. `home` and `now` are where the thing that it rides on stood and stands, and `own` is where the place has it.
+    fn lies(&self, home: &Affine3A, now: &Affine3A, own: &Affine3A) -> Affine3A {
+        let spindle = home.inverse().transform_point3((*now * home.inverse() * *own).translation.into());
+        let aside = self.along - spindle.y;
+        let ahead = (self.long * self.long - aside * aside).max(0.0).sqrt();
+        *home * Affine3A::from_rotation_translation(Quat::from_rotation_z(aside.atan2(ahead)), spindle)
+    }
+}
+
+/// What a place says about one of its things that move: what it rides on and how, and the kinds of lamps that hang on it.
+struct Rider {
+    mesh: String,
+    rides: Option<String>,
+    slides: Option<Slides>,
+    lamps: Vec<String>,
+}
+
+fn riders(data: &Path) -> Vec<Rider> {
     let mut out = Vec::new();
     for folder in live::folder(data) {
         let about: Value = heaven_asset::trail::read(folder.join("export.json")).ok().and_then(|it| serde_json::from_slice(&it).ok()).unwrap_or_default();
@@ -49,7 +82,7 @@ fn riders(data: &Path) -> Vec<(String, Option<String>, Vec<String>)> {
                 Value::String(one) => vec![one.clone()],
                 many => many.as_array().into_iter().flatten().filter_map(|it| it.as_str().map(str::to_owned)).collect(),
             };
-            out.push((name.clone(), it["rides"].as_str().map(str::to_owned), lamps));
+            out.push(Rider { mesh: name.clone(), rides: it["rides"].as_str().map(str::to_owned), slides: Slides::read(&it["slides"]), lamps });
         }
     }
     out
@@ -99,7 +132,7 @@ struct Read {
     described: Described,
     hours: Hours,
     air: Air,
-    rides: Vec<(String, Option<String>, Vec<String>)>,
+    rides: Vec<Rider>,
 }
 
 /// The short name of a mesh, such as `HisChair`.
@@ -206,10 +239,10 @@ impl Place {
             }
             let thing =
                 Thing { id: things.len() as u64, shape, place: piece.place, materials, bend: None, seen: piece.seen, shadow: piece.shadow, person: false };
-            things.push(Standing { actor: piece.actor.clone(), mesh: short(&piece.mesh).into(), thing, on: None, moods });
+            things.push(Standing { actor: piece.actor.clone(), mesh: short(&piece.mesh).into(), thing, on: None, slides: None, moods });
         }
         let mut lamps: Vec<_> = described.lamps.iter().map(|it| Shining { on: it.on.and_then(|on| stands[on]), ..it.clone() }).collect();
-        for (name, rides, kinds) in rides {
+        for Rider { mesh: name, rides, slides, lamps: kinds } in rides {
             // The nearest of those that share a name, and never one across the city.
             let near = |things: &[Standing], name: &str, at: Vec3| {
                 let far = |it: &Standing| Vec3::from(it.thing.place.translation).distance(at);
@@ -223,6 +256,7 @@ impl Place {
             if let Some(rides) = rides {
                 for index in (0..things.len()).filter(|index| things[*index].mesh == *name).collect::<Vec<_>>() {
                     things[index].on = near(&things, rides, things[index].thing.place.translation.into());
+                    things[index].slides = *slides;
                 }
             }
             for it in lamps.iter_mut().filter(|it| it.on.is_none()) {
@@ -303,7 +337,12 @@ impl Place {
         let place = |standing: &Standing| {
             own(standing).unwrap_or_else(|| {
                 let Some(under) = standing.on.map(|on| &self.things[on]) else { return Some(standing.thing.place) };
-                own(under).map_or(Some(standing.thing.place), |now| Some(now? * under.thing.place.inverse() * standing.thing.place))
+                let (home, rests) = (under.thing.place, standing.thing.place);
+                if let Some(slides) = standing.slides {
+                    // Also while nothing moved, so that it does not jump when something begins to.
+                    return Some(slides.lies(&home, &own(under).unwrap_or(Some(home))?, &rests));
+                }
+                own(under).map_or(Some(rests), |now| Some(now? * home.inverse() * rests))
             })
         };
         for standing in &self.things {
@@ -422,4 +461,32 @@ pub fn shot(data: &Path, place: &str, name: &str) -> Result<heaven_render::Camer
         point("target").context("a view without a target")?,
         2.0 * (18.0 / lens).atan(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::vec3;
+
+    use super::*;
+
+    #[test]
+    fn the_end_of_an_arm_stays_in_its_rail_while_the_door_turns() {
+        let slides = Slides::read(&serde_json::json!({"long": 0.3, "along": 0.05})).unwrap();
+        assert_eq!(Slides::read(&Value::Null), None);
+        let home = Affine3A::from_rotation_translation(Quat::from_rotation_z(90f32.to_radians()), vec3(2.8, -1.7, 0.0));
+        let own = home * Affine3A::from_translation(vec3(0.24, 0.07, 2.27));
+        let mut before = f32::MIN;
+        for open in 0..=93 {
+            let now = home * Affine3A::from_rotation_z((open as f32).to_radians());
+            let arm = slides.lies(&home, &now, &own);
+            // Its spindle stays where it sits on the leaf.
+            let on_leaf = now.inverse().transform_point3(arm.translation.into());
+            assert!(on_leaf.distance(vec3(0.24, 0.07, 2.27)) < 1e-5, "{open} degrees: {on_leaf}");
+            // Its end only moves along the rail, and always the same way.
+            let end = home.inverse().transform_point3(arm.transform_point3(Vec3::X * slides.long));
+            assert!((end.y - slides.along).abs() < 1e-5 && (end.z - 2.27).abs() < 1e-5, "{open} degrees: {end}");
+            assert!(open == 0 || end.x < before, "{open} degrees: {end}");
+            before = end.x;
+        }
+    }
 }
