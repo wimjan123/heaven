@@ -103,7 +103,8 @@ impl Cover {
     fn new(triangles: &[Triangle], deepest: f32) -> Option<Self> {
         let up = |[a, b, c]: &Triangle| (*b - *a).cross(*c - *a).normalize_or_zero().z > 0.15;
         let top: Vec<&Triangle> = triangles.iter().filter(|it| up(it)).collect();
-        let (low, most) = top.iter().flat_map(|it| it.iter()).fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(low, high), it| (low.min(it.xy()), high.max(it.xy())));
+        let (low, most) =
+            top.iter().flat_map(|it| it.iter()).fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(low, high), it| (low.min(it.xy()), high.max(it.xy())));
         if top.is_empty() {
             return None;
         }
