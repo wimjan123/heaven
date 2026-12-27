@@ -20,7 +20,7 @@ use heaven_game::{
     keys::Does,
     menu::{Can, Leaf, Menu},
     pad::{self, Pad},
-    saves::{Kept, Lies, Shelf, Slot, Wrong},
+    saves::{self, Kept, Lies, Shelf, Slot, Wrong},
     scene,
     settings::{self, Looks, Picture, Settings, Smooth},
     sound::{self, Order, Score, Speaker},
@@ -42,7 +42,7 @@ use crate::{
     Host, Shot, Words, film,
     pads::{News, Pads},
     picture,
-    table::Table,
+    table::{Table, Went},
     tell,
     waits::{Lent, Waits, beside, made},
     watched::{self, Watched},
@@ -118,10 +118,6 @@ const LOOK: Duration = Duration::from_millis(300);
 /// How far the sound knows the way ahead, and how often it hears it again when nothing happens. In seconds.
 const AHEAD: f64 = 20.0;
 const AGAIN: f64 = 5.0;
-/// Seconds of play after which the game keeps itself when he pauses.
-const PAUSES: f64 = 60.0;
-/// Pictures of a new scene before the game keeps itself, so that the one beside it shows that scene, and not its first grain.
-const SETTLES: u32 = 10;
 /// Radians that his view turns for each step of the mouse, at the usual speed.
 const MOUSE: f32 = 0.0022;
 
@@ -153,12 +149,10 @@ enum Goes {
 
 /// The table is with another thread, which opens something.
 struct Aside {
-    work: JoinHandle<(Table, Result<()>)>,
-    /// How long the game that opens was played already. None when the next scene comes by itself.
-    played: Option<f64>,
+    work: JoinHandle<(Table, Result<Went>)>,
+    /// How long the game that opens was played already, and when it was new. None when the next scene comes by itself.
+    played: Option<(f64, u64)>,
     waits: Waits,
-    /// The sound of the scene that is on until then.
-    score: Arc<Score>,
     /// Keys and buttons that went down or up meanwhile.
     keys: Vec<(String, bool)>,
     /// He closed the window.
@@ -205,8 +199,6 @@ struct Playing {
     paused: bool,
     /// So many pictures until what he chose about them is made.
     shows: u32,
-    /// So many pictures until the game keeps itself, because another scene began. 0 when it does not have to.
-    keeps: u32,
     until: Option<f64>,
     every: Option<f64>,
     shots: u32,
@@ -323,7 +315,6 @@ impl Playing {
             tries: wanted.from > 0.0 || wanted.until.is_some(),
             paused: false,
             shows: 0,
-            keeps: 0,
             until: wanted.until,
             every: wanted.every,
             shots: 0,
@@ -377,15 +368,13 @@ impl Playing {
     /// Writes this game down and waits until it is on the disk.
     fn keep(&mut self, slot: Slot) -> Result<()> {
         // When the game could not keep itself just before, that has nothing to do with this one.
-        self.table.game.menu.shelf.wait();
-        self.hears();
+        self.table.game.menu.listens();
         let (kept, photo) = self.kept();
         self.table.game.menu.shelf.keep(slot, kept, photo)
     }
 
     /// The game keeps itself, and nobody waits for the disk.
     fn keeps_itself(&mut self) {
-        self.keeps = 0;
         let (kept, photo) = self.kept();
         self.table.game.menu.keeps_itself(kept, photo);
     }
@@ -400,13 +389,12 @@ impl Playing {
     /// He quits, and finds this moment back. False when it cannot be kept and he did not know that yet, so a page tells him first.
     fn leaves(&mut self) -> bool {
         // One that is still on its way can fail, and then there is something to keep after all.
-        self.table.game.menu.shelf.wait();
-        self.hears();
-        if self.keeps == 0 && (self.tries || !self.table.game.menu.is_new()) {
-            return true;
+        self.table.game.menu.listens();
+        let keeps = !self.tries && self.table.game.menu.is_new();
+        if keeps {
+            self.keeps_itself();
         }
-        self.keeps_itself();
-        let goes = self.table.game.menu.leaves() || !self.is_played();
+        let goes = !keeps || self.table.game.menu.leaves() || !self.is_played();
         self.hears();
         if !goes {
             self.window.request_redraw();
@@ -420,20 +408,19 @@ impl Playing {
         let second = self.clock.second();
         let (played, says) = match &goes {
             Goes::On(_) => (None, "Getting the next part ready"),
-            Goes::Opens(None) => (Some(0.0), "Getting a new game ready"),
-            Goes::Opens(Some(_)) => (Some(0.0), "Opening your game"),
+            Goes::Opens(None) => (Some((0.0, saves::stamp())), "Getting a new game ready"),
+            Goes::Opens(Some(_)) => (Some((0.0, 0)), "Opening your game"),
         };
         let first = self.table.game.about.first.clone();
         let (kept, played) = match goes {
             Goes::Opens(Some(slot)) => match self.table.game.menu.shelf.look(slot) {
-                Lies::Game(kept) => (Some(Ok(kept.clone())), Some(kept.played)),
+                Lies::Game(kept) => (Some(Ok(kept.clone())), Some((kept.played, kept.began))),
                 Lies::Wrong(wrong) => (Some(Err(anyhow::anyhow!(wrong.says()))), played),
                 Lies::Nothing => (Some(Err(anyhow::anyhow!("There is nothing here."))), played),
             },
             _ => (None, played),
         };
         let waits = Waits::new(self.table.host.fonts()?, None, says);
-        let score = self.table.score.clone();
         let mut table = self.table.lend();
         let work = beside(move || {
             let went = table.goes_or_stays(second, |table| match (goes, kept) {
@@ -443,7 +430,7 @@ impl Playing {
             });
             (table, went)
         })?;
-        self.aside = Some(Aside { work, played, waits, score, keys: Vec::new(), leaves: false });
+        self.aside = Some(Aside { work, played, waits, keys: Vec::new(), leaves: false });
         Ok(())
     }
 
@@ -461,29 +448,24 @@ impl Playing {
         // Loading took no time of the game, or it would begin some seconds in.
         self.clock.waited();
         self.drawn = Instant::now();
-        if went.is_err() && !Arc::ptr_eq(&aside.score, &self.table.score) {
-            // The scene that came back was opened again.
-            self.speaker.change(self.table.score.clone());
-        }
-        match (aside.played, went) {
+        // When not even the scene before came back there is nothing to go on with, and nothing that may take the place of a good game.
+        match (aside.played, went?) {
             // The scene that is over stays on, and the page says why. Nobody would read that when a program plays, and it has to know.
-            (None, Err(why)) if self.is_played() => {
+            (None, Went::Stays(why)) if self.is_played() => {
                 tell::log(&format!("the next scene does not open: {why:#}"));
                 self.table.game.menu.stops(&format!("{why:#}"));
             }
-            (None, went) => {
-                went?;
-                self.keeps = if self.tries { 0 } else { SETTLES };
+            (None, Went::Stays(why)) => return Err(why),
+            (None, Went::On) => {
                 self.table.game.menu.goes_on();
                 self.speaker.change(self.table.score.clone());
             }
-            (Some(played), Ok(())) => {
-                self.keeps = 0;
+            (Some((played, began)), Went::On) => {
                 self.speaker.change(self.table.score.clone());
-                self.table.game.menu.begins(played);
+                self.table.game.menu.begins(played, began);
             }
             // The page says why, and nothing changes.
-            (Some(_), Err(why)) => {
+            (Some(_), Went::Stays(why)) => {
                 tell::log(&format!("a game does not open: {why:#}"));
                 self.table.game.menu.refuses(&format!("{why:#}"));
             }
@@ -541,8 +523,7 @@ impl Playing {
             self.show();
         }
         self.hears();
-        let menu = &self.table.game.menu;
-        if still && !std::mem::replace(&mut self.paused, still) && !self.tries && menu.since > PAUSES && !menu.holds_back() {
+        if still && !std::mem::replace(&mut self.paused, still) && !self.tries && self.table.game.menu.is_due() {
             self.keeps_itself();
         }
         self.paused = still;
@@ -645,7 +626,7 @@ impl Playing {
             }
             self.stale = false;
         }
-        if self.keeps == 1 {
+        if !self.tries && self.table.game.menu.settles() {
             // Before the next picture and not after it, because the photo has no words and nobody may see it. He plays already, so the
             // disk does not hold him up.
             self.keeps_itself();
@@ -666,7 +647,6 @@ impl Playing {
         let note = (self.table.game.times || self.table.shot.times)
             .then(|| format!("{:.1} ms, longest {:.1} ms at {:.1} s", real * 1000.0, self.longest.0 * 1000.0, self.longest.1));
         self.table.draw(passed, real as f32, note.as_deref())?;
-        self.keeps = self.keeps.saturating_sub(1);
         self.grab();
         let shown = self.opened.elapsed().as_secs_f64();
         if self.told_first && self.every.is_some_and(|every| shown >= every * f64::from(self.shots)) {

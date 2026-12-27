@@ -33,6 +33,7 @@ use crate::{
     settings::Captions,
     staging::{Begins, Reach, Staging, Where},
     story::Story,
+    walker::Walker,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -186,6 +187,27 @@ pub struct Game {
     /// Say in every picture how long it took.
     pub times: bool,
     pub happened: Vec<Event>,
+    /// The scene that was on, while nobody knows yet whether the next one works.
+    before: Option<Box<Before>>,
+}
+
+/// A scene that was set aside with everything of it that is on no disk.
+struct Before {
+    play: Play,
+    staging: Arc<Staging>,
+    text: Seen,
+    walker: Option<Walker>,
+    stuck: Option<String>,
+    directed: bool,
+    seen: Option<Camera>,
+    came: Option<(String, f64)>,
+    rides: Option<String>,
+    parked: Value,
+    handled: Option<(String, bool, f64, f64)>,
+    hands: Value,
+    /// The ground with its doors, and what he drives. They come here when the next scene lets go of them.
+    roam: Option<Roam>,
+    ride: Option<Box<dyn Ride>>,
 }
 
 /// Seconds between two looks at the text.
@@ -261,6 +283,7 @@ impl Game {
             speed: 1.0,
             times: false,
             happened: Vec::new(),
+            before: None,
         };
         made.arrive(None);
         Ok(made)
@@ -279,7 +302,8 @@ impl Game {
 
     /// Another game begins in the scene that comes now, so nothing of this one stays: where he stood, its doors, and the camera that had him.
     pub fn forgets(&mut self) {
-        (self.roam, self.stuck, self.seen, self.directed) = (None, None, None, false);
+        self.leaves_ground();
+        (self.stuck, self.seen, self.directed) = (None, None, false);
         (self.led_to, self.rustles, self.calls) = (None, Vec::new(), Vec::new());
         self.glance = Default::default();
     }
@@ -304,17 +328,75 @@ impl Game {
         (self.came, self.aims, self.walked, self.cuts) = (None, None, now, None);
         self.guide = Guide::default();
         // Whatever he drove belongs to the scene before, also when it is the same one again.
-        (self.ride, self.rides, self.parked) = (None, None, Value::Null);
+        let ride = self.ride.take();
+        if let Some(before) = &mut self.before {
+            before.ride = ride;
+        }
+        (self.rides, self.parked) = (None, Value::Null);
         self.looks.clear();
         self.arrive(Some(was));
     }
 
-    /// The scene that `was` on comes back at the moment that it was in, because the one that he went on to does not work after all. The caller
-    /// brings what he drives and holds as for any scene, and [`Self::stands_again`] puts him back in it.
-    pub fn comes_back(&mut self, opened: Opened, was: Play, now: f64) {
-        self.begin(opened, was.story.clone(), now);
-        self.play = was;
-        self.play.cut = true;
+    /// Sets the scene that is on aside while he goes to another one, until [`Self::arrives`] or [`Self::comes_back`].
+    pub fn sets_aside(&mut self) {
+        self.before = Some(Box::new(Before {
+            play: self.play.clone(),
+            staging: self.staging.clone(),
+            text: self.text.clone(),
+            walker: self.roam.as_ref().map(|it| it.walker.clone()),
+            stuck: self.stuck.clone(),
+            directed: self.directed,
+            seen: self.seen,
+            came: self.came.clone(),
+            rides: self.rides.clone(),
+            parked: self.parked.clone(),
+            handled: self.handled.clone(),
+            hands: self.handles.as_ref().map(|it| it.save()).unwrap_or_default(),
+            roam: None,
+            ride: None,
+        }));
+    }
+
+    /// Whether another scene is on than the one that was set aside.
+    pub fn has_left(&self) -> bool {
+        self.before.as_ref().is_some_and(|it| !Arc::ptr_eq(&it.play.scene, &self.play.scene))
+    }
+
+    /// The scene that is on works, so nobody needs the one before it any more.
+    pub fn arrives(&mut self) {
+        self.before = None;
+    }
+
+    /// The scene that was set aside is on again as it was, because the one that he left it for does not work. The next one had what he
+    /// carries, so that comes back out of new `hands`.
+    pub fn comes_back(&mut self, hands: Option<Box<dyn Handles>>, now: f64) {
+        // Where he walked on over the same ground nobody let go of it yet.
+        self.forgets();
+        let Some(before) = self.before.take() else { return };
+        let Before { play, staging, text, walker, stuck, directed, seen, came, rides, parked, handled, hands: held, roam, ride } = *before;
+        (self.play, self.staging, self.text) = (play, staging, text);
+        (self.stuck, self.directed, self.seen, self.came) = (stuck, directed, seen, came);
+        (self.ride, self.rides, self.parked) = (ride, rides, parked);
+        self.roam = roam.zip(walker).map(|(mut roam, walker)| {
+            roam.walker = walker;
+            roam
+        });
+        (self.play.cut, self.walked, self.cuts, self.aims) = (true, now, None, None);
+        self.guide = Guide::default();
+        self.looks.clear();
+        let scene = self.play.scene.name.clone();
+        self.takes_up(&scene, hands);
+        self.carries(&held);
+        // New hands hear of the cue that is on. After the end none begins any more.
+        self.handled = handled.filter(|_| self.play.is_over());
+    }
+
+    /// Lets go of the ground that he walks on. The first one belongs to the scene that was set aside.
+    fn leaves_ground(&mut self) {
+        let roam = self.roam.take();
+        if let Some(before) = self.before.as_mut().filter(|it| it.roam.is_none()) {
+            before.roam = roam;
+        }
     }
 
     /// Puts the player where the scene expects him: where he already stands when he comes from the same place.
@@ -332,6 +414,7 @@ impl Game {
 
     /// Opens the ground of a place with the player in it.
     fn walk_in(&mut self, place: &str, lies: Option<Lies>) {
+        self.leaves_ground();
         let Files { root, own, store } = &self.files;
         match Roam::open(root, store, own, &self.atlas, &self.about, place, lies) {
             Ok(made) => (self.roam, self.stuck) = (Some(made), None),
@@ -1117,9 +1200,7 @@ impl Game {
     pub fn stands_again(&mut self, saved: &Saved) {
         // How far up he looked before he saw his hands was in the game that he leaves.
         self.glance = Default::default();
-        if let Some(why) = self.handles.as_mut().filter(|_| !saved.hands.is_null()).and_then(|it| it.load(&saved.hands).err()) {
-            eprintln!("what he had with him in a kept game is not there any more: {why:#}");
-        }
+        self.carries(&saved.hands);
         let on = |story: &Story| story.now.as_ref().map(|it| (it.scene.clone(), it.at.clone()));
         if on(&self.play.story) != on(&saved.story) {
             // What he did with his hands in it begins again too.
@@ -1134,6 +1215,13 @@ impl Game {
         if let Some(roam) = self.roam.as_mut().filter(|it| it.ground.name == mark.place) {
             roam.put(Lies::new(Vec3::from(mark.at), mark.yaw));
             roam.walker.pitch = mark.pitch;
+        }
+    }
+
+    /// He has with him what [`Handles::save`] gave.
+    fn carries(&mut self, hands: &Value) {
+        if let Some(why) = self.handles.as_mut().filter(|_| !hands.is_null()).and_then(|it| it.load(hands).err()) {
+            eprintln!("what he had with him in a kept game is not there any more: {why:#}");
         }
     }
 

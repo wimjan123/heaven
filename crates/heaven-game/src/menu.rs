@@ -222,35 +222,45 @@ pub struct Menu {
     pub shelf: Shelf,
     /// What lay in every slot when he looked.
     games: Vec<(Slot, Lies)>,
-    /// Seconds that he played this game, since any save, and since he saved or loaded it himself.
+    /// Seconds that he played this game, since it was last written down, and since he saved or loaded it himself.
     pub played: f64,
     pub since: f64,
-    /// He opened this game, and nothing came of it yet that is worth an autosave.
-    opened: bool,
     loose: f64,
+    /// When this game was new, as in [`Kept::began`].
+    pub began: u64,
+    disk: Disk,
     /// The program just began with the game that he played last, and this says which one. None once he plays.
     comes: Option<(String, String)>,
     /// Why the next scene does not open. The one that is over stays on until it does.
     stopped: Option<String>,
-    /// Seconds since the save before, and whether he had only opened this game, from before it began to keep itself. They count again
-    /// when that fails.
-    before: Option<(f64, bool)>,
-    /// Why the game could not keep itself the last time, and for how many seconds that still stands over the picture.
-    lost: Option<(String, f32)>,
-    /// He knows that he loses something when he quits.
-    warned: bool,
     /// What went wrong, for the log.
     pub notes: Vec<String>,
 }
 
+/// What there is of this game on the disk, and so when it has to keep itself again.
+enum Disk {
+    /// He opened it, and nothing came of it yet that is worth an autosave.
+    Opened,
+    /// Another scene began, and the game keeps itself in the picture that is so many further.
+    Comes(u32),
+    /// It is there or on its way.
+    Kept,
+    /// It could not keep itself. `left` seconds that still stands over the picture. `told` when he knows that he loses it by quitting.
+    Lost { why: String, left: f32, told: bool },
+}
+
 /// Seconds that he reads over the picture that the game could not keep itself.
 const TOLD: f32 = 12.0;
+/// Pictures of a new scene before the game keeps itself, so that the one beside it shows that scene, and not its first grain.
+const SETTLES: u32 = 10;
 
 /// Whoever played longer than this since his own last save is asked before he loses it, in seconds.
 const LOOSE: f64 = 60.0;
-/// Seconds of play after which the game keeps itself when he quits, and after which it does so in a game that he only opened.
+/// Seconds of play after which the game keeps itself when he quits, after which it does so in a game that he only opened, and after which
+/// it does when he pauses.
 const SHORT: f64 = 5.0;
 const OPENED: f64 = 60.0;
+const PAUSES: f64 = 60.0;
 
 /// Which of the numbers on the screen a controller stands on.
 #[derive(Clone, Debug, Default)]
@@ -349,13 +359,11 @@ impl Menu {
             games: Vec::new(),
             played: 0.0,
             since: 0.0,
-            opened: true,
             loose: 0.0,
+            began: saves::stamp(),
+            disk: Disk::Opened,
             comes: None,
             stopped: None,
-            before: None,
-            lost: None,
-            warned: false,
             notes: Vec::new(),
         }
     }
@@ -379,7 +387,7 @@ impl Menu {
         if leaf == Leaf::Games {
             self.browse();
         }
-        self.says = self.lost.as_ref().map(|it| it.0.clone()).unwrap_or_default();
+        self.says = self.lost().unwrap_or_default();
     }
 
     fn shut(&mut self) {
@@ -412,7 +420,9 @@ impl Menu {
 
     /// Seconds of play went by.
     pub fn plays(&mut self, seconds: f64) {
-        self.warned = false;
+        if let Disk::Lost { told, .. } = &mut self.disk {
+            *told = false;
+        }
         (self.played, self.since, self.loose) = (self.played + seconds, self.since + seconds, self.loose + seconds);
     }
 
@@ -422,8 +432,7 @@ impl Menu {
         self.open.retain(|it| matches!(it.0, Leaf::Pause | Leaf::Games));
         self.says = match went {
             Ok(()) => {
-                (self.since, self.loose, self.opened) = (0.0, 0.0, false);
-                (self.lost, self.before) = (None, None);
+                (self.since, self.loose, self.disk) = (0.0, 0.0, Disk::Kept);
                 "Saved.".into()
             }
             Err(why) => format!("This could not be saved, and what was there is still there. {why:#}"),
@@ -434,18 +443,26 @@ impl Menu {
         }
     }
 
-    /// He plays another game from here on.
-    pub fn begins(&mut self, played: f64) {
-        (self.played, self.since, self.loose, self.opened) = (played, 0.0, 0.0, true);
-        // What went wrong before was about the game that he leaves.
-        (self.stopped, self.before, self.lost) = (None, None, None);
+    /// He plays another game from here on, which has [`Kept::played`] and [`Kept::began`].
+    pub fn begins(&mut self, played: f64, began: u64) {
+        // What still goes wrong is about the game that he leaves.
+        self.listens();
+        (self.played, self.began, self.since, self.loose) = (played, began, 0.0, 0.0);
+        (self.disk, self.stopped) = (Disk::Opened, None);
         self.shut();
     }
 
     /// The next scene of the same game began.
     pub fn goes_on(&mut self) {
-        (self.opened, self.stopped) = (false, None);
-        self.before = self.before.map(|it| (it.0, false));
+        self.listens();
+        (self.disk, self.stopped) = (Disk::Comes(SETTLES), None);
+    }
+
+    /// Another picture comes. True when the game has to keep itself before it, because the scene that began looks as it should now.
+    pub fn settles(&mut self) -> bool {
+        let Disk::Comes(left) = &mut self.disk else { return false };
+        *left = left.saturating_sub(1);
+        *left == 0
     }
 
     /// The next scene does not open. The page says why, and he can try again or quit. Whatever brings him back to the game tries again too.
@@ -468,12 +485,17 @@ impl Menu {
 
     /// The game keeps itself while it goes on, and [`Self::hears`] says later how that went.
     pub fn keeps_itself(&mut self, kept: Kept, picture: Option<Photo>) {
-        // How the one before went has to be known first, because its seconds count again when it failed.
-        self.shelf.wait();
-        self.hears();
+        self.listens();
         self.shelf.keeps_itself(kept, picture);
-        self.before = Some((self.since, self.opened));
         self.kept();
+    }
+
+    /// The game kept itself, or will have soon. Once that went wrong it first has to go well again.
+    pub fn kept(&mut self) {
+        self.since = 0.0;
+        if !matches!(self.disk, Disk::Lost { .. }) {
+            self.disk = Disk::Kept;
+        }
     }
 
     /// Whether the game is still on its way to the disk.
@@ -481,59 +503,81 @@ impl Menu {
         self.shelf.is_busy()
     }
 
-    /// Listens how the game kept itself. When it could not, everything since the save before is still to be kept, and he reads why. Call it
-    /// for every picture.
+    /// Listens how the game kept itself, and he reads why when it could not. Call it for every picture.
     pub fn hears(&mut self) {
-        match self.shelf.hears() {
-            None => {}
-            Some(Ok(())) => (self.before, self.lost) = (None, None),
-            Some(Err(why)) => {
-                let why = format!("The game could not save itself. {why:#}");
-                self.notes.push(why.clone());
-                // It can be about a game that he left meanwhile.
-                let Some((since, opened)) = self.before.take() else { return };
-                (self.since, self.opened) = (self.since + since, opened);
-                if self.is_open() {
-                    self.says.clone_from(&why);
+        let Some(went) = self.shelf.hears() else { return };
+        let was = self.lost();
+        match went {
+            Ok(()) if was.is_some() => {
+                self.disk = Disk::Kept;
+                // What he read is not so any more.
+                if was.as_ref() == Some(&self.says) {
+                    self.says.clear();
                 }
-                self.lost = Some((why, TOLD));
+            }
+            Ok(()) => {}
+            Err(why) => {
+                let (why, told) = (format!("The game could not save itself. {why:#}"), matches!(self.disk, Disk::Lost { told: true, .. }));
+                self.notes.push(why.clone());
+                self.disk = Disk::Lost { why, left: TOLD, told };
+                if self.is_open() {
+                    self.says = self.lost().unwrap_or_default();
+                }
             }
         }
     }
 
+    /// The same, and waits until it is known.
+    pub fn listens(&mut self) {
+        self.shelf.wait();
+        self.hears();
+    }
+
+    /// What he reads on a page when the game could not keep itself.
+    fn lost(&self) -> Option<String> {
+        let Disk::Lost { why, told, .. } = &self.disk else { return None };
+        Some(if *told { format!("{}. Quit again to leave without saving.", why.trim_end_matches('.')) } else { why.clone() })
+    }
+
     /// What stands over the picture while no page is open.
     pub fn notice(&self) -> Option<&str> {
-        self.lost.as_ref().filter(|it| it.1 > 0.0 && !self.is_open()).map(|it| it.0.as_str())
+        match &self.disk {
+            Disk::Lost { why, left, .. } if *left > 0.0 && !self.is_open() => Some(why),
+            _ => None,
+        }
     }
 
     /// He quits, and the game just began to keep itself. False when that fails and he does not know yet. Then a page tells him, and he can
     /// quit again.
     pub fn leaves(&mut self) -> bool {
-        self.shelf.wait();
-        self.hears();
-        let Some((why, _)) = self.lost.as_ref().filter(|_| !self.warned) else { return true };
-        let why = format!("{}. Quit again to leave without saving.", why.trim_end_matches('.'));
+        self.listens();
+        let Disk::Lost { told: told @ false, .. } = &mut self.disk else { return true };
+        *told = true;
         self.show(Leaf::Pause);
-        (self.says, self.warned) = (why, true);
         false
     }
 
-    /// The game kept itself.
-    pub fn kept(&mut self) {
-        (self.since, self.opened) = (0.0, false);
+    /// Whether the game keeps itself when he quits. Somebody who only opened it to look keeps what he had.
+    pub fn is_new(&self) -> bool {
+        match self.disk {
+            Disk::Opened => self.since > OPENED,
+            Disk::Kept => self.since > SHORT,
+            Disk::Comes(_) | Disk::Lost { .. } => true,
+        }
     }
 
-    /// Whether he did enough since the last time that the game keeps itself when he quits. Somebody who only opened it to look keeps what
-    /// he had. A game from after the end of a scene only begins that scene again. So when the next one does not open, what was kept in this
-    /// one is better and stays.
-    pub fn is_new(&self) -> bool {
-        let has_better = self.stopped.is_some() && !self.opened && self.lost.is_none();
-        !has_better && self.since > if self.opened { OPENED } else { SHORT }
+    /// Whether it does when he pauses. While he reads why he cannot go on or what he loses, nothing else comes in its place.
+    pub fn is_due(&self) -> bool {
+        match self.disk {
+            _ if self.holds_back() => false,
+            Disk::Lost { told, .. } => !told,
+            _ => self.since > PAUSES,
+        }
     }
 
     /// He comes back to this game, which waits behind the first page until he goes on.
     pub fn welcomes(&mut self, kept: &Kept) {
-        self.begins(kept.played);
+        self.begins(kept.played, kept.began);
         self.show(Leaf::Pause);
         self.comes = Some((kept.place.clone(), about(kept).replace("   ", ". ")));
     }
@@ -619,7 +663,7 @@ impl Menu {
 
     /// Seconds of the wall went by. A picture that nobody called good goes back, and then the program has to know.
     pub fn pass(&mut self, seconds: f32) -> Option<Wish> {
-        if let Some((_, left)) = self.lost.as_mut().filter(|_| self.open.is_empty()) {
+        if let (Disk::Lost { left, .. }, true) = (&mut self.disk, self.open.is_empty()) {
             *left -= seconds.min(HITCH);
         }
         let trial = self.trial.as_mut()?;

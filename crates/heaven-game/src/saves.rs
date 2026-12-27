@@ -86,11 +86,20 @@ pub struct Kept {
     /// Seconds that he played, and the second since 1970 at which he kept it.
     pub played: f64,
     pub at: u64,
+    /// The [`stamp`] at which this game was new, which tells it from every other one. 0 when it was kept before this was.
+    pub began: u64,
     /// The name of the picture beside it.
     pub picture: String,
     /// The scene that was on with a strip of its own. Empty while he walked.
     pub scene: String,
     pub saved: Saved,
+}
+
+impl Kept {
+    /// Whether the scene was over. Such a game only begins it again.
+    fn is_over(&self) -> bool {
+        self.saved.story.now.is_none()
+    }
 }
 
 /// Why a file is no game that can be played. In plain words, because he reads it.
@@ -168,6 +177,12 @@ fn turn(folder: &Path) -> Slot {
     Slot::autos().min_by_key(old).unwrap_or(Slot::Auto(1))
 }
 
+/// Whether something in the folder brings him back into the scene that is over in this game.
+fn has_better(folder: &Path, than: &Kept) -> bool {
+    let better = |it: &Kept| (it.began, &it.scene) == (than.began, &than.scene) && !it.is_over();
+    than.is_over() && Slot::autos().chain((1..=SLOTS).map(Slot::Own)).any(|slot| matches!(look(folder, slot), Lies::Game(kept) if better(&kept)))
+}
+
 /// Everything that is kept on this computer.
 pub struct Shelf {
     folder: PathBuf,
@@ -213,16 +228,18 @@ impl Shelf {
 
     /// Writes a game down. The picture goes first under a name of its own, and only then the file that names it. So at every
     /// moment there is a whole game with its own picture.
-    /// Without a slot it is one of those that the game keeps by itself.
+    /// Without a slot it is one of those that the game keeps by itself, and then none from after the end takes the place of a better one.
     fn write(folder: &Path, slot: Option<Slot>, mut kept: Kept, picture: Option<Photo>) -> Result<()> {
         fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;
         let _alone = alone(folder);
+        if slot.is_none() && has_better(folder, &kept) {
+            return Ok(());
+        }
         let name = slot.unwrap_or_else(|| turn(folder)).name();
         kept.version = VERSION;
         kept.picture.clear();
         if let Some(photo) = picture {
-            let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_millis();
-            let file = format!("{name}-{stamp}.png");
+            let file = format!("{name}-{}.png", stamp());
             // A game without a picture is better than none.
             match pack(&small(photo)).and_then(|bytes| settings::write(&folder.join(&file), &bytes)) {
                 Ok(()) => kept.picture = file,
@@ -383,7 +400,12 @@ pub fn date(at: u64, now: u64) -> String {
 
 /// The second since 1970 that it is now.
 pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs()
+    stamp() / 1000
+}
+
+/// The same in thousandths of a second.
+pub fn stamp() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_millis() as u64
 }
 
 #[cfg(test)]

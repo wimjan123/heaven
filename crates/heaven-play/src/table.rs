@@ -10,11 +10,11 @@ use anyhow::{Context, Result};
 use glam::{Quat, Vec2, Vec3};
 use heaven_asset::Lens;
 use heaven_game::{
-    Game, Handles, Play, Ride, StandIn, Story,
+    Game, Handles, Ride, StandIn, Story,
     game::{Files, Opened, around},
     keys::spaced,
     menu::Leaf,
-    saves::{self, Kept, Saved},
+    saves::{self, Kept},
     settings,
     sound::{Heard, Mixer, Order, Score, World},
 };
@@ -50,6 +50,21 @@ pub struct Table {
     near: f32,
     /// What is wrong with files as they lie on the disk now.
     pub wrong: Vec<String>,
+}
+
+/// How it went to go to another scene.
+#[derive(Debug)]
+pub enum Went {
+    On,
+    /// It does not work, for this reason, and the scene before it is on as it was.
+    Stays(anyhow::Error),
+}
+
+/// Does something that can fail, and then goes `back`. An error when that fails as well, with both reasons.
+fn or_back<T>(it: &mut T, goes: impl FnOnce(&mut T) -> Result<()>, back: impl FnOnce(&mut T) -> Result<()>) -> Result<Went> {
+    let Err(why) = goes(it) else { return Ok(Went::On) };
+    back(it).with_context(|| format!("{why:#}. The scene before it does not come back either"))?;
+    Ok(Went::Stays(why))
 }
 
 /// Everything of a scene that is not on yet.
@@ -247,27 +262,27 @@ impl Table {
     }
 
     /// Goes to another scene or another game and draws it for the first time. Something can be wrong that only shows in those pictures. Then
-    /// the scene that was on comes back as it was.
-    pub fn goes_or_stays(&mut self, now: f64, goes: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        let (was, kept) = (self.game.play.clone(), self.game.save());
-        let Err(why) = goes(self).and_then(|()| self.first(now)) else { return Ok(()) };
-        if !Arc::ptr_eq(&was.scene, &self.game.play.scene) {
-            self.comes_back(was, &kept, now).with_context(|| format!("{why:#}. The scene before it does not come back either"))?;
-        }
-        Err(why)
+    /// the scene that was on comes back as it was. An error when that does not work either, and then nothing here is worth keeping.
+    pub fn goes_or_stays(&mut self, now: f64, goes: impl FnOnce(&mut Self) -> Result<()>) -> Result<Went> {
+        let (score, near) = (self.score.clone(), self.near);
+        self.game.sets_aside();
+        let went = or_back(self, |it| goes(it).and_then(|()| it.first(now)), |it| if it.game.has_left() { it.comes_back(score, near, now) } else { Ok(()) });
+        self.game.arrives();
+        went
     }
 
-    fn comes_back(&mut self, was: Play, kept: &Saved, now: f64) -> Result<()> {
+    fn comes_back(&mut self, score: Arc<Score>, near: f32, now: f64) -> Result<()> {
         let hands = self.hands()?;
-        let Opening { scene, score, ride } = self.opens(&was.scene.name)?;
-        self.game.forgets();
-        self.game.comes_back(scene, was, now);
+        self.game.comes_back(hands, now);
+        (self.score, self.near, self.glides, self.drawn) = (score, near, None, false);
         self.rides.clear();
-        self.session.only(&self.game.play.scene.name);
-        self.begins(score, ride, hands)?;
-        self.game.stands_again(kept);
-        self.glides = None;
-        Ok(())
+        // What does not work can fill the card, so that goes first.
+        let name = self.scene().to_owned();
+        self.session.only(&name);
+        let plan = &self.session.stage(&name)?.stage.plan;
+        self.around = around(plan, self.game.play.second(plan));
+        // Behind a page it is there as it was, and a game that is kept now has its picture.
+        self.first(now)
     }
 
     /// The next scene begins when it is time for it. True when one did.
@@ -479,6 +494,7 @@ impl Table {
             place: spaced(self.scene()),
             played: self.game.menu.played,
             at: saves::now(),
+            began: self.game.menu.began,
             scene: self.scene().into(),
             saved: self.game.save(),
             ..Kept::default()
@@ -542,6 +558,24 @@ fn patient(drawn: Result<Vec<Timing>>) -> Result<Vec<Timing>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whoever_cannot_go_on_stays_and_whoever_cannot_go_back_either_has_nothing_left() {
+        let fails = |why: &'static str| {
+            move |tried: &mut Vec<&str>| {
+                tried.push(why);
+                Err(anyhow::anyhow!(why))
+            }
+        };
+        let mut tried = Vec::new();
+        assert!(matches!(or_back(&mut tried, |_| Ok(()), fails("back")), Ok(Went::On)) && tried.is_empty(), "nobody goes back from what works");
+        let went = or_back(&mut tried, fails("no shader"), |_| Ok(()));
+        assert!(matches!(&went, Ok(Went::Stays(why)) if why.to_string() == "no shader"), "{went:?}");
+        // This is not the same to whoever asks, and says both.
+        let why = format!("{:#}", or_back(&mut tried, fails("no shader"), fails("no plan")).unwrap_err());
+        assert!(why.contains("no shader") && why.contains("no plan"), "{why}");
+        assert_eq!(tried, ["no shader", "no shader", "no plan"]);
+    }
 
     #[test]
     fn a_view_that_glides_into_somebody_comes_from_outside() {
