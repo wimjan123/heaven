@@ -122,7 +122,7 @@ impl Shot {
         let local = camera.turn.conjugate() * (at - camera.eye);
         let half = (camera.width / 2.0).tan();
         let high = half * height as f32 / width as f32;
-        (local.y > 0.01).then(|| [0.5 + local.x / local.y / half / 2.0, 0.5 - local.z / local.y / high / 2.0])
+        if local.y > 0.01 { Some([0.5 + local.x / local.y / half / 2.0, 0.5 - local.z / local.y / high / 2.0]) } else { None }
     }
 }
 

@@ -157,17 +157,6 @@ pub struct Frame {
     pub softs: u64,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shared_frame_layout_is_eight_byte_aligned() {
-        assert_eq!(std::mem::size_of::<Frame>() % 8, 0);
-        assert_eq!(std::mem::align_of::<Frame>(), 8);
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct Haze {
@@ -186,3 +175,14 @@ pub const SHADOWS: u8 = 2;
 pub const ROOFS: u8 = 4;
 /// Something that is cloth one sees through, at least in part.
 pub const VEILS: u8 = 8;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_frame_layout_is_eight_byte_aligned() {
+        assert_eq!(std::mem::size_of::<Frame>() % 8, 0);
+        assert_eq!(std::mem::align_of::<Frame>(), 8);
+    }
+}

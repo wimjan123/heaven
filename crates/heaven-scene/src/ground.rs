@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::{
     atlas::{Atlas, Home, Lies},
     location::Location,
-    solid::{Fetch, Shape, Solids, Triangle},
+    solid::{Fetch, Origin, Shape, Solids, Triangle},
 };
 
 /// Something that somebody can use, such as a door.
@@ -105,6 +105,12 @@ fn fetch(store: &Store) -> Fetch {
     Arc::new(move |mesh| triangles(&store, mesh).inspect_err(|why| eprintln!("nobody bumps into {mesh}: {why:#}")).ok())
 }
 
+/// The file of a mesh as it is now. One that is not there has no source, and nobody else gets what came of it.
+fn origin(store: &Store) -> Origin {
+    let store = store.clone();
+    Arc::new(move |mesh| Some((store.raw_path(mesh), store.stamp(mesh).ok()?)))
+}
+
 impl Ground {
     /// `data` is the folder BuildData, and `own` the one that the room builder writes to.
     pub fn open(store: &Store, data: &Path, own: &Path, atlas: &Atlas, name: &str) -> Result<Self> {
@@ -127,8 +133,8 @@ impl Ground {
         Ok(made)
     }
 
-    fn empty(name: &str, fetch: Fetch) -> Self {
-        Self { name: name.into(), solids: Solids::new(fetch), controls: Vec::new(), loose: Vec::new(), arranged: Vec::new(), start: None }
+    fn empty(name: &str, solids: Solids) -> Self {
+        Self { name: name.into(), solids, controls: Vec::new(), loose: Vec::new(), arranged: Vec::new(), start: None }
     }
 
     /// Puts down something that a scene brings along and that carries people, such as fresh snow. It is hidden until somebody says that it is
@@ -151,10 +157,12 @@ impl Ground {
 /// Only boxes, out of BuildData/Places. For a place that has no shape yet, and for tests of how somebody walks.
 fn technical(name: &str, home: &Home) -> Ground {
     let sizes: Vec<Vec3> = home.boxes.iter().map(|it| it.size).collect();
-    let mut made = Ground::empty(name, Arc::new(move |mesh| mesh.rsplit('#').next()?.parse::<usize>().ok().map(|it| Shape::block(Vec3::ZERO, sizes[it]))));
+    // Another place has a `box#0` too, of another size, so these shapes are never common.
+    let fetch: Fetch = Arc::new(move |mesh| mesh.rsplit('#').next()?.parse::<usize>().ok().map(|it| Shape::block(Vec3::ZERO, sizes[it])));
+    let mut made = Ground::empty(name, Solids::new(fetch));
     for (index, block) in home.boxes.iter().enumerate() {
         let place = Affine3A::from_rotation_translation(Quat::from_rotation_z(block.lies.yaw), block.lies.point(block.at));
-        // A piece that somebody can move goes by its name, and a box that moves is never in the tree.
+        // A piece that somebody can move goes by its name, and only such a piece may move.
         let mesh = if block.piece.is_empty() { format!("box#{index}") } else { format!("box/{}#{index}", block.piece) };
         made.solids.stand(&mesh, place, (-block.size / 2.0, block.size / 2.0), !block.piece.is_empty());
     }
@@ -163,7 +171,7 @@ fn technical(name: &str, home: &Home) -> Ground {
 
 /// A place that BuildData describes piece by piece.
 fn location(store: &Store, here: &Location, own: &Path) -> Result<Ground> {
-    let mut made = Ground::empty(&here.name, fetch(store));
+    let mut made = Ground::empty(&here.name, Solids::common(fetch(store), origin(store)));
     // A thousand pieces come from a few folders, and each of those says once what is far away and what of it moves.
     let mut folders: HashMap<String, (Value, Value)> = HashMap::new();
     for piece in here.describe(own)?.pieces {
@@ -262,5 +270,45 @@ mod tests {
         assert_eq!(ground.called("Door", Vec3::new(0.0, 1.0, -3.0)), Some(door.name.as_str()));
         let at = Vec3::from(door.place.translation);
         assert!(at.abs_diff_eq(Vec3::new(0.0, 1.0, -3.0), 1e-4), "it stands at {at}");
+    }
+
+    #[test]
+    fn two_grounds_have_one_shape_until_its_file_changes() {
+        let folder = std::env::temp_dir().join(format!("heaven-ground-common-{}", std::process::id()));
+        let data = folder.join("BuildData");
+        let write = |name: &str, what: Value| {
+            std::fs::create_dir_all(data.join(name).parent().unwrap()).unwrap();
+            std::fs::write(data.join(name), what.to_string()).unwrap();
+        };
+        write("Places/Hall.json", json!({"spots": {"start": {"at": [0, 0, 0]}}}));
+        for (name, size) in [("BoxA", 2.0), ("BoxB", 4.0)] {
+            write(&format!("Places/{name}.json"), json!({"spots": {"start": {"at": [0, 0, 0]}}, "boxes": [{"at": [0, 0, 0], "size": [size, size, size]}]}));
+        }
+        write("Hall/layout.json", json!({"placements": [["Floor", 0, 0, 0]]}));
+        write("Hall/montage.json", json!({}));
+        write("Hall/export.json", json!({}));
+        let floor = |high: f32| {
+            let mut writer = Writer::default();
+            writer.put("points", "f32x3", &[[-1.0f32, -1.0, high], [1.0, -1.0, high], [0.0, 1.0, high]]).put("indices", "u32x3", &[[0u32, 1, 2]]);
+            let about = raw::Skin { axes: "engine".into(), bounds: [[-1.0, -1.0, high], [1.0, 1.0, high]], ..Default::default() };
+            writer.save(&folder.join("raw/Game/Hall/Meshes/Floor.heav"), "mesh", &about).unwrap();
+        };
+        let open = |name: &str| Ground::open(&Store::new(&folder), &data, &folder, &Atlas::open(&data).unwrap(), name).unwrap();
+        let high = |ground: &Ground| ground.solids.floor(Vec3::ZERO, 5.0, 5.0, 0.1).unwrap().high;
+        floor(0.0);
+        let first = open("Hall");
+        assert!(!first.solids.is_here(0));
+        assert_eq!(high(&first), 0.0);
+        let second = open("Hall");
+        assert!(second.solids.is_here(0), "the first one read it already");
+        floor(1.0);
+        let edited = open("Hall");
+        assert!(!edited.solids.is_here(0));
+        assert_eq!([&first, &second, &edited].map(high), [0.0, 0.0, 1.0]);
+        // Both have a `box#0`.
+        let boxes = [open("BoxA"), open("BoxB")];
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!([boxes[0].solids.name(0), boxes[1].solids.name(0)], ["box#0"; 2]);
+        assert_eq!(boxes.each_ref().map(high), [1.0, 2.0]);
     }
 }
