@@ -309,6 +309,14 @@ impl Game {
         self.arrive(Some(was));
     }
 
+    /// The scene that `was` on comes back at the moment that it was in, because the one that he went on to does not work after all. The caller
+    /// brings what he drives and holds as for any scene, and [`Self::stands_again`] puts him back in it.
+    pub fn comes_back(&mut self, opened: Opened, was: Play, now: f64) {
+        self.begin(opened, was.story.clone(), now);
+        self.play = was;
+        self.play.cut = true;
+    }
+
     /// Puts the player where the scene expects him: where he already stands when he comes from the same place.
     fn arrive(&mut self, from: Option<String>) {
         let place = self.play.scene.place.clone();
@@ -433,9 +441,8 @@ impl Game {
         let (Some(hands), Some(roam)) = (&mut self.handles, &mut self.roam) else { return false };
         if self.play.begins.is_none() {
             // The staging does it for him in a directed part.
-            let own = |it: &&heaven_scene::plan::Beat| {
-                it.runs_on && !plan.directs((f64::from(it.from) + 1e-6) / plan.fps()) && self.staging.frees_hands(&it.id)
-            };
+            let own =
+                |it: &&heaven_scene::plan::Beat| it.runs_on && !plan.directs((f64::from(it.from) + 1e-6) / plan.fps()) && self.staging.frees_hands(&it.id);
             let asks = plan.beats().iter().filter(own).filter(|it| hands.asks(&it.id)).map(|it| it.id.clone());
             self.play.begins = Some(if self.play.scene.free { asks.collect() } else { Default::default() });
         }

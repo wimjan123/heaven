@@ -1044,3 +1044,244 @@ fn his_hands_begin_in_a_cue_with_a_vehicle_that_asks_nothing_of_him() {
         }
     }
 }
+
+/// Plays the first scene to its end, with a match in his pockets.
+fn over(name: &str) -> (Folder, Game, Plan, f64) {
+    let (folder, mut game, plan) = game(name).unwrap();
+    game.takes_up("First", Some(Box::new(Pockets(vec!["a match".into()]))));
+    let mut now = 0.0;
+    go(&mut game, &plan, &mut now, 1.5);
+    game.play.answer(&plan, "first_b", &mut Vec::new());
+    go(&mut game, &plan, &mut now, 5.0);
+    assert!(game.play.is_over() && game.next().as_deref() == Some("Second"));
+    game.roam.as_mut().unwrap().put(Lies::new([2.0, -1.0, 0.0].into(), 1.0));
+    (folder, game, plan, now)
+}
+
+#[test]
+fn a_next_scene_that_does_not_open_leaves_the_one_that_is_over() {
+    let (folder, mut game, plan, mut now) = over("does_not_open");
+    let staging = std::fs::read(folder.0.join("BuildData/Story/Second/montage.json")).unwrap();
+    let (kept, ended) = (game.save(), game.play.ended());
+    folder.write("BuildData/Story/Second/montage.json", "half");
+    let story = Story { now: None, ..game.play.story.clone() };
+    let why = game.enter("Second", story.clone(), now).unwrap_err();
+    assert!(format!("{why:#}").contains("montage.json"), "{why:#}");
+    go(&mut game, &plan, &mut now, 0.5);
+    assert_eq!((game.save(), game.play.ended()), (kept.clone(), ended), "nothing of it changed");
+    assert_eq!(game.next().as_deref(), Some("Second"), "so he can try again");
+
+    // Now it opens, and its first picture does not work.
+    folder.write("BuildData/Story/Second/montage.json", staging);
+    let was = game.play.clone();
+    game.enter("Second", story.clone(), now).unwrap();
+    game.takes_up("Second", None);
+    assert_eq!(game.play.story.now.as_ref().unwrap().at, "she_waits");
+    let before = game.open("First").unwrap();
+    game.comes_back(before, was, now);
+    game.takes_up("First", Some(Box::new(Pockets(Vec::new()))));
+    game.stands_again(&kept);
+    go(&mut game, &plan, &mut now, 0.5);
+    assert_eq!((game.save(), game.play.ended()), (kept, ended), "the scene that was over is back with everything in it");
+    assert_eq!(game.next().as_deref(), Some("Second"));
+    game.enter("Second", story, now).unwrap();
+    assert_eq!(game.play.story.now.as_ref().unwrap().at, "she_waits", "and in the end he goes on");
+}
+
+#[test]
+fn a_scene_that_is_not_over_comes_back_in_the_middle_of_it() {
+    let (_folder, mut game, plan) = game("middle").unwrap();
+    let mut now = 0.0;
+    go(&mut game, &plan, &mut now, 1.5);
+    game.roam.as_mut().unwrap().put(Lies::new([2.0, -1.0, 0.0].into(), 1.0));
+    let (was, kept) = (game.play.clone(), game.save());
+    game.forgets();
+    game.enter("Second", Story::default(), now).unwrap();
+    let before = game.open("First").unwrap();
+    game.forgets();
+    game.comes_back(before, was, now);
+    game.stands_again(&kept);
+    go(&mut game, &plan, &mut now, 0.1);
+    assert_eq!((game.save().story, game.save().mark.unwrap().at), (kept.story, kept.mark.unwrap().at));
+}
+
+#[test]
+fn the_page_says_why_the_next_scene_does_not_open_and_he_tries_again_or_quits() {
+    use heaven_game::{
+        Wish,
+        menu::{Leaf, Menu, Turned},
+        saves::{Kept, Lies as Found, Slot},
+    };
+    let home = Folder(std::env::temp_dir().join(format!("heaven-game-stops-{}", std::process::id())));
+    let mut menu = Menu::new(&home.0);
+    let game = |place: &str| Kept { place: place.into(), scene: place.into(), at: 1000, ..Kept::default() };
+    menu.shelf.keep(Slot::Own(1), game("Ridge"), None).unwrap();
+    let rows = |menu: &Menu| menu.reads().unwrap().1.into_iter().map(|it| it.0).collect::<Vec<_>>();
+    // The game kept itself when this scene began, and he played it for some minutes.
+    menu.goes_on();
+    menu.kept();
+    menu.plays(200.0);
+    assert!(menu.is_new() && !menu.holds_back());
+
+    menu.stops("Harbour has no plan");
+    let (_, _, chosen, says) = menu.reads().unwrap();
+    assert_eq!((menu.leaf(), chosen), (Some(Leaf::Games), 0));
+    assert!(says.contains("Harbour has no plan"), "{says}");
+    assert_eq!(rows(&menu)[..2], ["Try again", "Quit"]);
+    assert!(menu.holds_back(), "nothing goes on while he reads");
+    assert!(!menu.is_new(), "a game from after the end does not take the place of a better one");
+    menu.key(Key::Down);
+    menu.key(Key::Up);
+    assert!(menu.reads().unwrap().3.contains("Harbour has no plan"), "it still says so when he comes back to it");
+    // The rows below are still the games that they say.
+    menu.key(Key::Down);
+    menu.key(Key::Down);
+    menu.key(Key::Down);
+    assert_eq!(rows(&menu)[3], "Slot 1");
+    menu.key(Key::Enter);
+    assert_eq!(menu.leaf(), Some(Leaf::Game(Slot::Own(1))));
+    menu.key(Key::Escape);
+    menu.saved(Slot::Own(1), Ok(()));
+    assert_eq!(menu.reads().unwrap().2, 3, "he stands on the slot that he saved in");
+
+    // Every way back to the game tries again, and it stops again.
+    for way in [vec![Key::Up, Key::Up, Key::Up, Key::Enter], vec![Key::Escape, Key::Escape], vec![Key::Shut]] {
+        assert_eq!(way.into_iter().map(|it| menu.key(it)).last(), Some(Turned::Shut));
+        assert!(!menu.is_open() && !menu.holds_back());
+        menu.stops("Harbour has no plan");
+        menu.key(Key::Down);
+        menu.key(Key::Down);
+        menu.key(Key::Down);
+    }
+    menu.stops("Harbour has no plan");
+    menu.key(Key::Down);
+    assert_eq!(menu.key(Key::Enter), Turned::Wish(Wish::Quit));
+    menu.plays(200.0);
+    assert!(!menu.is_new(), "quitting there leaves what is kept as it is");
+    assert!(matches!(menu.shelf.look(Slot::Own(1)), Found::Game(kept) if kept.place == "Ridge"));
+    // Once the scene opens nothing of it is left.
+    menu.goes_on();
+    menu.plays(10.0);
+    menu.show(Leaf::Games);
+    assert!(menu.is_new() && !menu.holds_back() && rows(&menu)[0] == "Autosave");
+
+    // Somebody who began a new game has nothing of it on the disk yet, so that one is kept when he quits.
+    menu.begins(0.0);
+    menu.plays(200.0);
+    menu.stops("Harbour has no plan");
+    assert!(menu.is_new());
+}
+
+#[test]
+fn a_game_that_could_not_keep_itself_says_so_and_does_not_count_as_kept() {
+    use heaven_game::{
+        menu::{Leaf, Menu},
+        saves::{Kept, Slot},
+        settings,
+    };
+    let home = Folder(std::env::temp_dir().join(format!("heaven-game-full-{}", std::process::id())));
+    // Where the folder of the games has to be lies a file.
+    let games = settings::games(&home.0);
+    std::fs::create_dir_all(games.parent().unwrap()).unwrap();
+    std::fs::write(&games, "no folder").unwrap();
+    let mut menu = Menu::new(&home.0);
+    let game = |at: u64| Kept { place: "Ridge".into(), at, ..Kept::default() };
+    // As the window asks in every picture.
+    let hears = |menu: &mut Menu| {
+        for _ in 0..500 {
+            menu.hears();
+            if !menu.is_keeping() {
+                return std::mem::take(&mut menu.notes);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("nobody hears how it went");
+    };
+    menu.plays(70.0);
+    menu.keeps_itself(game(1), None);
+    menu.plays(1.0);
+    let notes = hears(&mut menu);
+    assert!(notes.len() == 1 && notes[0].contains(&games.display().to_string()), "for the log: {notes:?}");
+    assert_eq!(menu.since, 71.0, "everything since the last one is still to be kept");
+    assert!(menu.is_new());
+    // He reads it over the picture for a while, and on the pause screen for as long as it is so.
+    assert!(menu.notice().is_some_and(|it| it.contains(&games.display().to_string())));
+    assert!((0..30).all(|_| menu.pass(0.5).is_none()));
+    assert_eq!(menu.notice(), None);
+    menu.show(Leaf::Pause);
+    assert!(menu.reads().unwrap().3.contains("could not save itself"), "{:?}", menu.reads());
+    // One that fails while he looks at a page is on that page.
+    menu.key(Key::Down);
+    assert!(!menu.reads().unwrap().3.contains("could not save itself"));
+    menu.keeps_itself(game(2), None);
+    hears(&mut menu);
+    assert!(menu.reads().unwrap().3.contains("could not save itself"));
+    // Two in a row, of which nobody heard the first, count once each.
+    menu.keeps_itself(game(3), None);
+    menu.plays(2.0);
+    menu.keeps_itself(game(4), None);
+    assert_eq!((hears(&mut menu).len(), menu.since), (2, 73.0));
+
+    // There is room again.
+    std::fs::remove_file(&games).unwrap();
+    menu.keeps_itself(game(5), None);
+    assert!(hears(&mut menu).is_empty() && menu.since == 0.0 && !menu.is_new());
+    menu.key(Key::Shut);
+    menu.show(Leaf::Pause);
+    assert!(!menu.reads().unwrap().3.contains("could not save itself"));
+    assert!(Slot::autos().any(|it| matches!(menu.shelf.look(it), heaven_game::saves::Lies::Game(_))));
+}
+
+#[test]
+fn whoever_quits_and_loses_something_is_told_before_the_window_goes() {
+    use heaven_game::{
+        Wish,
+        menu::{Leaf, Menu, Turned},
+        saves::Kept,
+        settings,
+    };
+    let home = Folder(std::env::temp_dir().join(format!("heaven-game-leaves-{}", std::process::id())));
+    let games = settings::games(&home.0);
+    std::fs::create_dir_all(games.parent().unwrap()).unwrap();
+    std::fs::write(&games, "no folder").unwrap();
+    let mut menu = Menu::new(&home.0);
+    menu.plays(70.0);
+    let quits = |menu: &mut Menu| {
+        menu.show(Leaf::Pause);
+        menu.key(Key::Up);
+        assert_eq!(menu.key(Key::Enter), Turned::Wish(Wish::Quit));
+        menu.keeps_itself(Kept::default(), None);
+        menu.leaves()
+    };
+    assert!(!quits(&mut menu), "it was not kept, so he hears that first");
+    let (_, _, _, says) = menu.reads().unwrap();
+    assert!(menu.leaf() == Some(Leaf::Pause) && says.contains("could not save itself") && says.contains("Quit again"), "{says}");
+    assert!(quits(&mut menu), "and the second time he goes");
+    // Whoever plays on is told again the next time.
+    menu.key(Key::Shut);
+    menu.plays(70.0);
+    assert!(!quits(&mut menu));
+    std::fs::remove_file(&games).unwrap();
+    assert!(quits(&mut menu), "with nothing lost he just goes");
+}
+
+#[test]
+fn he_sees_the_notice_over_the_picture_and_the_page_draws_with_its_two_rows() {
+    let (_folder, mut game, plan) = game("drawn").unwrap();
+    let games = heaven_game::settings::games(&game.files.root.join("home"));
+    std::fs::create_dir_all(games.parent().unwrap()).unwrap();
+    std::fs::write(&games, "no folder").unwrap();
+    let size = glam::vec2(1920.0, 1080.0);
+    let strokes = |game: &mut Game| {
+        let mut out = Vec::new();
+        game.draw(&plan, None, &heaven_asset::Camera::default(), std::iter::empty(), size, 0.1, &mut out);
+        out.len()
+    };
+    let before = strokes(&mut game);
+    game.menu.keeps_itself(heaven_game::saves::Kept::default(), None);
+    game.menu.shelf.wait();
+    game.menu.hears();
+    assert!(game.menu.notice().is_some() && strokes(&mut game) > before);
+    game.menu.stops("Harbour has no plan");
+    assert!(game.menu.notice().is_none() && strokes(&mut game) > before);
+}

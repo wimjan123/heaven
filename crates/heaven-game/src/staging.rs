@@ -28,9 +28,15 @@ pub(crate) const REACHES: f32 = 0.6;
 /// Where the player has to be: near somebody, or on a spot of the place.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reach {
-    Near { who: String, within: f32 },
+    Near {
+        who: String,
+        within: f32,
+    },
     /// `within` is how near the middle of the spot he has to come. None is on the spot itself, as large as the place has it.
-    At { spot: String, within: Option<f32> },
+    At {
+        spot: String,
+        within: Option<f32>,
+    },
 }
 
 /// What begins a scene in the world.

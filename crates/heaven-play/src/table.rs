@@ -10,11 +10,11 @@ use anyhow::{Context, Result};
 use glam::{Quat, Vec2, Vec3};
 use heaven_asset::Lens;
 use heaven_game::{
-    Game, Handles, Ride, StandIn, Story,
+    Game, Handles, Play, Ride, StandIn, Story,
     game::{Files, Opened, around},
     keys::spaced,
     menu::Leaf,
-    saves::{self, Kept},
+    saves::{self, Kept, Saved},
     settings,
     sound::{Heard, Mixer, Order, Score, World},
 };
@@ -244,6 +244,30 @@ impl Table {
         let story = Story { now: None, ..self.game.play.story.clone() };
         let opened = self.opens(next)?;
         self.goes(opened, story, now, None)
+    }
+
+    /// Goes to another scene or another game and draws it for the first time. Something can be wrong that only shows in those pictures. Then
+    /// the scene that was on comes back as it was.
+    pub fn goes_or_stays(&mut self, now: f64, goes: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let (was, kept) = (self.game.play.clone(), self.game.save());
+        let Err(why) = goes(self).and_then(|()| self.first(now)) else { return Ok(()) };
+        if !Arc::ptr_eq(&was.scene, &self.game.play.scene) {
+            self.comes_back(was, &kept, now).with_context(|| format!("{why:#}. The scene before it does not come back either"))?;
+        }
+        Err(why)
+    }
+
+    fn comes_back(&mut self, was: Play, kept: &Saved, now: f64) -> Result<()> {
+        let hands = self.hands()?;
+        let Opening { scene, score, ride } = self.opens(&was.scene.name)?;
+        self.game.forgets();
+        self.game.comes_back(scene, was, now);
+        self.rides.clear();
+        self.session.only(&self.game.play.scene.name);
+        self.begins(score, ride, hands)?;
+        self.game.stands_again(kept);
+        self.glides = None;
+        Ok(())
     }
 
     /// The next scene begins when it is time for it. True when one did.

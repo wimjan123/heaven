@@ -173,6 +173,8 @@ pub struct Shelf {
     folder: PathBuf,
     /// Writes a game beside the one that is played.
     work: Option<JoinHandle<Result<()>>>,
+    /// How that went, until somebody hears it.
+    went: Option<Result<()>>,
     /// The picture that was asked for last.
     photo: Option<(PathBuf, Option<Arc<Photo>>)>,
 }
@@ -180,7 +182,7 @@ pub struct Shelf {
 impl Shelf {
     /// `home` is the folder of the player.
     pub fn new(home: &Path) -> Self {
-        Self { folder: settings::games(home), work: None, photo: None }
+        Self { folder: settings::games(home), work: None, went: None, photo: None }
     }
 
     fn file(&self, slot: Slot) -> PathBuf {
@@ -239,7 +241,7 @@ impl Shelf {
         Self::write(&self.folder, Some(slot), kept, picture)
     }
 
-    /// The game keeps itself while it goes on. [`Self::wait`] says how it went.
+    /// The game keeps itself while it goes on. [`Self::hears`] says how it went.
     pub fn keeps_itself(&mut self, kept: Kept, picture: Option<Photo>) {
         self.wait();
         self.photo = None;
@@ -249,9 +251,25 @@ impl Shelf {
 
     /// Until nothing is on its way to the disk any more. Call it before the game ends.
     pub fn wait(&mut self) {
-        if let Some(Ok(Err(why))) = self.work.take().map(JoinHandle::join) {
+        let Some(work) = self.work.take() else { return };
+        let went = work.join().unwrap_or_else(|_| Err(anyhow::anyhow!("The part of the game that writes it broke.")));
+        if let Err(why) = &went {
             eprintln!("the game could not keep itself: {why:#}");
         }
+        self.went = Some(went);
+    }
+
+    /// How the game kept itself, once when that is known. It never waits.
+    pub fn hears(&mut self) -> Option<Result<()>> {
+        if self.work.as_ref().is_some_and(JoinHandle::is_finished) {
+            self.wait();
+        }
+        self.went.take()
+    }
+
+    /// Whether a game is still on its way to the disk.
+    pub fn is_busy(&self) -> bool {
+        self.work.is_some()
     }
 
     /// Throws a game away.
