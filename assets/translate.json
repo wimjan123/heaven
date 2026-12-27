@@ -1,0 +1,1839 @@
+{
+  "parents": {
+    "/Heaven/Cloth/worn_leather": {
+      "look": "leather",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "grain": [
+          1.2
+        ],
+        "grain_depth": [
+          0.45
+        ],
+        "crease_depth": [
+          0.45
+        ],
+        "faded": [
+          2.4
+        ],
+        "worn": [
+          0.35
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/creased_leather": {
+      "look": "leather",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "specular": [
+          0.4
+        ],
+        "grain": [
+          1.2
+        ],
+        "grain_depth": [
+          0.55
+        ],
+        "crease": [
+          3.5
+        ],
+        "crease_depth": [
+          0.5
+        ],
+        "faded": [
+          2.4
+        ],
+        "worn": [
+          0.35
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/twill": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          1
+        ],
+        "thread": [
+          0.6
+        ],
+        "relief": [
+          0.5
+        ],
+        "specular": [
+          0.2
+        ],
+        "fuzz": [
+          0.08
+        ],
+        "faded": [
+          1.5
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/denim": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weft": [
+          1.7,
+          1.7,
+          1.7
+        ],
+        "weave": [
+          2
+        ],
+        "thread": [
+          0.8
+        ],
+        "relief": [
+          0.7
+        ],
+        "specular": [
+          0.15
+        ],
+        "fuzz": [
+          0.05
+        ],
+        "faded": [
+          2.2
+        ],
+        "worn": [
+          0.35
+        ],
+        "worn_size": [
+          0.06,
+          0.06,
+          0.13
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/washed_denim": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weft": [
+          2.2,
+          2.2,
+          2.2
+        ],
+        "weave": [
+          2
+        ],
+        "thread": [
+          0.8
+        ],
+        "relief": [
+          0.7
+        ],
+        "specular": [
+          0.15
+        ],
+        "fuzz": [
+          0.05
+        ],
+        "faded": [
+          3.2
+        ],
+        "worn": [
+          0.4
+        ],
+        "worn_size": [
+          0.06,
+          0.06,
+          0.13
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/velvet": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          0
+        ],
+        "thread": [
+          0.4
+        ],
+        "relief": [
+          0.2
+        ],
+        "specular": [
+          0.2
+        ],
+        "fuzz": [
+          0.55
+        ],
+        "crush": [
+          1
+        ],
+        "faded": [
+          2
+        ],
+        "worn": [
+          0.5
+        ],
+        "worn_size": [
+          0.018,
+          0.018,
+          0.035
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/chiffon": {
+      "look": "fabric",
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          0
+        ],
+        "thread": [
+          0.55
+        ],
+        "relief": [
+          0.45
+        ],
+        "specular": [
+          0.15
+        ],
+        "fuzz": [
+          0.14
+        ],
+        "through": [
+          0.35
+        ],
+        "faded": [
+          1.4
+        ]
+      }
+    },
+    "/Heaven/Cloth/jersey": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          4
+        ],
+        "thread": [
+          0.6
+        ],
+        "relief": [
+          0.45
+        ],
+        "specular": [
+          0.2
+        ],
+        "fuzz": [
+          0.06
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/openwork": {
+      "look": "net",
+      "textures": {
+        "alpha": "Lace",
+        "threads": "Lace"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "alpha_scale": [
+          "Across",
+          "Up"
+        ],
+        "alpha_channel": [
+          0
+        ],
+        "threads_scale": [
+          "Across",
+          "Up"
+        ]
+      },
+      "clip": 0.3333,
+      "widest": {
+        "threads": 2048
+      }
+    },
+    "/Heaven/Cloth/metal": {
+      "look": "metal",
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ]
+      }
+    },
+    "/Heaven/Cloth/tartan": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          1
+        ],
+        "thread": [
+          0.8
+        ],
+        "relief": [
+          0.5
+        ],
+        "specular": [
+          0.12
+        ],
+        "fuzz": [
+          0.25
+        ],
+        "melange": [
+          0.3
+        ],
+        "check": [
+          0.075
+        ],
+        "check_color": [
+          0.07,
+          0.07,
+          0.09
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/pane": {
+      "look": "clear",
+      "clear": true,
+      "two_sided": true,
+      "values": {
+        "tint": [
+          "Color"
+        ],
+        "facing": [
+          0.03
+        ],
+        "rough": [
+          "Roughness"
+        ]
+      }
+    },
+    "/Heaven/Cloth/hide": {
+      "look": "leather",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "specular": [
+          0.35
+        ],
+        "grain": [
+          1.3
+        ],
+        "grain_depth": [
+          0.45
+        ],
+        "crease": [
+          7
+        ],
+        "crease_depth": [
+          0.22
+        ],
+        "faded": [
+          1.35
+        ],
+        "worn": [
+          0.25
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/plush": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          0
+        ],
+        "thread": [
+          0.4
+        ],
+        "relief": [
+          0.2
+        ],
+        "specular": [
+          0.2
+        ],
+        "fuzz": [
+          0.6
+        ],
+        "crush": [
+          0.45
+        ],
+        "faded": [
+          1.25
+        ],
+        "worn": [
+          0.3
+        ],
+        "worn_size": [
+          0.05,
+          0.05,
+          0.11
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/solid": {
+      "look": "plain",
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ]
+      }
+    },
+    "/Heaven/Cloth/linen": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          0
+        ],
+        "thread": [
+          0.8
+        ],
+        "relief": [
+          0.7
+        ],
+        "specular": [
+          0.18
+        ],
+        "fuzz": [
+          0.12
+        ],
+        "melange": [
+          0.45
+        ],
+        "gaps": [
+          0.5
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/cotton": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          0
+        ],
+        "thread": [
+          0.35
+        ],
+        "relief": [
+          0.35
+        ],
+        "specular": [
+          0.2
+        ],
+        "fuzz": [
+          0.08
+        ],
+        "melange": [
+          0.15
+        ],
+        "gaps": [
+          0.35
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/canvas": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          0
+        ],
+        "thread": [
+          1.2
+        ],
+        "relief": [
+          0.9
+        ],
+        "specular": [
+          0.18
+        ],
+        "fuzz": [
+          0.08
+        ],
+        "melange": [
+          0.4
+        ],
+        "faded": [
+          1.35
+        ],
+        "worn": [
+          0.35
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/wool": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          1
+        ],
+        "thread": [
+          0.8
+        ],
+        "relief": [
+          0.5
+        ],
+        "specular": [
+          0.12
+        ],
+        "fuzz": [
+          0.3
+        ],
+        "felt": [
+          0.55
+        ],
+        "melange": [
+          0.35
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/knit": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          4
+        ],
+        "thread": [
+          2.4
+        ],
+        "relief": [
+          1.0
+        ],
+        "specular": [
+          0.12
+        ],
+        "fuzz": [
+          0.3
+        ],
+        "melange": [
+          0.3
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/chunky_knit": {
+      "look": "jumper",
+      "textures": {
+        "normal_map": "Normal",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/faded_denim": {
+      "look": "jeans",
+      "textures": {
+        "normal_map": "Normal",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/fine_velvet": {
+      "look": "pile",
+      "textures": {
+        "normal_map": "Normal",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/rib_knit": {
+      "look": "jumper",
+      "textures": {
+        "normal_map": "Normal",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "rib": [
+          1
+        ],
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/fine_rib": {
+      "look": "jumper",
+      "textures": {
+        "normal_map": "Normal",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "rib": [
+          1
+        ],
+        "stitch": [
+          2.2,
+          1.8
+        ],
+        "fuzz": [
+          0.2
+        ],
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/satin": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          3
+        ],
+        "thread": [
+          0.32
+        ],
+        "relief": [
+          0.35
+        ],
+        "specular": [
+          0.3
+        ],
+        "fuzz": [
+          0.12
+        ],
+        "melange": [
+          0.12
+        ],
+        "gaps": [
+          0.3
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/silk": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          0
+        ],
+        "thread": [
+          0.45
+        ],
+        "relief": [
+          0.65
+        ],
+        "specular": [
+          0.16
+        ],
+        "fuzz": [
+          0.2
+        ],
+        "melange": [
+          0.4
+        ],
+        "gaps": [
+          0.35
+        ],
+        "faded": [
+          1.25
+        ],
+        "worn": [
+          0.15
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/plain": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "Normal",
+        "surface_map": "Surface",
+        "sheet_map": "Sheet"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "print": [
+          "Print"
+        ],
+        "print_size": [
+          "PrintWide",
+          "PrintHigh"
+        ],
+        "print_color": [
+          "PrintColor"
+        ],
+        "weave": [
+          0
+        ],
+        "thread": [
+          0.5
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024,
+        "sheet_map": 1024
+      }
+    },
+    "/Heaven/Cloth/mapped": {
+      "look": "fabric",
+      "textures": {
+        "color_map": "Color",
+        "normal_map": "Normal",
+        "surface_map": "Surface"
+      },
+      "values": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "weave": [
+          4
+        ],
+        "thread": [
+          0.9
+        ],
+        "relief": [
+          0.4
+        ],
+        "specular": [
+          "Specular"
+        ],
+        "fuzz": [
+          0.12
+        ],
+        "wet": [
+          "Wet"
+        ],
+        "gaps": [
+          0.35
+        ]
+      },
+      "widest": {
+        "normal_map": 2048,
+        "surface_map": 1024
+      }
+    },
+    "/Heaven/Cloth/sheer": {
+      "look": "veil",
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "around": [
+          "Around"
+        ],
+        "weave": [
+          0
+        ],
+        "denier": [
+          "Denier"
+        ],
+        "specular": [
+          0.35
+        ],
+        "fuzz": [
+          0.22
+        ],
+        "through": [
+          0.3
+        ]
+      }
+    },
+    "/Heaven/Cloth/fishnet": {
+      "look": "veil",
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "around": [
+          "Around"
+        ],
+        "weave": [
+          1
+        ],
+        "cell": [
+          0.0125,
+          0.0125
+        ],
+        "thread": [
+          0.0008
+        ],
+        "specular": [
+          0.3
+        ]
+      }
+    },
+    "/Heaven/Cloth/fine_fishnet": {
+      "look": "veil",
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "around": [
+          "Around"
+        ],
+        "weave": [
+          1
+        ],
+        "cell": [
+          0.0058,
+          0.0058
+        ],
+        "thread": [
+          0.0005
+        ],
+        "specular": [
+          0.3
+        ]
+      }
+    },
+    "/Heaven/Cloth/wide_fishnet": {
+      "look": "veil",
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "around": [
+          "Around"
+        ],
+        "weave": [
+          1
+        ],
+        "cell": [
+          0.029,
+          0.029
+        ],
+        "thread": [
+          0.0013
+        ],
+        "knot": [
+          1.9
+        ],
+        "specular": [
+          0.3
+        ]
+      }
+    },
+    "/Heaven/Cloth/mesh": {
+      "look": "veil",
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "around": [
+          "Around"
+        ],
+        "weave": [
+          3
+        ],
+        "cell": [
+          0.0027,
+          0.0027
+        ],
+        "thread": [
+          0.0008
+        ],
+        "specular": [
+          0.3
+        ],
+        "fuzz": [
+          0.1
+        ]
+      }
+    },
+    "/Heaven/Cloth/tulle": {
+      "look": "veil",
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "around": [
+          "Around"
+        ],
+        "weave": [
+          3
+        ],
+        "cell": [
+          0.0017,
+          0.0017
+        ],
+        "thread": [
+          0.00024
+        ],
+        "specular": [
+          0.3
+        ],
+        "fuzz": [
+          0.1
+        ]
+      }
+    },
+    "/Heaven/Cloth/airy": {
+      "look": "veil",
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "around": [
+          "Around"
+        ],
+        "weave": [
+          0
+        ],
+        "denier": [
+          28
+        ],
+        "specular": [
+          0.15
+        ],
+        "fuzz": [
+          0.25
+        ],
+        "through": [
+          0.5
+        ]
+      }
+    },
+    "/Heaven/Cloth/lace": {
+      "look": "veil",
+      "textures": {
+        "pattern": "Pattern"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "around": [
+          "Around"
+        ],
+        "weave": [
+          4
+        ],
+        "cell": [
+          0.096,
+          0.128
+        ],
+        "specular": [
+          0.25
+        ]
+      },
+      "widest": {
+        "pattern": 2048
+      }
+    },
+    "/Heaven/Cloth/lace_edge": {
+      "look": "veil",
+      "textures": {
+        "pattern": "Pattern"
+      },
+      "values": {
+        "color": [
+          "Color"
+        ],
+        "rough": [
+          "Roughness"
+        ],
+        "weave": [
+          5
+        ],
+        "cell": [
+          "Point",
+          "Wide"
+        ],
+        "thread": [
+          0.0013
+        ],
+        "specular": [
+          0.25
+        ]
+      },
+      "widest": {
+        "pattern": 2048
+      }
+    },
+    "/Heaven/Ink": {
+      "look": "skin",
+      "textures": {
+        "ink": "Mask"
+      },
+      "values": {
+        "ink_color": [
+          0.045,
+          0.085,
+          0.13
+        ],
+        "ink_curve": [
+          0.75
+        ],
+        "ink_strength": [
+          "Ink"
+        ],
+        "knit_strength": [
+          {
+            "Knit": 1.0326087
+          }
+        ]
+      }
+    },
+    "/Engine/EngineMaterials/WorldGridMaterial": {
+      "hide": true
+    },
+    "/Engine/EngineMaterials/DefaultMaterial": {
+      "hide": true
+    },
+    "/MetaHumanCharacter/Lookdev_UHM/Skin/Materials/M_skin_unified_baked": {
+      "look": "skin",
+      "textures": {
+        "color_map": "Basecolor Baked",
+        "normal_map": "Normal Baked",
+        "masks": "SRMF Baked",
+        "scatter_map": "Scatter Baked",
+        "micro_normal": "Micro Skin Details Normal",
+        "micro_cavity": "Micro Skin Details Cavity",
+        "fold_normal_1": "Normal Animated Delta wm1",
+        "fold_normal_2": "Normal Animated Delta wm2",
+        "fold_normal_3": "Normal Animated Delta wm3",
+        "fold_color_1": "Basecolor Animated Delta cm1",
+        "fold_color_2": "Basecolor Animated Delta cm2",
+        "fold_color_3": "Basecolor Animated Delta cm3",
+        "fold_mask_1a": "/MetaHumanCharacter/Lookdev_UHM/Skin/Textures/Skin_Animated/T_head_wm1_msk_01",
+        "fold_mask_1b": "/MetaHumanCharacter/Lookdev_UHM/Skin/Textures/Skin_Animated/T_head_wm1_msk_02",
+        "fold_mask_1c": "/MetaHumanCharacter/Lookdev_UHM/Skin/Textures/Skin_Animated/T_head_wm1_msk_03",
+        "fold_mask_1d": "/MetaHumanCharacter/Lookdev_UHM/Skin/Textures/Skin_Animated/T_head_wm1_msk_04a",
+        "fold_mask_2a": "/MetaHumanCharacter/Lookdev_UHM/Skin/Textures/Skin_Animated/T_head_wm2_msk_01",
+        "fold_mask_2b": "/MetaHumanCharacter/Lookdev_UHM/Skin/Textures/Skin_Animated/T_head_wm2_msk_02",
+        "fold_mask_2c": "/MetaHumanCharacter/Lookdev_UHM/Skin/Textures/Skin_Animated/T_head_wm2_msk_03a",
+        "fold_mask_3a": "/MetaHumanCharacter/Lookdev_UHM/Skin/Textures/Skin_Animated/T_head_wm3_msk_01",
+        "fold_mask_3b": "/MetaHumanCharacter/Lookdev_UHM/Skin/Textures/Skin_Animated/T_head_wm3_msk_02",
+        "fold_mask_lips": "/MetaHumanCharacter/Lookdev_UHM/Skin/Textures/Skin_Animated/T_head_wm13_msk_01"
+      },
+      "values": {
+        "micro_scale": [
+          "Micro Skin Tiling"
+        ],
+        "rough_scale": [
+          "Roughness Adjust"
+        ],
+        "specular_scale": [
+          "Spec Adjust"
+        ]
+      },
+      "widest": {
+        "color_map": 2048,
+        "masks": 2048,
+        "fold_mask_1a": 512,
+        "fold_mask_1b": 512,
+        "fold_mask_1c": 512,
+        "fold_mask_1d": 512,
+        "fold_mask_2a": 512,
+        "fold_mask_2b": 512,
+        "fold_mask_2c": 512,
+        "fold_mask_3a": 512,
+        "fold_mask_3b": 512,
+        "fold_mask_lips": 512
+      }
+    },
+    "/MetaHumanCharacter/Materials/M_Hide": {
+      "hide": true
+    },
+    "/MetaHumanCharacter/Lookdev_UHM/Eye/Materials/M_eye_occlusion_unified": {
+      "hide": true
+    },
+    "/MetaHumanCharacter/Materials/M_Eyelashes_Cards": {
+      "hide": true
+    },
+    "/MetaHumanCharacter/Materials/M_Facial_Hair": {
+      "hide": true
+    },
+    "/MetaHumanCharacter/Materials/M_hair_v4": {
+      "look": "strand",
+      "textures": {
+        "streak_mask": "HighlightsMask"
+      },
+      "values": {
+        "melanin": [
+          "hairMelanin"
+        ],
+        "redness": [
+          "hairRedness"
+        ],
+        "dye": [
+          "hairDye"
+        ],
+        "rough": [
+          "HairRoughness"
+        ],
+        "melanin_fine": [
+          "MelaninVariationFine"
+        ],
+        "melanin_coarse": [
+          "MelaninVariationRough"
+        ],
+        "red_varies": [
+          "RedVariation"
+        ],
+        "rough_varies": [
+          "RoughnessVariation"
+        ],
+        "shine_low": [
+          "Spec0"
+        ],
+        "shine_high": [
+          "Spec1"
+        ],
+        "shine": [
+          "SpecFront"
+        ],
+        "frizz": [
+          "Scraggle"
+        ],
+        "streaks": [
+          "Highlights"
+        ],
+        "streak_melanin": [
+          "HighlightsMelanin"
+        ],
+        "streak_redness": [
+          "HighlightsRedness"
+        ],
+        "streak_dye": [
+          "HighlightshairDye"
+        ],
+        "streak_from": [
+          "HighlightsRootDistance"
+        ],
+        "streak_strength": [
+          "HighlightsIntensity"
+        ]
+      }
+    },
+    "/MetaHumanCharacter/Lookdev_UHM/Skin/Materials/M_skin_unified_UI": {
+      "look": "skin",
+      "textures": {
+        "color_map": "Basecolor",
+        "normal_map": "Normal",
+        "micro_normal": "Micro Skin Details Normal",
+        "micro_cavity": "Micro Skin Details Cavity"
+      },
+      "values": {
+        "micro_scale": [
+          "Micro Skin Tiling"
+        ],
+        "rough_scale": [
+          1
+        ],
+        "specular_scale": [
+          0.9
+        ]
+      }
+    },
+    "/MetaHumanCharacter/Materials/MI_Skin_Body_MHC": {
+      "look": "skin",
+      "textures": {
+        "color_map": "Basecolor",
+        "normal_map": "Normal",
+        "micro_normal": "Micro Skin Details Normal",
+        "micro_cavity": "Micro Skin Details Cavity"
+      },
+      "values": {
+        "micro_scale": [
+          "Micro Skin Tiling"
+        ],
+        "rough_scale": [
+          1
+        ],
+        "specular_scale": [
+          0.9
+        ],
+        "tone": [
+          "rbias",
+          "gbias",
+          "bbias"
+        ],
+        "tone_varies": [
+          "rgain",
+          "ggain",
+          "bgain"
+        ]
+      }
+    },
+    "/MetaHumanCharacter/Optional/Clothing/Common/Materials/M_fabric_simpler": {
+      "look": "fabric",
+      "textures": {
+        "normal_map": "normalmap"
+      },
+      "values": {
+        "color": [
+          "diffuse_color_1"
+        ],
+        "weave": [
+          4
+        ],
+        "thread": [
+          0.8
+        ],
+        "relief": [
+          0.4
+        ],
+        "rough": [
+          0.85
+        ],
+        "specular": [
+          0.2
+        ],
+        "fuzz": [
+          0.12
+        ]
+      }
+    },
+    "/MetaHumanCharacter/Materials/MI_Eye_Left_MHC": {
+      "look": "eye",
+      "textures": {
+        "white_map": "Sclera Basecolor",
+        "white_normal": "Sclera Normal",
+        "iris_map": "Iris",
+        "iris_normal": "Iris Normal"
+      },
+      "values": {
+        "white_tint": [
+          "Sclera Color Multiply"
+        ],
+        "iris_tint": [
+          "Iris Color Multiply"
+        ]
+      },
+      "widest": {
+        "white_map": 1024,
+        "white_normal": 1024,
+        "iris_map": 1024,
+        "iris_normal": 1024
+      }
+    },
+    "/MetaHumanCharacter/Materials/MI_Eye_Right_MHC": {
+      "look": "eye",
+      "textures": {
+        "white_map": "Sclera Basecolor",
+        "white_normal": "Sclera Normal",
+        "iris_map": "Iris",
+        "iris_normal": "Iris Normal"
+      },
+      "values": {
+        "white_tint": [
+          "Sclera Color Multiply"
+        ],
+        "iris_tint": [
+          "Iris Color Multiply"
+        ]
+      },
+      "widest": {
+        "white_map": 1024,
+        "white_normal": 1024,
+        "iris_map": 1024,
+        "iris_normal": 1024
+      }
+    },
+    "/MetaHumanCharacter/Lookdev_UHM/Eye/Materials/M_eye_eyeball_unified": {
+      "look": "eye",
+      "textures": {
+        "white_map": "Sclera Basecolor Baked",
+        "white_normal": "Sclera Normal Baked",
+        "iris_map": "Iris Basecolor Baked",
+        "iris_normal": "Iris Normal Baked"
+      },
+      "widest": {
+        "white_map": 1024,
+        "white_normal": 1024,
+        "iris_map": 1024,
+        "iris_normal": 1024
+      }
+    },
+    "/MetaHumanCharacter/Lookdev_UHM/Eye/Materials/M_eye_lacrimal_fluid_unified": {
+      "look": "flesh",
+      "film": true,
+      "values": {
+        "rough": [
+          0.07
+        ],
+        "specular": [
+          0.6
+        ],
+        "scatter": [
+          0
+        ]
+      }
+    },
+    "/MetaHumanCharacter/Lookdev_UHM/Teeth/Materials/M_teeth_unified": {
+      "look": "flesh",
+      "textures": {
+        "color_map": "Basecolor Baked",
+        "normal_map": "Normal Baked",
+        "masks": "SRM Baked"
+      },
+      "values": {
+        "color": [
+          0.74,
+          0.72,
+          0.75
+        ],
+        "rough": [
+          1
+        ],
+        "specular": [
+          1.6
+        ],
+        "scatter": [
+          0.7
+        ],
+        "coat": [
+          0.7
+        ]
+      },
+      "widest": {
+        "normal_map": 1024,
+        "masks": 1024
+      }
+    }
+  }
+}

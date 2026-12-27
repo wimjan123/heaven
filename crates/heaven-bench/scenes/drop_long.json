@@ -1,0 +1,60 @@
+{
+  "about": "A stiff board of 1.7 m is let go beside somebody, lands on its rear edge, falls flat and has to end exactly at a place.",
+  "people": {
+    "one": {
+      "score": {
+        "about": "Holds a board beside her and lets it fall",
+        "fps": 60,
+        "duration": 3.5,
+        "beats": [
+          {
+            "time": 0,
+            "intent": "Look at the board",
+            "energy": 0.2,
+            "gaze": [-0.42, -0.6, 0.5],
+            "contacts": [
+              {"part": "left_foot", "at": [0.1, 0.02, 0.0], "friction": 0.75, "start": 0.0, "end": 3.5},
+              {"part": "right_foot", "at": [-0.1, 0.02, 0.0], "friction": 0.75, "start": 0.0, "end": 3.5}
+            ]
+          },
+          {"time": 1.5, "intent": "Look where it lies", "energy": 0.2, "lead": 0.05, "gaze": [-0.42, -0.7, 0.0]}
+        ]
+      }
+    }
+  },
+  "props": {
+    "board": {
+      "is": {
+        "about": "A stiff board of 1.7 m x 9 cm",
+        "weight": 2.6,
+        "feel": [0.35, 0.15, 2.0],
+        "solids": [{"hull": {"box": [0.045, 0.85, 0.007]}}],
+        "anchors": {"grip": {"at": [0, 0, 0.007], "along": [0, -1, 0], "out": [0, 0, 1], "wide": 0.014, "long": 0.2}}
+      },
+      "starts": "held"
+    }
+  },
+  "acts": [
+    {
+      "does": "takes",
+      "who": "one",
+      "hand": "right",
+      "prop": "board",
+      "anchor": "grip",
+      "grip": {"palm": ["thumb", "index", "middle", "ring", "little"]},
+      "from": 0.0,
+      "until": 1.4,
+      "goes": 0.7
+    },
+    {
+      "does": "goes",
+      "prop": "board",
+      "anchor": "grip",
+      "to": {"world": {"at": [-0.42, -0.2, 0.72]}},
+      "from": 0.1,
+      "until": 0.9,
+      "along": [0, -0.98058068, 0.19611614]
+    },
+    {"does": "falls", "prop": "board", "from": 1.4, "lands": {"at": {"at": [-0.42, -0.24, 0.007], "metres": 0.06, "degrees": 6}}}
+  ]
+}

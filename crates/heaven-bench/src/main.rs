@@ -1,0 +1,81 @@
+//! ```text
+//! heaven-bench show --case <name> | --played <file> --out <folder>
+//!                   [--from s] [--until s] [--every n] [--film] [--heat] [--grasp n]... [--save <file>]
+//! heaven-bench gate [--case <name>] [--write]
+//! ```
+
+#![forbid(unsafe_code)]
+
+use std::{path::PathBuf, process::ExitCode, str::FromStr};
+
+use anyhow::{Context, Result, bail};
+use heaven_bench::{
+    case::{self, Case},
+    gate,
+    show::{Wanted, show},
+};
+
+const HELP: &str =
+    "heaven-bench show --case <name>|--played <file> --out <folder> [--from s] [--until s] [--every n] [--film] [--heat] [--grasp n] [--save file]
+heaven-bench gate [--case <name>] [--write]";
+
+fn main() -> ExitCode {
+    match run(std::env::args().skip(1).collect()) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(why) => {
+            eprintln!("{why:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: Vec<String>) -> Result<bool> {
+    let mut args = args.into_iter();
+    let what = args.next();
+    let mut args = args.peekable();
+    let mut wanted = Wanted::default();
+    let (mut name, mut file, mut save, mut write) = (None, None, None, false);
+    fn next<T: FromStr>(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<T>
+    where
+        T::Err: std::error::Error + Send + Sync + 'static,
+    {
+        args.next().with_context(|| format!("{flag} needs something behind it"))?.parse().with_context(|| format!("what stands behind {flag}"))
+    }
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--case" => name = Some(next::<String>(&mut args, &flag)?),
+            "--write" => write = true,
+            _ if what.as_deref() != Some("show") => bail!("{flag} is nothing that this knows\n{HELP}"),
+            "--played" => file = Some(next::<PathBuf>(&mut args, &flag)?),
+            "--out" => wanted.out = next(&mut args, &flag)?,
+            "--from" => wanted.from = next(&mut args, &flag)?,
+            "--until" => wanted.until = Some(next(&mut args, &flag)?),
+            "--every" => wanted.every = Some(next(&mut args, &flag)?),
+            "--film" => wanted.film = true,
+            "--heat" => wanted.heat = true,
+            "--grasp" => wanted.grasps.push(next(&mut args, &flag)?),
+            "--save" => save = Some(next::<PathBuf>(&mut args, &flag)?),
+            _ => bail!("{flag} is nothing that this knows\n{HELP}"),
+        }
+    }
+    match what.as_deref() {
+        Some("gate") => gate::run(name.as_deref(), write),
+        Some("show") => {
+            let case = match (name, file) {
+                (Some(name), None) => Case::open(&name)?,
+                (None, Some(file)) => Case::read(&file)?,
+                _ => bail!("say one thing to show: --case {} or --played <file>", case::names()?.join("|")),
+            };
+            if let Some(path) = save {
+                case.save(&path)?;
+            }
+            show(&case, &wanted)?;
+            Ok(true)
+        }
+        _ => {
+            println!("{HELP}");
+            Ok(what.is_none())
+        }
+    }
+}

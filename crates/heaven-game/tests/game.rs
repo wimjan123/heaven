@@ -1,0 +1,856 @@
+//! A small scene played as somebody would, without a window and without a card: he walks to a thing, looks at it, waits for nobody, is
+//! directed for a while, and goes on into the next scene from where he stands.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+};
+
+use anyhow::Result;
+use glam::Vec3;
+use heaven_asset::Fonts;
+use heaven_game::{
+    Game, Held, Key, Story, What,
+    game::{Files, around},
+    handles::{Handles, Pressed, Tells},
+    ride::{Drawn, Hums, Part, Ride, Spots},
+};
+use heaven_scene::{Lies, plan::Plan};
+use serde_json::{Value, json};
+
+const TEXT: &str = r#"title: First
+place: Box
+cast: One, Two
+kind: story
+control: free
+---
+<<cue opens>>
+<<jump First_Around>>
+===
+title: First_Around
+---
+-> Look at the table #look:table #once #line:first_a
+    <<jump First_Around>>
+-> Go to the door #look:door #line:first_b
+    <<cue she_comes>>
+    Two: Here I am. #line:first_c
+===
+"#;
+const AFTER_A_LINE: &str = r#"title: Second
+place: Box
+cast: One, Two
+kind: story
+after: First
+control: free
+---
+Two: I am over there. #line:second_b
+<<cue she_waits>>
+Two: There you are. #line:second_a
+===
+"#;
+const AFTER: &str = r#"title: Second
+place: Box
+cast: One, Two
+kind: story
+after: First
+control: free
+---
+<<cue she_waits>>
+<<cue he_lights>>
+Two: There you are. #line:second_a
+===
+"#;
+
+struct Folder(PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Folder {
+    fn write(&self, name: &str, data: impl AsRef<[u8]>) {
+        let path = self.0.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+    }
+
+    /// Beats one after the other, each with its seconds, and where it loops when it waits.
+    fn plan(&self, scene: &str, beats: &[(&str, &str, u32, Option<u32>, i32)], directs: Value) -> Plan {
+        let (mut rows, mut at) = (Vec::new(), 0);
+        for (id, kind, seconds, again, before) in beats {
+            let end = at + 30 * seconds;
+            rows.push(json!({"id": id, "kind": kind, "in": at, "out": end, "speak": at, "hush": end, "loop": again.map_or(-1, |it| i64::from(at + it)),
+                "runsOn": *id == "he_lights", "ends": false, "before": before}));
+            at = end;
+        }
+        // A camera that stands at the table and looks along +Y, which is -Y of the files.
+        let camera: Vec<u8> = (0..=at)
+            .flat_map(|_| [100.0f32, -100.0, 150.0, 0.0, 0.0, -0.707_106_77, 0.707_106_77, 74.0, 4.0, 200.0, 0.0, 1.0, 1.0, 0.0])
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        self.write(&format!("Saved/Scenes/{scene}/Camera.bin"), camera);
+        let plan = json!({"scene": scene, "key": "k", "fps": 30, "frames": at, "place": "Box", "origin": [0, 0, 0], "yaw": 0, "beats": rows, "cast": [], "sounds": [],
+            "background": null, "lamps": [], "directs": directs, "glide": 1.0,
+            "camera": {"file": "Camera.bin", "channels": ["fov", "fstop", "focus", "blur", "light", "lids", "smear"]}});
+        self.write(&format!("Saved/Scenes/{scene}/plan.json"), plan.to_string());
+        Plan::open(&self.0.join(format!("Saved/Scenes/{scene}/plan.json")), |_| anyhow::bail!("no clips")).unwrap()
+    }
+}
+
+fn game(name: &str) -> Result<(Folder, Game, Plan)> {
+    let folder = Folder(std::env::temp_dir().join(format!("heaven-game-{name}-{}", std::process::id())));
+    folder.write("BuildData/Game.json", r#"{"player": "One", "first": "First"}"#);
+    folder.write("BuildData/Motion/leaps.json", include_str!("leaps.json"));
+    folder.write(
+        "BuildData/Places/Box.json",
+        r#"{"spots": {"start": {"at": [0, 0, 0]}, "table": {"at": [1, 1, 0], "bearing": 0}, "door": {"at": [0, 3, 0], "bearing": 0}},
+            "boxes": [{"at": [0, 0, -0.1], "size": [20, 20, 0.2]}]}"#,
+    );
+    folder.write("BuildData/Story/First/First.yarn", TEXT);
+    folder.write(
+        "BuildData/Story/First/montage.json",
+        r#"{"player": {"at": "start"}, "looks": {"table": {"at": "table", "high": 0.8}, "door": {"at": "door", "high": 1.2}}}"#,
+    );
+    folder.write("BuildData/Story/Second/Second.yarn", AFTER);
+    folder.write(
+        "BuildData/Story/Second/montage.json",
+        r#"{"starts": {"after": "First"}, "player": {"at": "start"}, "cues": {"she_waits": {"take": 1, "loop": 2, "waits": {"at": "door"}}}}"#,
+    );
+    let beats = [("opens", "Cue", 1, None, -1), ("first_a", "Choice", 3, Some(30), 0), ("she_comes", "Cue", 2, None, 1), ("first_c", "Line", 2, None, 2)];
+    let plan = folder.plan("First", &beats, json!([[120, 240]]));
+    let home = folder.0.join("home");
+    let game = Game::new(Files::new(&folder.0, &home), &home, Fonts::empty(), "First", Story::default())?;
+    Ok((folder, game, plan))
+}
+
+/// Lets seconds pass, in pictures.
+fn go(game: &mut Game, plan: &Plan, now: &mut f64, seconds: f64) {
+    for _ in 0..(seconds * 60.0) as usize {
+        *now += 1.0 / 60.0;
+        let there = around(plan, game.play.second(plan));
+        game.until(plan, *now, &there);
+        let staged = plan.at(game.play.second(plan)).view.map(|it| heaven_asset::Camera {
+            eye: it.at,
+            turn: it.turn * glam::Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2),
+            width: 1.3,
+            lens: None,
+        });
+        game.view(plan, staged.unwrap(), &there, 1.0 / 60.0);
+    }
+}
+
+fn turn_to(game: &mut Game, at: [f32; 3]) {
+    game.roam.as_mut().unwrap().walker.look_at(at.into());
+}
+
+#[test]
+fn he_looks_at_things_in_any_order_and_the_story_goes_on() {
+    let (folder, mut game, plan) = game("looks").unwrap();
+    let mut now = 0.0;
+    go(&mut game, &plan, &mut now, 1.5);
+    assert_eq!(game.prompt(), None, "nothing is near him");
+    // He walks to the table.
+    turn_to(&mut game, [1.0, 1.0, 0.8]);
+    game.roam.as_mut().unwrap().held.ahead = true;
+    go(&mut game, &plan, &mut now, 0.8);
+    game.roam.as_mut().unwrap().held.ahead = false;
+    turn_to(&mut game, [1.0, 1.6, 0.8]);
+    go(&mut game, &plan, &mut now, 0.5);
+    assert_eq!(game.prompt().as_deref(), Some("Look at the table"));
+    game.key(&plan, Key::Use);
+    go(&mut game, &plan, &mut now, 1.0);
+    assert_eq!(game.prompt(), None, "he looked at it, and once is enough");
+    // To the door, where the staging takes over.
+    turn_to(&mut game, [0.0, 3.6, 1.2]);
+    game.roam.as_mut().unwrap().held.ahead = true;
+    go(&mut game, &plan, &mut now, 1.3);
+    game.roam.as_mut().unwrap().held.ahead = false;
+    turn_to(&mut game, [0.0, 3.6, 1.2]);
+    go(&mut game, &plan, &mut now, 0.4);
+    assert_eq!(game.prompt().as_deref(), Some("Go to the door"));
+    game.key(&plan, Key::Use);
+    go(&mut game, &plan, &mut now, 0.5);
+    assert!(game.is_directed(&plan), "the camera has him now");
+    go(&mut game, &plan, &mut now, 4.0);
+    assert!(game.play.is_over());
+    assert!(game.happened.iter().any(|it| it.what == What::Begins("first_c".into())));
+    assert_eq!(game.next().as_deref(), Some("Second"));
+
+    // He goes on from where the camera left him, and she waits until he is at the door.
+    let beats = [("she_waits", "Cue", 3, Some(30), -1), ("second_a", "Line", 2, None, 0)];
+    let plan = folder.plan("Second", &beats, json!([]));
+    let story = Story { now: None, ..game.play.story.clone() };
+    game.enter("Second", story, now).unwrap();
+    go(&mut game, &plan, &mut now, 0.2);
+    let feet = game.roam.as_ref().unwrap().walker.feet;
+    assert!(feet.distance(Vec3::new(1.0, 1.0, 0.0)) < 0.2, "the camera left him at the table, and he stands at {feet}");
+    go(&mut game, &plan, &mut now, 6.0);
+    assert_eq!(game.play.story.now.as_ref().unwrap().at, "she_waits", "he is not there yet");
+    game.roam.as_mut().unwrap().put(heaven_scene::Lies::new([0.0, 3.0, 0.0].into(), 0.0));
+    go(&mut game, &plan, &mut now, 0.3);
+    assert_eq!(game.play.story.now.as_ref().unwrap().at, "second_a");
+}
+
+/// Something that he can ride from the start, and whose motor starts when somebody turns the key.
+#[derive(Default)]
+struct Cart(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Ride for Cart {
+    fn begins(&mut self, _: &str, _: Option<&Value>, _: Spots) -> Result<()> {
+        Ok(())
+    }
+    fn tick(&mut self, _: &Held, _: Vec3, _: Vec3, _: f32, _: Spots) -> Vec<String> {
+        self.0.swap(false, Relaxed).then(|| "Starts".into()).into_iter().collect()
+    }
+    fn prompt(&self, _: Vec3) -> Option<String> {
+        None
+    }
+    fn uses(&mut self) {}
+    fn view(&self) -> Option<heaven_asset::Camera> {
+        None
+    }
+    fn stands(&self) -> Option<heaven_scene::Lies> {
+        None
+    }
+    fn drawn(&self) -> Drawn {
+        Drawn::default()
+    }
+    fn hums(&self) -> Vec<Hums> {
+        Vec::new()
+    }
+    fn save(&self) -> Value {
+        Value::Null
+    }
+    fn load(&mut self, _: &Value) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The name of the line or cue that is on after he stood at the door for a while, and after the motor started.
+fn at_the_door(name: &str, goes_on: &Value) -> [String; 2] {
+    let (folder, mut game, _) = game(name).unwrap();
+    let cue = json!({"take": 1, "loop": 2, "waits": {"at": "door"}, "vehicle": {"goes_on": goes_on}});
+    let staging = json!({"starts": {"after": "First"}, "player": {"at": "start"}, "cues": {"she_waits": cue}});
+    folder.write("BuildData/Story/Second/montage.json", staging.to_string());
+    let beats = [("she_waits", "Cue", 3, Some(30), -1), ("second_a", "Line", 9, None, 0)];
+    let plan = folder.plan("Second", &beats, json!([]));
+    let key = Arc::<AtomicBool>::default();
+    let mut now = 0.0;
+    game.enter("Second", Story::default(), now).unwrap();
+    game.ride = Some(Box::new(Cart(key.clone())));
+    game.roam.as_mut().unwrap().put(heaven_scene::Lies::new([0.0, 3.0, 0.0].into(), 0.0));
+    let mut then = |started: bool| {
+        key.store(started, Relaxed);
+        go(&mut game, &plan, &mut now, 3.5);
+        game.play.story.now.as_ref().unwrap().at.clone()
+    };
+    [then(false), then(true)]
+}
+
+#[test]
+fn a_cue_can_wait_for_the_motor_and_not_for_the_place() {
+    assert_eq!(at_the_door("either", &json!({"event": "Starts"})), ["second_a", "second_a"], "whichever comes first");
+    assert_eq!(at_the_door("only", &json!({"event": "Starts", "only": true})), ["she_waits", "second_a"], "he is at the door, but the motor is off");
+}
+
+/// Something that has him from the first picture, stands where somebody puts it, and writes down which cues were behind him.
+#[derive(Clone, Default)]
+struct Raft(Arc<Mutex<(Vec3, Vec<String>)>>);
+
+impl Ride for Raft {
+    fn begins(&mut self, _: &str, _: Option<&Value>, _: Spots) -> Result<()> {
+        Ok(())
+    }
+    fn passes(&mut self, cue: &str, _: &Value, ends: Option<heaven_scene::Lies>, _: Spots) -> Result<()> {
+        let mut it = self.0.lock().unwrap();
+        it.1.push(cue.into());
+        it.0 = ends.map_or(it.0, |it| it.at);
+        Ok(())
+    }
+    fn tick(&mut self, _: &Held, _: Vec3, _: Vec3, _: f32, _: Spots) -> Vec<String> {
+        Vec::new()
+    }
+    fn prompt(&self, _: Vec3) -> Option<String> {
+        None
+    }
+    fn uses(&mut self) {}
+    fn view(&self) -> Option<heaven_asset::Camera> {
+        None
+    }
+    fn stands(&self) -> Option<heaven_scene::Lies> {
+        Some(heaven_scene::Lies::new(self.0.lock().unwrap().0, 0.0))
+    }
+    fn drawn(&self) -> Drawn {
+        Drawn::default()
+    }
+    fn hums(&self) -> Vec<Hums> {
+        Vec::new()
+    }
+    fn save(&self) -> Value {
+        json!(self.0.lock().unwrap().0.to_array())
+    }
+    fn load(&mut self, from: &Value) -> Result<()> {
+        self.0.lock().unwrap().0 = Vec3::from_array(serde_json::from_value(from.clone())?);
+        Ok(())
+    }
+}
+
+/// The second scene with something that carries him to the door, where its first cue waits for him for at least three seconds.
+fn carried(name: &str) -> (Folder, Game, Plan, Raft) {
+    let (folder, mut game, _) = game(name).unwrap();
+    let cue = json!({"take": 3, "loop": 2, "waits": {"at": "door"}, "vehicle": {"name": "Raft"}});
+    let staging = json!({"starts": {"after": "First"}, "player": {"at": "start"}, "cues": {"she_waits": cue}});
+    folder.write("BuildData/Story/Second/montage.json", staging.to_string());
+    let plan = folder.plan("Second", &[("she_waits", "Cue", 5, Some(90), -1), ("second_a", "Line", 9, None, 0)], json!([]));
+    game.enter("Second", Story::default(), 0.0).unwrap();
+    let raft = Raft::default();
+    game.ride = Some(Box::new(raft.clone()));
+    (folder, game, plan, raft)
+}
+
+#[test]
+fn whoever_drove_past_the_spot_does_not_have_to_come_back() {
+    let on = |game: &Game| game.play.story.now.as_ref().unwrap().at.clone();
+    let (_folder, mut game, plan, raft) = carried("drove_past");
+    let mut now = 0.0;
+    go(&mut game, &plan, &mut now, 1.0);
+    let never = game.save();
+    raft.0.lock().unwrap().0 = Vec3::new(0.0, 3.0, 0.0);
+    go(&mut game, &plan, &mut now, 0.3);
+    raft.0.lock().unwrap().0 = Vec3::new(0.0, -2.0, 0.0);
+    go(&mut game, &plan, &mut now, 0.3);
+    let kept = game.save();
+    assert_eq!((on(&game).as_str(), never.came, kept.came), ("she_waits", false, true));
+    go(&mut game, &plan, &mut now, 2.5);
+    assert_eq!(on(&game), "second_a", "he passed the door in the first seconds of the cue");
+    // The same in a game that was kept between the door and the end of the cue, and not in one from before the door.
+    for (kept, then) in [(kept, "second_a"), (never, "she_waits")] {
+        let kept = serde_json::from_str::<heaven_game::saves::Saved>(&serde_json::to_string(&kept).unwrap()).unwrap();
+        game.enter("Second", kept.story.clone(), now).unwrap();
+        game.ride = Some(Box::new(raft.clone()));
+        game.stands_again(&kept);
+        go(&mut game, &plan, &mut now, 4.0);
+        assert_eq!(on(&game), then);
+    }
+}
+
+#[test]
+fn somebody_who_comes_in_halfway_is_where_the_cue_before_ends() {
+    let (_folder, mut game, plan, raft) = carried("halfway");
+    assert!(game.play.seek(&Story::default(), &plan, 6.0));
+    let mut now = 0.0;
+    go(&mut game, &plan, &mut now, 0.2);
+    let it = raft.0.lock().unwrap();
+    assert_eq!(it.1, ["she_waits"]);
+    assert!(it.0.distance(Vec3::new(0.0, 3.0, 0.0)) < 1.0, "the door is where that cue waited for him, and he is at {}", it.0);
+}
+
+/// Something that he does with his hands in one cue, and that is done when somebody says so.
+/// It also begins `he_lights`.
+struct Buckle(&'static str, Arc<AtomicBool>);
+
+impl Handles for Buckle {
+    fn enters(&mut self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn begins(&mut self, cue: &str) -> bool {
+        cue == self.0
+    }
+    fn is_done(&self, _: &str) -> bool {
+        self.1.load(Relaxed)
+    }
+    fn asks(&self, cue: &str) -> bool {
+        cue == "he_lights" && cue == self.0
+    }
+    fn began(&self, _: &str) -> bool {
+        self.1.load(Relaxed)
+    }
+    fn ends(&mut self, _: &str) {}
+    fn holds_him(&self) -> bool {
+        false
+    }
+    fn prompt(&self, _: &heaven_asset::Camera, _: Spots) -> Option<(String, f32)> {
+        None
+    }
+    fn wants(&self, _: Spots) -> Option<(Vec3, Vec3)> {
+        None
+    }
+    fn tick(&mut self, _: Pressed, _: &heaven_asset::Camera, _: f32, _: Spots) -> Vec<Tells> {
+        Vec::new()
+    }
+    fn view(&self, camera: heaven_asset::Camera) -> heaven_asset::Camera {
+        camera
+    }
+    fn drawn(&self, _: &heaven_asset::Camera) -> Vec<Part> {
+        Vec::new()
+    }
+    fn save(&self) -> Value {
+        Value::Null
+    }
+    fn load(&mut self, _: &Value) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The line that is on after so many seconds with something in his hands, and when it began. He is done after `done` seconds.
+fn with_his_hands(name: &str, done: f64, seconds: f64) -> (String, f64) {
+    let (folder, mut game, _) = game(name).unwrap();
+    let beats = [("she_waits", "Cue", 3, Some(30), -1), ("second_a", "Line", 9, None, 0)];
+    let plan = folder.plan("Second", &beats, json!([]));
+    let is_done = Arc::<AtomicBool>::default();
+    game.enter("Second", Story::default(), 0.0).unwrap();
+    game.handles = Some(Box::new(Buckle("she_waits", is_done.clone())));
+    game.roam.as_mut().unwrap().put(heaven_scene::Lies::new([0.0, 3.0, 0.0].into(), 0.0));
+    let mut now = 0.0;
+    go(&mut game, &plan, &mut now, done.min(seconds));
+    assert_eq!(game.play.story.now.as_ref().unwrap().at, "she_waits", "it lasts until he did it");
+    is_done.store(true, Relaxed);
+    go(&mut game, &plan, &mut now, seconds - done);
+    let moment = game.play.story.now.as_ref().unwrap();
+    (moment.at.clone(), moment.since)
+}
+
+#[test]
+fn whoever_takes_long_with_his_hands_misses_nothing_of_what_comes_after() {
+    let (at, since) = with_his_hands("hands", 20.0, 20.5);
+    assert!(at == "second_a" && (since - 20.0).abs() < 0.1, "{at} began at {since:.1} s, and he was busy for 20 s");
+}
+
+#[test]
+fn a_cue_on_the_way_waits_until_he_begins_it() {
+    let (folder, mut game, _) = game("asks").unwrap();
+    let beats = [("she_waits", "Cue", 3, Some(30), -1), ("he_lights", "Cue", 2, None, 0), ("second_a", "Line", 3, None, 1)];
+    let plan = folder.plan("Second", &beats, json!([]));
+    let begins = |game: &Game, what: &str| game.happened.iter().any(|it| it.what == What::Begins(what.into()));
+    for presses in [true, false] {
+        let mut now = 0.0;
+        let pressed = Arc::<AtomicBool>::default();
+        game.happened.clear();
+        game.enter("Second", Story::default(), 0.0).unwrap();
+        game.handles = Some(Box::new(Buckle("he_lights", pressed.clone())));
+        game.roam.as_mut().unwrap().put(heaven_scene::Lies::new([0.0, 3.0, 0.0].into(), 0.0));
+        for _ in 0..8 {
+            go(&mut game, &plan, &mut now, 1.0);
+        }
+        assert_eq!(game.play.held(&plan).unwrap().0, "he_lights");
+        assert!((1.0..3.0).contains(&game.play.second(&plan)), "the loop before it goes on: {}", game.play.second(&plan));
+        assert!(begins(&game, "she_waits") && !begins(&game, "he_lights"));
+        assert_eq!(game.says(&plan), None, "nobody reads the line behind it yet");
+        let ahead = game.play.ahead(&plan, now + 9.0);
+        assert!(!ahead.is_empty() && ahead.iter().all(|it| it.strip.end <= 3.01), "nothing of it is heard yet: {ahead:?}");
+        if presses {
+            pressed.store(true, Relaxed);
+            go(&mut game, &plan, &mut now, 0.5);
+            assert!((3.4..3.6).contains(&game.play.second(&plan)) && begins(&game, "he_lights"), "{}", game.play.second(&plan));
+            go(&mut game, &plan, &mut now, 2.0);
+            assert!(game.play.held(&plan).is_none() && game.play.second(&plan) > 5.0, "and it goes on from there: {}", game.play.second(&plan));
+        } else {
+            go(&mut game, &plan, &mut now, 70.0);
+            assert!(game.play.held(&plan).is_some(), "whoever plays has all the time");
+        }
+    }
+}
+
+#[test]
+fn a_film_goes_on_without_what_nobody_gets_done_and_a_player_has_all_the_time() {
+    let at = |name: &str, led: bool| {
+        let (folder, mut game, _) = game(name).unwrap();
+        let beats = [("she_waits", "Cue", 3, Some(30), -1), ("second_a", "Line", 9, None, 0)];
+        let plan = folder.plan("Second", &beats, json!([]));
+        game.enter("Second", Story::default(), 0.0).unwrap();
+        game.handles = Some(Box::new(Buckle("she_waits", Arc::default())));
+        game.roam.as_mut().unwrap().put(Lies::new([0.0, 3.0, 0.0].into(), 0.0));
+        for picture in 0..65 * 30 {
+            let there = around(&plan, game.play.second(&plan));
+            if led {
+                game.leads(&plan, None, &there, 1.0 / 30.0);
+            }
+            game.until(&plan, f64::from(picture) / 30.0, &there);
+        }
+        game.play.story.now.as_ref().unwrap().at.clone()
+    };
+    assert_eq!([at("film", true), at("patient", false)], ["second_a", "she_waits"]);
+}
+
+#[test]
+fn a_cue_that_loops_from_its_first_picture_waits_for_him_after_a_line() {
+    let (folder, mut game, _) = game("loops").unwrap();
+    folder.write("BuildData/Story/Second/Second.yarn", AFTER_A_LINE);
+    let beats = [("second_b", "Line", 1, None, -1), ("she_waits", "Cue", 2, Some(0), 0), ("second_a", "Line", 9, None, 1)];
+    let plan = folder.plan("Second", &beats, json!([]));
+    let mut now = 0.0;
+    game.enter("Second", Story::default(), now).unwrap();
+    // The one who gives the answers of a film runs along in every game, also when he has none to give.
+    let mut sits = heaven_game::StandIn::default();
+    let mut then = |game: &mut Game, seconds: f64| {
+        for _ in 0..(seconds * 60.0) as usize {
+            now += 1.0 / 60.0;
+            let there = around(&plan, game.play.second(&plan));
+            game.until(&plan, now, &there);
+            sits.until(&mut game.play, &plan, now, &mut game.happened).unwrap();
+        }
+        game.play.story.now.as_ref().unwrap().at.clone()
+    };
+    assert_eq!(then(&mut game, 0.9), "second_b");
+    let ahead = game.play.ahead(&plan, 5.0);
+    assert!(ahead.last().unwrap().strip.start >= 3.0, "the sound of the line behind the cue is there in time: {ahead:?}");
+    assert_eq!(then(&mut game, 1.0), "she_waits", "he is not at the door yet");
+    game.roam.as_mut().unwrap().put(Lies::new([0.0, 3.0, 0.0].into(), 0.0));
+    assert_eq!(then(&mut game, 0.2), "second_a", "he is, and it goes on");
+}
+
+#[test]
+fn a_kept_game_begins_where_he_stood_also_when_the_camera_has_him() {
+    let (_folder, mut game, plan) = game("camera").unwrap();
+    let (mut now, spot) = (0.0, Vec3::new(2.0, -1.0, 0.0));
+    let feet = |game: &Game| game.roam.as_ref().unwrap().walker.feet;
+    let opens = |game: &mut Game, story: Story, now| {
+        game.forgets();
+        game.enter("First", story, now).unwrap();
+    };
+    go(&mut game, &plan, &mut now, 1.5);
+    let start = feet(&game);
+    game.roam.as_mut().unwrap().put(Lies::new(spot, 1.0));
+    let saved = game.save();
+    // He goes on until the staging has the view, from somewhere else in the same place.
+    game.roam.as_mut().unwrap().put(Lies::new([0.0, 2.4, 0.0].into(), 0.0));
+    turn_to(&mut game, [0.0, 3.6, 1.2]);
+    go(&mut game, &plan, &mut now, 0.2);
+    game.key(&plan, Key::Use);
+    go(&mut game, &plan, &mut now, 0.5);
+    assert!(game.is_directed(&plan));
+    opens(&mut game, saved.story.clone(), now);
+    game.stands_again(&saved);
+    go(&mut game, &plan, &mut now, 0.1);
+    assert!(!game.is_directed(&plan) && feet(&game).distance(spot) < 0.01, "he stands at {}", feet(&game));
+    opens(&mut game, Story::default(), now);
+    assert!(feet(&game).distance(start) < 0.01, "a new game begins at its beginning, and not at {}", feet(&game));
+}
+
+#[test]
+fn whoever_goes_away_finds_the_game_waiting() {
+    let (_folder, mut game, plan) = game("away").unwrap();
+    go(&mut game, &plan, &mut 0.0, 1.5);
+    game.rests();
+    assert!(game.stands_still());
+    game.menu.show(heaven_game::menu::Leaf::Games);
+    game.rests();
+    assert_eq!(game.menu.leaf(), Some(heaven_game::menu::Leaf::Games), "a page that he had open is still there");
+    game.key(&plan, Key::Escape);
+    game.key(&plan, Key::Escape);
+    assert!(!game.stands_still(), "and he goes on when he wants");
+}
+
+#[test]
+fn a_kept_game_goes_on_where_he_stood() {
+    let (_folder, mut game, plan) = game("kept").unwrap();
+    let mut now = 0.0;
+    go(&mut game, &plan, &mut now, 1.5);
+    game.roam.as_mut().unwrap().put(heaven_scene::Lies::new([2.0, -1.0, 0.0].into(), 1.0));
+    let saved = game.save();
+    let text = serde_json::to_string(&saved).unwrap();
+    let saved: heaven_game::saves::Saved = serde_json::from_str(&text).unwrap();
+    game.roam.as_mut().unwrap().put(heaven_scene::Lies::default());
+    game.enter("First", saved.story.clone(), now).unwrap();
+    game.stands_again(&saved);
+    let walker = &game.roam.as_ref().unwrap().walker;
+    assert!(walker.feet.distance([2.0, -1.0, 0.0].into()) < 0.01 && (walker.yaw - 1.0).abs() < 1e-4);
+    assert_eq!(game.play.story.now.as_ref().unwrap().at, "first_a");
+    assert!(Path::new(&game.files.root).exists());
+}
+
+/// Pockets that get one thing fuller in every scene.
+struct Pockets(Vec<String>);
+
+impl Handles for Pockets {
+    fn enters(&mut self, scene: &str) -> Result<()> {
+        self.0.push(scene.into());
+        Ok(())
+    }
+    fn begins(&mut self, _: &str) -> bool {
+        false
+    }
+    fn is_done(&self, _: &str) -> bool {
+        true
+    }
+    fn ends(&mut self, _: &str) {}
+    fn holds_him(&self) -> bool {
+        false
+    }
+    fn prompt(&self, _: &heaven_asset::Camera, _: Spots) -> Option<(String, f32)> {
+        None
+    }
+    fn wants(&self, _: Spots) -> Option<(Vec3, Vec3)> {
+        None
+    }
+    fn tick(&mut self, _: Pressed, _: &heaven_asset::Camera, _: f32, _: Spots) -> Vec<Tells> {
+        Vec::new()
+    }
+    fn view(&self, camera: heaven_asset::Camera) -> heaven_asset::Camera {
+        camera
+    }
+    fn drawn(&self, _: &heaven_asset::Camera) -> Vec<Part> {
+        Vec::new()
+    }
+    fn save(&self) -> Value {
+        json!(self.0)
+    }
+    fn load(&mut self, from: &Value) -> Result<()> {
+        self.0 = serde_json::from_value(from.clone())?;
+        Ok(())
+    }
+}
+
+#[test]
+fn another_game_begins_with_empty_pockets() {
+    let (_folder, mut game, _) = game("pockets").unwrap();
+    let empty = || -> Option<Box<dyn Handles>> { Some(Box::new(Pockets(Vec::new()))) };
+    let begins = |game: &mut Game, name: &str, hands| {
+        game.enter(name, Story::default(), 0.0).unwrap();
+        game.takes_up(name, hands);
+    };
+    begins(&mut game, "First", empty());
+    begins(&mut game, "Second", None);
+    let kept = game.save();
+    assert_eq!(kept.hands, json!(["First", "Second"]), "he takes it along into the next scene");
+    begins(&mut game, "First", empty());
+    assert_eq!(game.save().hands, json!(["First"]), "nothing of the game before");
+    // A game that was kept before he had pockets, and one with something in them.
+    begins(&mut game, "Second", empty());
+    game.stands_again(&heaven_game::saves::Saved { hands: Value::Null, ..kept.clone() });
+    assert_eq!(game.save().hands, json!(["Second"]));
+    begins(&mut game, "Second", empty());
+    game.stands_again(&kept);
+    assert_eq!(game.save().hands, json!(["First", "Second"]));
+}
+
+/// Something to drive that writes down what it hears, and counts how often it moved.
+struct Listens {
+    heard: Arc<Mutex<Vec<String>>>,
+    moved: u64,
+}
+
+impl Ride for Listens {
+    fn begins(&mut self, cue: &str, asks: Option<&Value>, _: Spots) -> Result<()> {
+        self.heard.lock().unwrap().push(format!("{cue} {}", asks.map_or("asks nothing", |it| it["name"].as_str().unwrap())));
+        Ok(())
+    }
+
+    fn tick(&mut self, _: &Held, _: glam::Vec3, _: glam::Vec3, _: f32, _: Spots) -> Vec<String> {
+        self.moved += 1;
+        Vec::new()
+    }
+
+    fn prompt(&self, _: glam::Vec3) -> Option<String> {
+        None
+    }
+
+    fn uses(&mut self) {}
+
+    fn view(&self) -> Option<heaven_asset::Camera> {
+        None
+    }
+
+    fn stands(&self) -> Option<Lies> {
+        None
+    }
+
+    fn drawn(&self) -> Drawn {
+        Drawn::default()
+    }
+
+    fn hums(&self) -> Vec<Hums> {
+        Vec::new()
+    }
+
+    fn save(&self) -> Value {
+        json!({"moved": self.moved})
+    }
+
+    fn load(&mut self, from: &Value) -> Result<()> {
+        self.moved = from["moved"].as_u64().unwrap();
+        self.heard.lock().unwrap().push(format!("moved {}", self.moved));
+        Ok(())
+    }
+}
+
+/// The first scene with a vehicle in its first cue, and what that hears from now on.
+fn drives(folder: &Folder, game: &mut Game, now: f64) -> Arc<Mutex<Vec<String>>> {
+    folder.write(
+        "BuildData/Story/First/montage.json",
+        r#"{"player": {"at": "start"}, "cues": {"opens": {"take": 1, "vehicle": {"name": "Cart"}}},
+            "looks": {"table": {"at": "table", "high": 0.8}, "door": {"at": "door", "high": 1.2}}}"#,
+    );
+    game.enter("First", Story::default(), now).unwrap();
+    brings(game)
+}
+
+/// As the program around the game does it after every scene that it enters.
+fn brings(game: &mut Game) -> Arc<Mutex<Vec<String>>> {
+    let heard = Arc::default();
+    assert!(game.ride.is_none(), "the one of the scene before is still there");
+    game.ride = Some(Box::new(Listens { heard: Arc::clone(&heard), moved: 0 }));
+    heard
+}
+
+#[test]
+fn a_kept_game_has_its_vehicle_where_it_was() {
+    let (folder, mut game, plan) = game("drives").unwrap();
+    let mut now = 0.0;
+    let heard = drives(&folder, &mut game, now);
+    go(&mut game, &plan, &mut now, 1.5);
+    assert_eq!(*heard.lock().unwrap(), ["opens Cart", "first_a asks nothing"]);
+    let first = game.save();
+    assert!(first.ride["moved"].as_u64().unwrap() > 80);
+    // He looks at the table, and the choice comes back. The cue with the vehicle is behind him now.
+    game.play.answer(&plan, "first_a", &mut Vec::new());
+    go(&mut game, &plan, &mut now, 0.5);
+    let later = game.save();
+    assert!(later.story.now.as_ref().unwrap().past.contains(&"opens".to_owned()));
+
+    for (saved, tells) in [(first, ["moved", "opens Cart"].as_slice()), (later, &["opens Cart", "moved", "first_a asks nothing"])] {
+        let text = serde_json::to_string(&saved).unwrap();
+        let saved: heaven_game::saves::Saved = serde_json::from_str(&text).unwrap();
+        game.enter("First", saved.story.clone(), now).unwrap();
+        let heard = brings(&mut game);
+        game.stands_again(&saved);
+        assert_eq!(game.save().ride, saved.ride, "a game that is kept again at once loses nothing");
+        go(&mut game, &plan, &mut now, 0.1);
+        // It hears what was asked before it is put back, and what is asked now after that.
+        let moved = format!("moved {}", saved.ride["moved"]);
+        let tells: Vec<_> = tells.iter().map(|it| if *it == "moved" { moved.as_str() } else { it }).collect();
+        assert_eq!(*heard.lock().unwrap(), tells);
+    }
+}
+
+#[test]
+fn a_scene_that_begins_again_has_a_vehicle_that_begins_again() {
+    let (folder, mut game, plan) = game("again").unwrap();
+    let mut now = 0.0;
+    drives(&folder, &mut game, now);
+    go(&mut game, &plan, &mut now, 0.5);
+    game.enter("First", Story::default(), now).unwrap();
+    let heard = brings(&mut game);
+    go(&mut game, &plan, &mut now, 0.5);
+    assert_eq!(*heard.lock().unwrap(), ["opens Cart"]);
+}
+
+#[test]
+fn a_game_that_was_kept_before_vehicles_were_still_opens() {
+    let old = r#"{"story": {"finished": ["First"]}, "mark": {"place": "Box", "at": [1, 2, 0], "yaw": 0.5, "pitch": 0}}"#;
+    let saved: heaven_game::saves::Saved = serde_json::from_str(old).unwrap();
+    assert!(saved.ride.is_null() && saved.mark.is_some());
+    assert!(!serde_json::to_string(&saved).unwrap().contains("ride"), "a scene without a vehicle says nothing about one");
+}
+
+#[test]
+fn a_scene_on_its_own_begins_on_the_floor_of_its_eyes() {
+    let (folder, game, _) = game("storeys").unwrap();
+    folder.write(
+        "BuildData/Places/Box.json",
+        r#"{"spots": {"start": {"at": [0, 0, 0]}, "table": {"at": [1, 1, 0]}, "door": {"at": [0, 3, 0]}},
+            "boxes": [{"at": [0, 0, -0.1], "size": [20, 20, 0.2]}, {"at": [0, 0, -3.6], "size": [20, 20, 0.2]}, {"at": [0, 0, -7.1], "size": [20, 20, 0.2]}]}"#,
+    );
+    // The mark lies on the lowest floor. Standing, sitting, and eyes as high as those of somebody tall.
+    for (eye, floor) in [(5.1, -3.5), (1.2, -7.0), (8.7, 0.0)] {
+        folder.write("BuildData/Story/Second/montage.json", json!({"mark": {"at": [0, 0, -7]}, "player": {"at": [2, 0, eye]}}).to_string());
+        let story = Story::default();
+        let fresh = Game::new(game.files.clone(), &folder.0.join("home"), Fonts::empty(), "Second", story).unwrap();
+        let feet = fresh.roam.as_ref().unwrap().walker.feet;
+        assert!((feet.z - floor).abs() < 0.01, "eyes at {eye} stand on {} instead of {floor}", feet.z);
+    }
+}
+
+#[test]
+fn somebody_who_is_led_past_his_spot_comes_back_to_it() {
+    let (folder, game, _) = game("past").unwrap();
+    // The spot looks at a table some steps on, and he is between the two, half a metre past it.
+    folder.write(
+        "BuildData/Places/Box.json",
+        r#"{"spots": {"start": {"at": [0, 0, 0]}, "door": {"at": [0, 3, 0], "bearing": 0, "radius": 0.4}},
+            "boxes": [{"at": [0, 0, -0.1], "size": [20, 20, 0.2]}, {"at": [0, 4.5, 0.5], "size": [2, 0.7, 1]}]}"#,
+    );
+    let beats = [("she_waits", "Cue", 1, Some(30), -1), ("second_a", "Line", 9, None, 0)];
+    let plan = folder.plan("Second", &beats, json!([]));
+    let mut fresh = Game::new(game.files.clone(), &folder.0.join("home"), Fonts::empty(), "Second", Story::default()).unwrap();
+    fresh.roam.as_mut().unwrap().put(heaven_scene::Lies::new([0.0, 3.5, 0.0].into(), 0.0));
+    let mut now = 0.0;
+    for _ in 0..390 {
+        now += 1.0 / 30.0;
+        let there = around(&plan, fresh.play.second(&plan));
+        fresh.leads(&plan, None, &there, 1.0 / 30.0);
+        fresh.until(&plan, now, &there);
+    }
+    assert!(fresh.play.is_over(), "he stands at {}", fresh.roam.as_ref().unwrap().walker.feet);
+    assert!(fresh.notes.is_empty(), "{:?}", fresh.notes);
+}
+
+#[test]
+fn thoughts_stand_in_a_file_of_their_own() {
+    let (folder, game, _) = game("thoughts").unwrap();
+    let opens = || Game::new(game.files.clone(), &folder.0.join("home"), Fonts::empty(), "Second", Story::default());
+    assert!(opens().unwrap().staging.aims.is_empty());
+    folder.write("BuildData/Story/Second/thoughts.json", r#"{"she_waits": {"says": "Out.", "again": "The door."}}"#);
+    assert_eq!(opens().unwrap().staging.aims["she_waits"].again, "The door.");
+    // A name that the scene no longer has would never be thought of, and nobody would know.
+    folder.write("BuildData/Story/Second/thoughts.json", r#"{"she_waited": {"says": "Out."}}"#);
+    let said = opens().map_or_else(|why| format!("{why:#}"), |it| it.stuck.unwrap_or_default());
+    assert!(said.contains("thoughts.json") && said.contains("she_waited"), "{said}");
+}
+
+#[test]
+fn whoever_comes_back_finds_his_last_game() {
+    use heaven_game::{
+        Wish,
+        menu::{Leaf, Menu, Turned},
+        saves::{Kept, Shelf, Slot},
+    };
+    let home = std::env::temp_dir().join(format!("heaven-game-comes-back-{}", std::process::id()));
+    std::fs::remove_dir_all(&home).ok();
+    let mut shelf = Shelf::new(&home);
+    assert_eq!(shelf.newest(), None, "nobody played yet");
+    let game = |place: &str, at: u64| Kept { place: place.into(), scene: place.into(), played: 100.0, at, ..Kept::default() };
+    shelf.keep(Slot::Own(2), game("Ridge", 1000), None).unwrap();
+    shelf.keep(Slot::Auto(1), game("Cabin", 2000), None).unwrap();
+    shelf.keep(Slot::Own(1), game("Valley", 2000), None).unwrap();
+    let last = shelf.newest().unwrap();
+    assert_eq!(last.place, "Cabin", "the game keeps itself after he did");
+    std::fs::write(heaven_game::settings::games(&home).join("auto.json"), "no game").unwrap();
+    assert_eq!(shelf.newest().unwrap().place, "Valley", "a damaged one does not hide the others");
+
+    let mut menu = Menu::new(&home);
+    menu.welcomes(&last);
+    assert_eq!((menu.leaf(), menu.played, menu.since), (Some(Leaf::Pause), 100.0, 0.0), "the game waits, and nothing is new in it");
+    menu.key(Key::Down);
+    assert_eq!(menu.key(Key::Enter), Turned::Stays, "his last game does not go without a question");
+    assert!(matches!(menu.leaf(), Some(Leaf::Sure(_))));
+    menu.key(Key::Down);
+    assert!(matches!(menu.key(Key::Enter), Turned::Wish(Wish::New)));
+    for goes_on in [Key::Enter, Key::Escape] {
+        menu.welcomes(&last);
+        assert_eq!(menu.key(goes_on), Turned::Shut, "he goes on");
+        menu.show(Leaf::Pause);
+        menu.key(Key::Down);
+        menu.key(Key::Enter);
+        assert_eq!(menu.leaf(), Some(Leaf::Pause), "a pause later offers no new game on its first page");
+    }
+
+    // Somebody who opens a game only to look does not write over what he had.
+    menu.begins(100.0);
+    menu.plays(50.0);
+    assert!(!menu.is_new());
+    menu.plays(20.0);
+    assert!(menu.is_new());
+    menu.kept();
+    assert!(!menu.is_new(), "nothing happened since");
+    menu.begins(100.0);
+    menu.goes_on();
+    menu.plays(6.0);
+    assert!(menu.is_new(), "he came into the next scene");
+    std::fs::remove_dir_all(&home).ok();
+}

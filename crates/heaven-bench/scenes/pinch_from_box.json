@@ -1,0 +1,85 @@
+{
+  "about": "One holds an open box. The other takes a small rod out of it with two fingers and brings it to her mouth.",
+  "people": {
+    "giver": {
+      "at": [0.36, 0.0, 0.0],
+      "faces": -78,
+      "score": {
+        "about": "Stands and holds out a box",
+        "fps": 60, "duration": 6.0,
+        "beats": [
+          {
+            "time": 0.0, "intent": "Stand easy", "energy": 0.2,
+            "gaze": [0.0, -0.45, 1.25],
+            "contacts": [
+              { "part": "left_foot", "at": [0.1, 0.02, 0.0], "friction": 0.75, "start": 0.0, "end": 6.0 },
+              { "part": "right_foot", "at": [-0.1, 0.02, 0.0], "friction": 0.75, "start": 0.0, "end": 6.0 }
+            ]
+          },
+          { "time": 2.6, "intent": "Look up at her", "energy": 0.2, "lead": 0.3, "gaze": [0.0, -0.75, 1.5] }
+        ]
+      }
+    },
+    "taker": {
+      "at": [-0.36, -0.1, 0.0],
+      "faces": 80,
+      "score": {
+        "about": "Reaches, takes and brings to the mouth",
+        "fps": 60, "duration": 6.0,
+        "beats": [
+          {
+            "time": 0.0, "intent": "Look at her", "energy": 0.25,
+            "gaze": [0.0, -0.75, 1.52],
+            "contacts": [
+              { "part": "left_foot", "at": [0.1, 0.02, 0.0], "friction": 0.75, "start": 0.0, "end": 6.0 },
+              { "part": "right_foot", "at": [-0.1, -0.04, 0.0], "friction": 0.75, "start": 0.0, "end": 6.0 }
+            ]
+          },
+          { "time": 1.2, "intent": "Find the rod", "energy": 0.25, "lead": 0.3, "gaze": [0.0, -0.4, 1.25] },
+          { "time": 3.4, "intent": "Look at her", "energy": 0.2, "lead": 0.25, "gaze": [0.0, -0.75, 1.52] }
+        ]
+      }
+    }
+  },
+  "props": {
+    "box": {
+      "is": {
+        "about": "An open box of 56 x 23 x 77 mm for small rods",
+        "weight": 0.02,
+        "middle": [0, 0, 0],
+        "solids": [
+          { "hull": { "box": [0.028, 0.0005, 0.0385] }, "at": [0, 0.011, 0] },
+          { "hull": { "box": [0.028, 0.0005, 0.0385] }, "at": [0, -0.011, 0] },
+          { "hull": { "box": [0.0005, 0.0115, 0.0385] }, "at": [0.0275, 0, 0] },
+          { "hull": { "box": [0.0005, 0.0115, 0.0385] }, "at": [-0.0275, 0, 0] },
+          { "hull": { "box": [0.028, 0.0115, 0.0005] }, "at": [0, 0, -0.038] }
+        ],
+        "anchors": {
+          "side": { "at": [0, 0, 0], "along": [0, 0, 1], "out": [0, 1, 0], "wide": 0.023, "long": 0.05 }
+        },
+        "slots": { "row": { "at": [-0.012, -0.0045, 0.0385], "out": [0, 0, 1], "deep": 0.076, "size": [0.0086, 0.0086] } }
+      },
+      "starts": "held"
+    },
+    "rod": {
+      "is": {
+        "about": "A light rod of 84 x 8 mm",
+        "weight": 0.001,
+        "solids": [ { "hull": { "round": [0.004, 0.042] } } ],
+        "anchors": {
+          "end": { "at": [0, 0, 0.042], "along": [0, 0, 1], "out": [1, 0, 0], "wide": 0.008, "round": true },
+          "neck": { "at": [0, 0, 0.030], "along": [0, 0, 1], "out": [1, 0, 0], "wide": 0.008, "long": 0.012, "round": true },
+          "tail": { "at": [0, 0, -0.042], "along": [0, 0, 1], "out": [1, 0, 0], "wide": 0.008, "round": true }
+        }
+      },
+      "starts": { "in": { "prop": "box", "slot": "row", "tail": "tail", "deep": 0.052 } }
+    }
+  },
+  "acts": [
+    { "does": "takes", "who": "giver", "hand": "right", "prop": "box", "anchor": "side", "grip": { "palm": ["thumb", "index", "middle", "ring", "little"] }, "from": 0.0 },
+    { "does": "goes", "prop": "box", "anchor": "side", "to": { "chest": { "who": "taker", "off": [0.02, -0.34, -0.06] } }, "from": 0.3, "until": 1.5, "over": [0, 0, 0.03] },
+    { "does": "takes", "who": "taker", "hand": "right", "prop": "rod", "anchor": "neck", "grip": { "pinch": ["thumb", "index"] }, "from": 2.3, "comes": 0.9, "until": 4.45, "goes": 1.1 },
+    { "does": "goes", "prop": "rod", "anchor": "end", "to": { "mouth": { "who": "taker" } }, "from": 2.45, "until": 4.3, "along": [0, 1, 0], "over": [0, 0, 0.02] },
+    { "does": "lips", "who": "taker", "prop": "rod", "anchor": "end", "from": 4.35 }
+  ]
+}

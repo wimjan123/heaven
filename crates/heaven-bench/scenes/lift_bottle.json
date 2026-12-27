@@ -1,0 +1,52 @@
+{
+  "about": "Pick up a bottle by the neck, lift it for a look and set it back on the table.",
+  "people": {
+    "one": {
+      "score": {
+        "about": "Stand at the table",
+        "fps": 60,
+        "duration": 3.6,
+        "beats": [
+          {
+            "time": 0,
+            "intent": "Look at the bottle",
+            "energy": 0.2,
+            "gaze": [-0.20, -0.36, 1.14],
+            "contacts": [
+              {"part": "left_foot", "at": [0.1, 0.02, 0.0], "friction": 0.75, "start": 0.0, "end": 3.6},
+              {"part": "right_foot", "at": [-0.1, 0.02, 0.0], "friction": 0.75, "start": 0.0, "end": 3.6}
+            ]
+          },
+          {"time": 1.65, "intent": "Look closer", "energy": 0.2, "gaze": [-0.16, -0.32, 1.29]},
+          {"time": 2.45, "intent": "Set it down", "energy": 0.2, "gaze": [-0.20, -0.36, 1.04]}
+        ]
+      }
+    }
+  },
+  "props": {
+    "table": {
+      "starts": {"lies": {"at": [0, -0.56, 0.46]}},
+      "is": {"weight": 40.0, "solids": [{"hull": {"box": [0.48, 0.29, 0.46]}}]}
+    },
+    "bottle": {
+      "starts": {"lies": {"at": [-0.20, -0.36, 1.0]}},
+      "is": {
+        "weight": 0.48,
+        "solids": [
+          {"hull": {"round": [0.035, 0.08]}},
+          {"hull": {"round": [0.015, 0.055]}, "at": [0, 0, 0.135]}
+        ],
+        "anchors": {"neck": {"at": [0, 0, 0.135], "along": [0, 0, 1], "out": [-1, 0, 0], "wide": 0.03, "long": 0.09, "round": true}}
+      }
+    }
+  },
+  "acts": [
+    {
+      "does": "takes", "who": "one", "hand": "right", "prop": "bottle", "anchor": "neck",
+      "grip": {"palm": ["thumb", "index", "middle", "ring", "little"]},
+      "from": 1.0, "until": 2.6, "comes": 0.85, "goes": 0.85
+    },
+    {"does": "goes", "prop": "bottle", "anchor": "neck", "to": {"world": {"at": [-0.16, -0.32, 1.29]}}, "from": 1.1, "until": 1.65},
+    {"does": "goes", "prop": "bottle", "anchor": "neck", "to": {"world": {"at": [-0.20, -0.36, 1.135]}}, "from": 1.95, "until": 2.5}
+  ]
+}

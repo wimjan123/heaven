@@ -1,0 +1,84 @@
+{
+  "about": "The same step and the same drop in powder snow, which gives way under both.",
+  "ground": "powder_snow",
+  "people": {
+    "one": {
+      "boots": [12, 6, 4],
+      "score": {
+        "about": "Lets a board fall beside her, and then steps into another one",
+        "fps": 60,
+        "duration": 6.0,
+        "beats": [
+          {
+            "time": 0,
+            "intent": "Look at the board in her hand",
+            "energy": 0.3,
+            "gaze": [0.42, -0.6, 0.5],
+            "contacts": [
+              {"part": "left_foot", "at": [0.07, 0, 0], "friction": 0.6, "start": 0.0, "end": 6.0},
+              {"part": "right_foot", "at": [-0.085, 0.02, 0], "friction": 0.6, "start": 0.0, "end": 2.7},
+              {"part": "right_foot", "at": [-0.2, -0.3, 0.007], "friction": 0.6, "start": 4.3, "end": 6.0}
+            ]
+          },
+          {"time": 1.5, "intent": "Look where it lies", "energy": 0.2, "lead": 0.05, "gaze": [0.44, -0.7, 0.0]},
+          {"time": 2.7, "intent": "Look at the other one", "energy": 0.2, "lead": 0.2, "gaze": [-0.2, -0.45, 0.0]}
+        ]
+      }
+    }
+  },
+  "props": {
+    "dropped": {
+      "is": {
+        "about": "A stiff board of 1.7 m x 9 cm",
+        "weight": 2.6,
+        "feel": [0.35, 0.15, 2.0],
+        "solids": [{"hull": {"box": [0.045, 0.85, 0.007]}}],
+        "anchors": {"grip": {"at": [0, 0, 0.007], "along": [0, -1, 0], "out": [0, 0, 1], "wide": 0.014, "long": 0.2}}
+      },
+      "starts": "held"
+    },
+    "worn": {
+      "is": {
+        "about": "A board of 1.7 m with a holder for a boot: two sides and a bar over the toe, and a stop behind the heel",
+        "weight": 2.6,
+        "feel": [0.35, 0.15, 2.0],
+        "solids": [
+          {"hull": {"box": [0.045, 0.85, 0.007]}},
+          {"hull": {"box": [0.006, 0.04, 0.02]}, "at": [0.052, -0.115, 0.027]},
+          {"hull": {"box": [0.006, 0.04, 0.02]}, "at": [-0.052, -0.115, 0.027]},
+          {"hull": {"box": [0.058, 0.012, 0.005]}, "at": [0, -0.143, 0.052]},
+          {"hull": {"box": [0.035, 0.006, 0.012]}, "at": [0, 0.135, 0.019]}
+        ],
+        "anchors": {
+          "grip": {"at": [0, 0, 0.007], "along": [0, -1, 0], "out": [0, 0, 1], "wide": 0.014, "long": 0.2},
+          "step": {"at": [0, -0.118, 0.007], "along": [0, -1, 0], "out": [0, 0, 1], "long": 0.05}
+        }
+      },
+      "starts": {"lies": {"at": [-0.2, -0.3, 0.007]}}
+    }
+  },
+  "acts": [
+    {
+      "does": "takes",
+      "who": "one",
+      "hand": "left",
+      "prop": "dropped",
+      "anchor": "grip",
+      "grip": {"palm": ["thumb", "index", "middle", "ring", "little"]},
+      "from": 0.0,
+      "until": 1.4,
+      "goes": 0.7
+    },
+    {
+      "does": "goes",
+      "prop": "dropped",
+      "anchor": "grip",
+      "to": {"world": {"at": [0.44, -0.2, 0.72]}},
+      "from": 0.1,
+      "until": 0.9,
+      "along": [0, -0.98058068, 0.19611614]
+    },
+    {"does": "falls", "prop": "dropped", "from": 1.4, "lands": {"at": {"at": [0.44, -0.24, 0.007], "metres": 0.12, "degrees": 8}}},
+    {"does": "steps", "who": "one", "foot": "right", "prop": "worn", "anchor": "step", "pivot": "toe", "from": 3.3, "until": 4.5, "lifts": 0.23}
+  ]
+}

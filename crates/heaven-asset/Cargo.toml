@@ -1,0 +1,20 @@
+[package]
+name = "heaven-asset"
+description = "Packed binary asset formats, paths, fonts, and raw export readers for Heaven Engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+swash.workspace = true
+
+[lints]
+workspace = true

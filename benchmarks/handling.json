@@ -1,0 +1,1734 @@
+{
+  "about": "What every scene of heaven-bench measured best, and its limits. `heaven-bench gate --write` only makes it stricter. docs/handling.md says how to read it.",
+  "cases": {
+    "drop_long": {
+      "numbers": {
+        "ankle": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "apart": {
+          "value": 0.0,
+          "limit": 4.0
+        },
+        "body": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "body_joints": {
+          "value": 0.0
+        },
+        "body_jump": {
+          "value": 1.194
+        },
+        "elbow": {
+          "value": 0.0,
+          "limit": 0.1
+        },
+        "feet_below": {
+          "value": 0.001
+        },
+        "feet_slide": {
+          "value": 0.001
+        },
+        "fingers": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "flight_jolt": {
+          "value": 62.0
+        },
+        "ghost_force": {
+          "value": 0.0
+        },
+        "ghost_torque": {
+          "value": 0.001
+        },
+        "held_by_nothing": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "in_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "joints": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_deg": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_mm": {
+          "value": 0.001,
+          "limit": 0.5
+        },
+        "lost": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "missed": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "open_grip": {
+          "value": 0.035,
+          "limit": 60.0
+        },
+        "opposed": {
+          "value": 0.0,
+          "limit": 20.0
+        },
+        "out_of_balance": {
+          "value": 0.0
+        },
+        "over_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "pad_in": {
+          "value": 0.0,
+          "limit": 2.0
+        },
+        "pad_off": {
+          "value": 0.111,
+          "limit": 2.0
+        },
+        "pad_slip": {
+          "value": 0.002,
+          "limit": 1.0
+        },
+        "palm_off": {
+          "value": 1.001,
+          "limit": 3.0
+        },
+        "reach_jerk": {
+          "value": 269.663
+        },
+        "reach_peaks": {
+          "value": 1.0
+        },
+        "slot_off_deg": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "slot_off_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "snap": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "through": {
+          "value": 0.418,
+          "limit": 1.0
+        },
+        "wrist": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "wrist_step": {
+          "value": 5.774
+        }
+      }
+    },
+    "drop_soft": {
+      "numbers": {
+        "ankle": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "apart": {
+          "value": 0.001,
+          "limit": 4.0
+        },
+        "body": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "body_joints": {
+          "value": 0.0
+        },
+        "body_jump": {
+          "value": 1.556
+        },
+        "elbow": {
+          "value": 0.0,
+          "limit": 0.1
+        },
+        "feet_below": {
+          "value": 0.001
+        },
+        "feet_slide": {
+          "value": 0.001
+        },
+        "fingers": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "flight_jolt": {
+          "value": 169.035
+        },
+        "ghost_force": {
+          "value": 0.0
+        },
+        "ghost_torque": {
+          "value": 0.001
+        },
+        "held_by_nothing": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "in_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "joints": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_deg": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_mm": {
+          "value": 0.001,
+          "limit": 0.5
+        },
+        "lost": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "missed": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "open_grip": {
+          "value": 0.0,
+          "limit": 60.0
+        },
+        "opposed": {
+          "value": 0.049,
+          "limit": 20.0
+        },
+        "out_of_balance": {
+          "value": 0.0
+        },
+        "over_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "pad_in": {
+          "value": 0.001,
+          "limit": 2.0
+        },
+        "pad_off": {
+          "value": 0.001,
+          "limit": 2.0
+        },
+        "pad_slip": {
+          "value": 0.002,
+          "limit": 1.0
+        },
+        "palm_off": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "reach_jerk": {
+          "value": 281.04
+        },
+        "reach_peaks": {
+          "value": 1.0
+        },
+        "slot_off_deg": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "slot_off_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "snap": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "through": {
+          "value": 0.73,
+          "limit": 1.0
+        },
+        "wrist": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "wrist_step": {
+          "value": 8.681
+        }
+      }
+    },
+    "flip_lid": {
+      "numbers": {
+        "ankle": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "apart": {
+          "value": 0.0,
+          "limit": 4.0
+        },
+        "body": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "body_joints": {
+          "value": 0.0
+        },
+        "body_jump": {
+          "value": 0.222
+        },
+        "elbow": {
+          "value": 0.0,
+          "limit": 0.1
+        },
+        "feet_below": {
+          "value": 0.001
+        },
+        "feet_slide": {
+          "value": 0.001
+        },
+        "fingers": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "flight_jolt": {
+          "value": 2.35
+        },
+        "ghost_force": {
+          "value": 0.0
+        },
+        "ghost_torque": {
+          "value": 0.001
+        },
+        "held_by_nothing": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "in_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "joints": {
+          "value": 0.001,
+          "limit": 0.5
+        },
+        "jump_deg": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "lost": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "missed": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "open_grip": {
+          "value": 3.973,
+          "limit": 60.0
+        },
+        "opposed": {
+          "value": 0.0,
+          "limit": 20.0
+        },
+        "out_of_balance": {
+          "value": 0.0
+        },
+        "over_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "pad_in": {
+          "value": 0.0,
+          "limit": 2.0
+        },
+        "pad_off": {
+          "value": 1.708,
+          "limit": 2.0
+        },
+        "pad_slip": {
+          "value": 0.601,
+          "limit": 1.0
+        },
+        "palm_off": {
+          "value": 0.042,
+          "limit": 3.0
+        },
+        "reach_jerk": {
+          "value": 57.585
+        },
+        "reach_peaks": {
+          "value": 1.0
+        },
+        "slot_off_deg": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "slot_off_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "snap": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "through": {
+          "value": 0.695,
+          "limit": 1.0
+        },
+        "wrist": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "wrist_step": {
+          "value": 1.276
+        }
+      }
+    },
+    "hand_on_hand": {
+      "numbers": {
+        "ankle": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "apart": {
+          "value": 0.0,
+          "limit": 4.0
+        },
+        "body": {
+          "value": 0.001,
+          "limit": 3.0
+        },
+        "body_joints": {
+          "value": 4.72
+        },
+        "body_jump": {
+          "value": 0.756
+        },
+        "elbow": {
+          "value": 0.0,
+          "limit": 0.1
+        },
+        "feet_below": {
+          "value": 0.001
+        },
+        "feet_slide": {
+          "value": 4.228
+        },
+        "fingers": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "flight_jolt": {
+          "value": 0.0
+        },
+        "ghost_force": {
+          "value": 596.444
+        },
+        "ghost_torque": {
+          "value": 5.17
+        },
+        "held_by_nothing": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "in_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "joints": {
+          "value": 0.001,
+          "limit": 0.5
+        },
+        "jump_deg": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "lost": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "missed": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "open_grip": {
+          "value": 0.0,
+          "limit": 60.0
+        },
+        "opposed": {
+          "value": 0.0,
+          "limit": 20.0
+        },
+        "out_of_balance": {
+          "value": 0.0
+        },
+        "over_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "pad_in": {
+          "value": 0.0,
+          "limit": 2.0
+        },
+        "pad_off": {
+          "value": 0.884,
+          "limit": 2.0
+        },
+        "pad_slip": {
+          "value": 0.002,
+          "limit": 1.0
+        },
+        "palm_off": {
+          "value": 0.201,
+          "limit": 3.0
+        },
+        "reach_jerk": {
+          "value": 213.459
+        },
+        "reach_peaks": {
+          "value": 1.0
+        },
+        "slot_off_deg": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "slot_off_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "snap": {
+          "value": 2.686,
+          "limit": 10.0
+        },
+        "through": {
+          "value": 0.225,
+          "limit": 1.0
+        },
+        "wrist": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "wrist_step": {
+          "value": 7.806
+        }
+      }
+    },
+    "hold_hand_in_bed": {
+      "numbers": {
+        "ankle": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "apart": {
+          "value": 0.0,
+          "limit": 4.0
+        },
+        "body": {
+          "value": 0.001,
+          "limit": 3.0
+        },
+        "body_joints": {
+          "value": 0.0
+        },
+        "body_jump": {
+          "value": 0.958
+        },
+        "elbow": {
+          "value": 0.0,
+          "limit": 0.1
+        },
+        "feet_below": {
+          "value": 0.001
+        },
+        "feet_slide": {
+          "value": 0.003
+        },
+        "fingers": {
+          "value": 0.027,
+          "limit": 0.5
+        },
+        "flight_jolt": {
+          "value": 0.0
+        },
+        "ghost_force": {
+          "value": 489.797
+        },
+        "ghost_torque": {
+          "value": 3.97
+        },
+        "held_by_nothing": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "in_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "joints": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_deg": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "lost": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "missed": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "open_grip": {
+          "value": 2.828,
+          "limit": 60.0
+        },
+        "opposed": {
+          "value": 0.0,
+          "limit": 20.0
+        },
+        "out_of_balance": {
+          "value": 0.0
+        },
+        "over_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "pad_in": {
+          "value": 0.0,
+          "limit": 2.0
+        },
+        "pad_off": {
+          "value": 1.578,
+          "limit": 2.0
+        },
+        "pad_slip": {
+          "value": 0.025,
+          "limit": 1.0
+        },
+        "palm_off": {
+          "value": 0.107,
+          "limit": 3.0
+        },
+        "reach_jerk": {
+          "value": 273.098
+        },
+        "reach_peaks": {
+          "value": 1.0
+        },
+        "slot_off_deg": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "slot_off_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "snap": {
+          "value": 8.358,
+          "limit": 10.0
+        },
+        "through": {
+          "value": 0.418,
+          "limit": 1.0
+        },
+        "wrist": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "wrist_step": {
+          "value": 7.123
+        }
+      }
+    },
+    "hold_hands": {
+      "numbers": {
+        "ankle": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "apart": {
+          "value": 0.0,
+          "limit": 4.0
+        },
+        "body": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "body_joints": {
+          "value": 0.0
+        },
+        "body_jump": {
+          "value": 0.96
+        },
+        "elbow": {
+          "value": 0.0,
+          "limit": 0.1
+        },
+        "feet_below": {
+          "value": 0.001
+        },
+        "feet_slide": {
+          "value": 0.003
+        },
+        "fingers": {
+          "value": 0.346,
+          "limit": 0.5
+        },
+        "flight_jolt": {
+          "value": 0.0
+        },
+        "ghost_force": {
+          "value": 0.0
+        },
+        "ghost_torque": {
+          "value": 0.001
+        },
+        "held_by_nothing": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "in_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "joints": {
+          "value": 0.001,
+          "limit": 0.5
+        },
+        "jump_deg": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "lost": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "missed": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "open_grip": {
+          "value": 5.818,
+          "limit": 60.0
+        },
+        "opposed": {
+          "value": 0.0,
+          "limit": 20.0
+        },
+        "out_of_balance": {
+          "value": 0.0
+        },
+        "over_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "pad_in": {
+          "value": 0.0,
+          "limit": 2.0
+        },
+        "pad_off": {
+          "value": 1.885,
+          "limit": 2.0
+        },
+        "pad_slip": {
+          "value": 0.004,
+          "limit": 1.0
+        },
+        "palm_off": {
+          "value": 0.102,
+          "limit": 3.0
+        },
+        "reach_jerk": {
+          "value": 319.158
+        },
+        "reach_peaks": {
+          "value": 2.0
+        },
+        "slot_off_deg": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "slot_off_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "snap": {
+          "value": 6.146,
+          "limit": 10.0
+        },
+        "through": {
+          "value": 0.3,
+          "limit": 1.0
+        },
+        "wrist": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "wrist_step": {
+          "value": 6.154
+        }
+      }
+    },
+    "hold_hands_walking": {
+      "numbers": {
+        "ankle": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "apart": {
+          "value": 0.0,
+          "limit": 4.0
+        },
+        "body": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "body_joints": {
+          "value": 0.0
+        },
+        "body_jump": {
+          "value": 17.463
+        },
+        "elbow": {
+          "value": 0.0,
+          "limit": 0.1
+        },
+        "feet_below": {
+          "value": 0.042
+        },
+        "feet_slide": {
+          "value": 4.104
+        },
+        "fingers": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "flight_jolt": {
+          "value": 0.0
+        },
+        "ghost_force": {
+          "value": 350.177
+        },
+        "ghost_torque": {
+          "value": 526.937
+        },
+        "held_by_nothing": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "in_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "joints": {
+          "value": 0.001,
+          "limit": 0.5
+        },
+        "jump_deg": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "lost": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "missed": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "open_grip": {
+          "value": 3.965,
+          "limit": 60.0
+        },
+        "opposed": {
+          "value": 0.0,
+          "limit": 20.0
+        },
+        "out_of_balance": {
+          "value": 731.684
+        },
+        "over_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "pad_in": {
+          "value": 0.0,
+          "limit": 2.0
+        },
+        "pad_off": {
+          "value": 1.378,
+          "limit": 2.0
+        },
+        "pad_slip": {
+          "value": 0.049,
+          "limit": 1.0
+        },
+        "palm_off": {
+          "value": 0.106,
+          "limit": 3.0
+        },
+        "reach_jerk": {
+          "value": 555.888
+        },
+        "reach_peaks": {
+          "value": 6.0
+        },
+        "slot_off_deg": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "slot_off_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "snap": {
+          "value": 8.525,
+          "limit": 10.0
+        },
+        "through": {
+          "value": 0.197,
+          "limit": 1.0
+        },
+        "wrist": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "wrist_step": {
+          "value": 7.496
+        }
+      }
+    },
+    "lift_bottle": {
+      "numbers": {
+        "ankle": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "apart": {
+          "value": 0.0,
+          "limit": 4.0
+        },
+        "body": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "body_joints": {
+          "value": 0.0
+        },
+        "body_jump": {
+          "value": 1.718
+        },
+        "elbow": {
+          "value": 0.0,
+          "limit": 0.1
+        },
+        "feet_below": {
+          "value": 0.001
+        },
+        "feet_slide": {
+          "value": 0.001
+        },
+        "fingers": {
+          "value": 0.031,
+          "limit": 0.5
+        },
+        "flight_jolt": {
+          "value": 3.461
+        },
+        "ghost_force": {
+          "value": 0.0
+        },
+        "ghost_torque": {
+          "value": 0.001
+        },
+        "held_by_nothing": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "in_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "joints": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_deg": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_mm": {
+          "value": 0.001,
+          "limit": 0.5
+        },
+        "lost": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "missed": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "open_grip": {
+          "value": 0.631,
+          "limit": 60.0
+        },
+        "opposed": {
+          "value": 0.0,
+          "limit": 20.0
+        },
+        "out_of_balance": {
+          "value": 0.0
+        },
+        "over_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "pad_in": {
+          "value": 0.0,
+          "limit": 2.0
+        },
+        "pad_off": {
+          "value": 0.251,
+          "limit": 2.0
+        },
+        "pad_slip": {
+          "value": 0.001,
+          "limit": 1.0
+        },
+        "palm_off": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "reach_jerk": {
+          "value": 403.157
+        },
+        "reach_peaks": {
+          "value": 1.0
+        },
+        "slot_off_deg": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "slot_off_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "snap": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "through": {
+          "value": 0.608,
+          "limit": 1.0
+        },
+        "wrist": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "wrist_step": {
+          "value": 4.827
+        }
+      }
+    },
+    "lips_and_back": {
+      "numbers": {
+        "ankle": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "apart": {
+          "value": 0.001,
+          "limit": 4.0
+        },
+        "body": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "body_joints": {
+          "value": 0.0
+        },
+        "body_jump": {
+          "value": 1.199
+        },
+        "elbow": {
+          "value": 0.0,
+          "limit": 0.1
+        },
+        "feet_below": {
+          "value": 0.001
+        },
+        "feet_slide": {
+          "value": 0.002
+        },
+        "fingers": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "flight_jolt": {
+          "value": 4.787
+        },
+        "ghost_force": {
+          "value": 0.0
+        },
+        "ghost_torque": {
+          "value": 0.001
+        },
+        "held_by_nothing": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "in_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "joints": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_deg": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_mm": {
+          "value": 0.001,
+          "limit": 0.5
+        },
+        "lost": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "missed": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "open_grip": {
+          "value": 0.0,
+          "limit": 60.0
+        },
+        "opposed": {
+          "value": 0.028,
+          "limit": 20.0
+        },
+        "out_of_balance": {
+          "value": 0.0
+        },
+        "over_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "pad_in": {
+          "value": 0.001,
+          "limit": 2.0
+        },
+        "pad_off": {
+          "value": 0.001,
+          "limit": 2.0
+        },
+        "pad_slip": {
+          "value": 0.001,
+          "limit": 1.0
+        },
+        "palm_off": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "reach_jerk": {
+          "value": 237.0
+        },
+        "reach_peaks": {
+          "value": 1.0
+        },
+        "slot_off_deg": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "slot_off_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "snap": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "through": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "wrist": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "wrist_step": {
+          "value": 3.546
+        }
+      }
+    },
+    "open_door": {
+      "numbers": {
+        "ankle": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "apart": {
+          "value": 0.01,
+          "limit": 4.0
+        },
+        "body": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "body_joints": {
+          "value": 0.0
+        },
+        "body_jump": {
+          "value": 2.36
+        },
+        "elbow": {
+          "value": 0.0,
+          "limit": 0.1
+        },
+        "feet_below": {
+          "value": 0.067
+        },
+        "feet_slide": {
+          "value": 3.521
+        },
+        "fingers": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "flight_jolt": {
+          "value": 0.001
+        },
+        "ghost_force": {
+          "value": 0.0
+        },
+        "ghost_torque": {
+          "value": 2.571
+        },
+        "held_by_nothing": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "in_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "joints": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_deg": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "lost": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "missed": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "open_grip": {
+          "value": 0.0,
+          "limit": 60.0
+        },
+        "opposed": {
+          "value": 0.056,
+          "limit": 20.0
+        },
+        "out_of_balance": {
+          "value": 5.564
+        },
+        "over_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "pad_in": {
+          "value": 0.02,
+          "limit": 2.0
+        },
+        "pad_off": {
+          "value": 0.02,
+          "limit": 2.0
+        },
+        "pad_slip": {
+          "value": 0.035,
+          "limit": 1.0
+        },
+        "palm_off": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "reach_jerk": {
+          "value": 468.269
+        },
+        "reach_peaks": {
+          "value": 1.0
+        },
+        "slot_off_deg": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "slot_off_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "snap": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "through": {
+          "value": 0.077,
+          "limit": 1.0
+        },
+        "wrist": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "wrist_step": {
+          "value": 6.347
+        }
+      }
+    },
+    "pinch_from_box": {
+      "numbers": {
+        "ankle": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "apart": {
+          "value": 0.001,
+          "limit": 4.0
+        },
+        "body": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "body_joints": {
+          "value": 0.0
+        },
+        "body_jump": {
+          "value": 1.016
+        },
+        "elbow": {
+          "value": 0.0,
+          "limit": 0.1
+        },
+        "feet_below": {
+          "value": 0.001
+        },
+        "feet_slide": {
+          "value": 0.002
+        },
+        "fingers": {
+          "value": 0.041,
+          "limit": 0.5
+        },
+        "flight_jolt": {
+          "value": 4.618
+        },
+        "ghost_force": {
+          "value": 0.0
+        },
+        "ghost_torque": {
+          "value": 0.001
+        },
+        "held_by_nothing": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "in_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "joints": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_deg": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_mm": {
+          "value": 0.001,
+          "limit": 0.5
+        },
+        "lost": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "missed": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "open_grip": {
+          "value": 5.147,
+          "limit": 60.0
+        },
+        "opposed": {
+          "value": 0.04,
+          "limit": 20.0
+        },
+        "out_of_balance": {
+          "value": 0.0
+        },
+        "over_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "pad_in": {
+          "value": 0.009,
+          "limit": 2.0
+        },
+        "pad_off": {
+          "value": 0.155,
+          "limit": 2.0
+        },
+        "pad_slip": {
+          "value": 0.007,
+          "limit": 1.0
+        },
+        "palm_off": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "reach_jerk": {
+          "value": 212.841
+        },
+        "reach_peaks": {
+          "value": 1.0
+        },
+        "slot_off_deg": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "slot_off_mm": {
+          "value": 0.001,
+          "limit": 0.5
+        },
+        "snap": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "through": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "wrist": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "wrist_step": {
+          "value": 3.667
+        }
+      }
+    },
+    "prints": {
+      "numbers": {
+        "ankle": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "apart": {
+          "value": 0.0,
+          "limit": 4.0
+        },
+        "body": {
+          "value": 0.003,
+          "limit": 3.0
+        },
+        "body_joints": {
+          "value": 0.0
+        },
+        "body_jump": {
+          "value": 1.773
+        },
+        "elbow": {
+          "value": 0.0,
+          "limit": 0.1
+        },
+        "feet_below": {
+          "value": 0.0
+        },
+        "feet_slide": {
+          "value": 4.409
+        },
+        "fingers": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "flight_jolt": {
+          "value": 55.964
+        },
+        "ghost_force": {
+          "value": 0.0
+        },
+        "ghost_torque": {
+          "value": 19.186
+        },
+        "held_by_nothing": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "in_print": {
+          "value": 0.602,
+          "limit": 10.0
+        },
+        "joints": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_deg": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_mm": {
+          "value": 0.001,
+          "limit": 0.5
+        },
+        "lost": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "missed": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "open_grip": {
+          "value": 0.035,
+          "limit": 60.0
+        },
+        "opposed": {
+          "value": 0.0,
+          "limit": 20.0
+        },
+        "out_of_balance": {
+          "value": 31.95
+        },
+        "over_print": {
+          "value": 2.114,
+          "limit": 10.0
+        },
+        "pad_in": {
+          "value": 0.0,
+          "limit": 2.0
+        },
+        "pad_off": {
+          "value": 0.111,
+          "limit": 2.0
+        },
+        "pad_slip": {
+          "value": 0.002,
+          "limit": 1.0
+        },
+        "palm_off": {
+          "value": 1.001,
+          "limit": 3.0
+        },
+        "reach_jerk": {
+          "value": 231.609
+        },
+        "reach_peaks": {
+          "value": 3.0
+        },
+        "slot_off_deg": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "slot_off_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "snap": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "through": {
+          "value": 0.441,
+          "limit": 1.0
+        },
+        "wrist": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "wrist_step": {
+          "value": 5.271
+        }
+      }
+    },
+    "step_in": {
+      "numbers": {
+        "ankle": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "apart": {
+          "value": 0.0,
+          "limit": 4.0
+        },
+        "body": {
+          "value": 0.005,
+          "limit": 3.0
+        },
+        "body_joints": {
+          "value": 0.0
+        },
+        "body_jump": {
+          "value": 1.028
+        },
+        "elbow": {
+          "value": 0.0,
+          "limit": 0.1
+        },
+        "feet_below": {
+          "value": 0.582
+        },
+        "feet_slide": {
+          "value": 4.409
+        },
+        "fingers": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "flight_jolt": {
+          "value": 0.001
+        },
+        "ghost_force": {
+          "value": 0.0
+        },
+        "ghost_torque": {
+          "value": 13.256
+        },
+        "held_by_nothing": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "in_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "joints": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_deg": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "jump_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "lost": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "missed": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "open_grip": {
+          "value": 0.0,
+          "limit": 60.0
+        },
+        "opposed": {
+          "value": 0.0,
+          "limit": 20.0
+        },
+        "out_of_balance": {
+          "value": 21.807
+        },
+        "over_print": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "pad_in": {
+          "value": 0.0,
+          "limit": 2.0
+        },
+        "pad_off": {
+          "value": 0.0,
+          "limit": 2.0
+        },
+        "pad_slip": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "palm_off": {
+          "value": 0.0,
+          "limit": 3.0
+        },
+        "reach_jerk": {
+          "value": 138.301
+        },
+        "reach_peaks": {
+          "value": 3.0
+        },
+        "slot_off_deg": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "slot_off_mm": {
+          "value": 0.0,
+          "limit": 0.5
+        },
+        "snap": {
+          "value": 0.0,
+          "limit": 10.0
+        },
+        "through": {
+          "value": 0.0,
+          "limit": 1.0
+        },
+        "wrist": {
+          "value": 0.0,
+          "limit": 0.0
+        },
+        "wrist_step": {
+          "value": 0.0
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,71 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/wimjan123/heaven"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+chunks_exact_to_as_chunks = "allow"
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"
+needless_range_loop = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+unnecessary_operation = "allow"
+
+[workspace.dependencies]
+heaven-asset = { path = "crates/heaven-asset" }
+heaven-bake = { path = "crates/heaven-bake" }
+heaven-gpu = { path = "crates/heaven-gpu" }
+heaven-anim = { path = "crates/heaven-anim" }
+heaven-clip = { path = "crates/heaven-clip" }
+heaven-render = { path = "crates/heaven-render" }
+heaven-scene = { path = "crates/heaven-scene" }
+heaven-game = { path = "crates/heaven-game" }
+heaven-tumble = { path = "crates/heaven-tumble" }
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive", "extern_crate_alloc", "min_const_generics"] }
+glam = { version = "0.34", features = ["bytemuck", "serde"] }
+half = { version = "2", features = ["bytemuck"] }
+memmap2 = "0.9"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+swash = "0.2.11"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+lto = "off"
+
+[profile.dev.package."*"]
+opt-level = 3
+codegen-units = 1
+debug = false
+
+[profile.dev.package.heaven-anim]
+opt-level = 3
+codegen-units = 4
+
+[profile.dev.package.heaven-tumble]
+opt-level = 3
+codegen-units = 4
+
+[profile.dev.package.heaven-bake]
+opt-level = 3
+codegen-units = 4
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

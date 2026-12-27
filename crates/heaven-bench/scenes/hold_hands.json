@@ -1,0 +1,55 @@
+{
+  "about": "Two people stand beside each other, and the one takes the hand of the other.",
+  "people": {
+    "one": {
+      "score": {
+        "about": "Stand with both feet planted",
+        "fps": 60,
+        "duration": 5,
+        "beats": [
+          {
+            "time": 0,
+            "intent": "Stand with both feet planted",
+            "contacts": [
+              {"part": "left_foot", "at": [0.1, 0.02, 0], "friction": 0.75, "start": 0, "end": 5},
+              {"part": "right_foot", "at": [-0.1, 0.02, 0], "friction": 0.75, "start": 0, "end": 5}
+            ]
+          }
+        ]
+      }
+    },
+    "two": {
+      "at": [0.62, 0, 0],
+      "score": {
+        "about": "Stand with both feet planted",
+        "fps": 60,
+        "duration": 5,
+        "beats": [
+          {
+            "time": 0,
+            "intent": "Stand with both feet planted",
+            "contacts": [
+              {"part": "left_foot", "at": [0.1, 0.02, 0], "friction": 0.75, "start": 0, "end": 5},
+              {"part": "right_foot", "at": [-0.1, 0.02, 0], "friction": 0.75, "start": 0, "end": 5}
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "acts": [
+    {
+      "does": "holds",
+      "who": "one",
+      "hand": "left",
+      "whose": "two",
+      "part": {"palm": "right"},
+      "grip": {"palm": ["thumb", "index", "middle", "ring", "little"]},
+      "from": 1.5,
+      "until": 3.5,
+      "comes": 1.0,
+      "goes": 1.0,
+      "gives": 0.05
+    }
+  ]
+}

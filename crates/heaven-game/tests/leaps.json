@@ -1,0 +1,49 @@
+{
+  "about": "How a player jumps, falls and lands. Metres, seconds and metres a second. leap.rs in heaven-game has the body and walk/leap.rs in heaven-anim the pose",
+  "body": {
+    "high": 0.5,
+    "winds": 0.07,
+    "early": 0.13,
+    "late": 0.12,
+    "falls": 9.8,
+    "steers": 3.2,
+    "catches": 0.2,
+    "head": 1.7,
+    "steps_off": 1.0,
+    "runs_off": 2.2,
+    "strays": 1.0,
+    "above": 0.8,
+    "hard": 5.2,
+    "rests": 0.45,
+    "settles": 2.5,
+    "crouches": 1.15,
+    "climbs": [0.4, 1.35],
+    "grasps": 1.0,
+    "hauls": [0.4, 0.45]
+  },
+  "body_note": "He goes this high, begins it so many seconds after the key, and a key counts so long before he lands and so long after he left an edge. In the air he changes his speed by `steers` in a second. `catches` is how far below an edge his feet may be to come down on it, `head` how much room he needs. He walks off an edge as deep as `steps_off` and runs or jumps off one as deep as `runs_off`. He lands only this near ground that one can walk to (`strays`), and no higher than `above` over it. Whoever comes down faster than `hard` stands still for `rests`. Where nobody felt out the ground, a height counts as his own after `settles` metres on it. `crouches` is how fast he goes when he is low. He climbs onto an edge between the two heights of `climbs`, at most `grasps` metres in front of him, in the first of `hauls` seconds and the second more for every metre",
+  "clips": {
+    "jump": {"from": "/MoverExamples/Characters/Mannequins/Animations/Manny/MM_Jump", "stands": 0.0, "leaves": 0.05},
+    "fall": {"from": "/MoverExamples/Characters/Mannequins/Animations/Manny/MM_Fall_Loop"},
+    "land": {"from": "/MoverExamples/Characters/Mannequins/Animations/Manny/MM_Land", "stands": 0.1},
+    "climb": {"from": "/MoverExamples/Characters/Mannequins/Animations/Manny/VaultOver", "edge": 0.1, "high": 1.13, "on": 0.33, "until": 0.65},
+    "low": {
+      "idle": "/MoverExamples/Characters/Mannequins/Animations/Manny/MM_Unarmed_Crouch_Idle",
+      "ahead": "/MoverExamples/Characters/Mannequins/Animations/Manny/MM_Unarmed_Crouch_Walk_Fwd",
+      "left": "/MoverExamples/Characters/Mannequins/Animations/Manny/MM_Unarmed_Crouch_Walk_Left",
+      "back": "/MoverExamples/Characters/Mannequins/Animations/Manny/MM_Unarmed_Crouch_Walk_Bwd",
+      "right": "/MoverExamples/Characters/Mannequins/Animations/Manny/MM_Unarmed_Crouch_Walk_Right",
+      "up": 0.12
+    }
+  },
+  "clips_note": "Epic's own recordings, out of the plugin MoverExamples (the exporter raw --plugin MoverExamples). `stands` is a second at which a foot is on the ground, and `leaves` the one at which he goes up. In the jump he pushes himself off with his left foot, and the engine turns it around for the right one. The climb is the first half of a vault: it has an edge so many metres ahead of where it begins to count and so high, his foot is `on` it at that second, and `until` that one he goes up. `up` is how much higher his hips are when he waits crouched, because the recording nearly sits. The fall hangs as high as the end of the jump",
+  "pose": {
+    "hands": 0.35,
+    "winds": 0.11,
+    "reaches": 0.24,
+    "melts": 0.18,
+    "eases": [6.0, 9.5],
+    "deepest": 0.42
+  },
+  "pose_note": "How far his hands are closed, how low he goes before he jumps, how long before the ground his legs reach for it, how long the pose before it lasts, how fast he comes up again after a landing where he stays and where he goes on, and how low he goes at most"
+}

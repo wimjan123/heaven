@@ -1,0 +1,101 @@
+//! Something that the player drives, such as a sled. The game brings the vehicle itself, and this is all that the play
+//! layer knows of it: what a cue asks for, what he holds down, where his eyes are, and what there is to draw and to hear.
+
+use anyhow::Result;
+use glam::{Affine3A, Vec2, Vec3};
+use heaven_asset::{Camera, Lamp};
+use heaven_scene::{Lies, Mount};
+use serde_json::Value;
+
+use crate::Held;
+
+/// Where the named spots of a scene are, on the axes of the place that is drawn now.
+pub type Spots<'a> = &'a dyn Fn(&str) -> Option<Lies>;
+
+/// A sound that goes on, by its name in BuildData/Sounds.json, with how loud and how fast it plays against its recording, and where it
+/// comes from. Without a place it is all around him.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hums {
+    pub name: String,
+    pub loud: f32,
+    pub pitch: f32,
+    pub at: Option<Vec3>,
+}
+
+/// A sound that plays once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sounds {
+    pub name: String,
+    pub loud: f32,
+    pub at: Option<Vec3>,
+}
+
+/// A mesh, such as `/Game/Vehicles/Meshes/Sled`, and where it stands.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    pub mesh: String,
+    /// Another surface than its own, by a name in BuildData.
+    pub material: Option<String>,
+    pub place: Affine3A,
+}
+
+/// What a vehicle adds to a picture.
+#[derive(Clone, Debug, Default)]
+pub struct Drawn {
+    pub meshes: Vec<Part>,
+    pub lamps: Vec<Lamp>,
+}
+
+/// Something that happened to it, by its name, such as `Catches`. A cue can wait for that.
+pub type Happened = String;
+
+pub trait Ride: Send {
+    /// Another cue begins. `asks` is what stands under `vehicle` in it, and none for a cue without one. Give back whether the vehicle has
+    /// him from now on.
+    fn begins(&mut self, cue: &str, asks: Option<&Value>, spots: Spots) -> Result<()>;
+
+    /// A cue that is behind him already, for somebody who comes in halfway: whatever it asked of him he did. `ends` is where it waited for
+    /// him, so that is where he is after it. A vehicle that nobody has to get on needs no more than the cue itself.
+    fn passes(&mut self, cue: &str, asks: &Value, _ends: Option<Lies>, spots: Spots) -> Result<()> {
+        self.begins(cue, Some(asks), spots)
+    }
+
+    /// Lets time pass, and says what happened meanwhile. `feet` is where he stands while he is not on it.
+    fn tick(&mut self, held: &Held, feet: Vec3, looks: Vec3, seconds: f32, spots: Spots) -> Vec<Happened>;
+
+    /// What E does here, in words.
+    fn prompt(&self, feet: Vec3) -> Option<String>;
+    fn uses(&mut self);
+
+    /// His view when he looks straight ahead, while he is on it.
+    fn view(&self) -> Option<Camera>;
+    /// Where he stands on the ground with it, for whoever looks at him and for when he gets off.
+    fn stands(&self) -> Option<Lies>;
+    /// Where somebody is that it moves along, by name, such as another driver.
+    fn others(&self) -> Vec<(String, Lies)> {
+        Vec::new()
+    }
+
+    /// How somebody who stands in for the player holds the stick to get there. None when it drives like anything else.
+    fn steers(&self, _to: Vec3) -> Option<Vec2> {
+        None
+    }
+
+    /// Whom it carries, by name, with where it has her hips, hands and feet. He sees his own body this way when he looks down.
+    fn mounts(&self) -> Vec<(String, Mount)> {
+        Vec::new()
+    }
+
+    fn drawn(&self) -> Drawn;
+    fn hums(&self) -> Vec<Hums>;
+    /// What sounded since somebody last asked.
+    fn sounds(&mut self) -> Vec<Sounds> {
+        Vec::new()
+    }
+
+    /// What a kept game has to know of it, or null for a vehicle that begins again at its cue.
+    fn save(&self) -> Value;
+    /// Puts it back as it was saved. Every scene has a vehicle of its own, and one that is loaded has heard the cues before the one
+    /// that is on through [`Ride::passes`]. That one comes after this.
+    fn load(&mut self, from: &Value) -> Result<()>;
+}

@@ -1,0 +1,876 @@
+//! Pictures of simple rooms, held against what pencil and paper say. On a machine without a graphics card set HEAVEN_NO_CARD=1.
+
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
+
+use glam::{Affine3A, Vec2, Vec3, Vec4};
+use heaven_asset::{
+    blob::{Blobs, Writer},
+    pack,
+};
+use heaven_gpu::Gpu;
+use heaven_render::{Bend, Billow, Camera, Finish, Flakes, Frame, Lamp, LampKind, Outside, Quality, Renderer, Settle, Smoke, Thing};
+
+/// Boxes, each one with a middle and half of its size.
+fn boxes(name: &str, all: &[(Vec3, Vec3)]) -> Blobs {
+    boxes_on(name, all, false)
+}
+
+/// The same, and with `bone` all of it hangs on one bone, as clothes do.
+fn boxes_on(name: &str, all: &[(Vec3, Vec3)], bone: bool) -> Blobs {
+    let (mut points, mut frames, mut uv, mut indices) = (vec![], vec![], vec![], vec![]);
+    for (middle, half) in all {
+        for axis in 0..3 {
+            for side in [-1.0f32, 1.0] {
+                let mut normal = Vec3::ZERO;
+                normal[axis] = side;
+                let (one, two) = normal.any_orthonormal_pair();
+                let first = points.len() as u32;
+                for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                    points.push(*middle + (normal + one * a + two * b) * *half);
+                    frames.push(pack::frame(normal, Vec4::from((one, 1.0))));
+                    uv.push([a, b]);
+                }
+                let turn = if one.cross(two).dot(normal) > 0.0 { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] };
+                indices.extend(turn.map(|corner| first + corner));
+            }
+        }
+    }
+    let (min, max) = points.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), at| (low.min(*at), high.max(*at)));
+    let mut out = Writer::default();
+    out.put("points", "f32x3", &points).put("frames", "u32x2", &frames).put("uv", "f32x2", &uv).put("indices", "u32", &indices);
+    if bone {
+        out.put("joints", "u16x4", &vec![[0u16; 4]; points.len()]).put("weights", "u16x4", &vec![[65535u16, 0, 0, 0]; points.len()]);
+    }
+    let path = std::env::temp_dir().join(format!("heaven-light-{}-{name}", std::process::id()));
+    let part = pack::MeshPart { slot: "all".into(), first: 0, count: indices.len() as u32, casts_shadow: true, ..Default::default() };
+    out.save(
+        &path,
+        "mesh",
+        &pack::Mesh {
+            stamp: String::new(),
+            parts: vec![part],
+            min: min.into(),
+            max: max.into(),
+            influences: if bone { 4 } else { 0 },
+            bones: if bone { vec!["root".into()] } else { vec![] },
+        },
+    )
+    .unwrap();
+    let blobs = Blobs::open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    blobs
+}
+
+fn matte(color: f32) -> pack::Material {
+    pack::Material {
+        kind: "plain".into(),
+        values: BTreeMap::from([("color".into(), vec![color; 3]), ("rough".into(), vec![1.0]), ("specular".into(), vec![0.0])]),
+        ..Default::default()
+    }
+}
+
+/// DLSS keeps one state for the whole program, so only one room is open at a time.
+static TURN: Mutex<()> = Mutex::new(());
+
+struct Room {
+    gpu: Gpu,
+    renderer: Option<Renderer>,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Room {
+    fn new(settle: Settle) -> Option<Self> {
+        if std::env::var_os("HEAVEN_NO_CARD").is_some() {
+            return None;
+        }
+        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut gpu = Gpu::new(None).unwrap();
+        let shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
+        let renderer = Renderer::new(&mut gpu, &shaders, [256, 144], settle).unwrap();
+        Some(Self { gpu, renderer: Some(renderer), _turn: turn })
+    }
+
+    fn stand(&mut self, name: &str, all: &[(Vec3, Vec3)], material: pack::Material, id: u64) -> Thing {
+        let renderer = self.renderer.as_mut().unwrap();
+        let paint = renderer.material(material);
+        let shape = renderer.shape(&mut self.gpu, name, &boxes(name, all), vec![paint]).unwrap();
+        Thing { id, shape, place: Affine3A::IDENTITY, materials: vec![], bend: None, seen: true, shadow: true, person: false }
+    }
+
+    /// The light in the middle of the picture, averaged over a few pixels.
+    fn middle(&mut self, frame: &Frame, times: u32) -> Vec3 {
+        let renderer = self.renderer.as_mut().unwrap();
+        for _ in 0..times {
+            renderer.draw(&mut self.gpu, frame).unwrap();
+        }
+        let light = renderer.read_light(&mut self.gpu).unwrap();
+        let mut sum = Vec3::ZERO;
+        for y in 68..76 {
+            for x in 124..132 {
+                sum += Vec4::from(light[y * 256 + x]).truncate();
+            }
+        }
+        sum / 64.0
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.renderer.take().unwrap().close(&self.gpu);
+    }
+}
+
+fn lamp(at: Vec3, power: f32) -> Lamp {
+    Lamp {
+        kind: LampKind::Sphere,
+        at,
+        ahead: Vec3::NEG_Z,
+        power: Vec3::splat(power),
+        radius: 0.05,
+        reach: 1000.0,
+        shadow: true,
+        people_only: false,
+        mirrored: 1.0,
+        housing: 0.0,
+    }
+}
+
+fn near(found: Vec3, wanted: f32, share: f32) {
+    assert!((found - wanted).abs().max_element() < wanted * share, "{found} is not {wanted}");
+}
+
+/// One floor and one lamp: the light is the power over the distance squared, times the colour over pi.
+#[test]
+fn a_lamp_over_a_floor() {
+    for settle in [
+        Settle::Patience(64),
+        Settle::Network(Quality::Whole),
+        Settle::Network(Quality::Performance),
+        Settle::Own(Quality::Whole),
+        Settle::Own(Quality::Performance),
+    ] {
+        let Some(mut room) = Room::new(settle) else { return };
+        let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.5), 1);
+        let frame = Frame {
+            camera: Camera::looking(Vec3::new(0.0, -3.0, 3.0), Vec3::ZERO, 0.4),
+            lamps: vec![lamp(Vec3::new(0.0, 0.0, 2.0), 100.0)],
+            things: vec![floor],
+            finish: Finish::default(),
+            ..Default::default()
+        };
+        let times = if matches!(settle, Settle::Patience(_)) { 1 } else { 48 };
+        near(room.middle(&frame, times), 0.5 / std::f32::consts::PI * 25.0, 0.04);
+    }
+}
+
+/// A lit panel close to the floor, against the sum over its surface.
+#[test]
+fn a_panel_over_a_floor() {
+    let Some(mut room) = Room::new(Settle::Patience(256)) else { return };
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.5), 1);
+    let (half, high, power) = (0.6, 1.0, 20.0);
+    let panel = Lamp { kind: LampKind::Panel { across: Vec3::X * half, up: Vec3::Y * half }, ..lamp(Vec3::Z * high, power) };
+    let frame = Frame { camera: Camera::looking(Vec3::new(0.0, -3.0, 3.0), Vec3::ZERO, 0.4), lamps: vec![panel], things: vec![floor], ..Default::default() };
+    let mut sum = 0.0;
+    for x in 0..100 {
+        for y in 0..100 {
+            let (x, y) = ((x as f32 / 50.0 - 0.99) * half, (y as f32 / 50.0 - 0.99) * half);
+            sum += power * high * high / (x * x + y * y + high * high).powi(2) / 1e4;
+        }
+    }
+    near(room.middle(&frame, 1), 0.5 / std::f32::consts::PI * sum, 0.03);
+}
+
+/// A small panel high above, which fades towards its reach. Alone, and with others that have to be asked in turn.
+#[test]
+fn a_small_panel_far_above() {
+    let Some(mut room) = Room::new(Settle::Patience(400)) else { return };
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.4), 1);
+    let small = |at: Vec3, power: f32, half: f32, reach: f32| Lamp {
+        kind: LampKind::Panel { across: Vec3::X * half, up: Vec3::NEG_Y * half },
+        radius: 0.005,
+        reach,
+        ..lamp(at, power)
+    };
+    let far = small(Vec3::Z * 14.0, 226.0, 0.1, 20.0);
+    let light = 226.0 / 196.0 * (1.0 - (196.0f32 / 400.0).powi(2)).powi(2);
+    let mut frame = Frame { camera: Camera::looking(Vec3::new(0.0, -3.0, 3.0), Vec3::ZERO, 0.4), lamps: vec![far], things: vec![floor], ..Default::default() };
+    near(room.middle(&frame, 1), 0.4 / std::f32::consts::PI * light, 0.03);
+    let near_one = lamp(Vec3::new(0.5, 0.0, 2.0), 3.0);
+    let more = 3.0 * 2.0 / 4.25f32.powf(1.5);
+    frame.lamps = vec![near_one, far, lamp(Vec3::new(0.0, 0.0, -5.0), 50.0)];
+    near(room.middle(&frame, 1), 0.4 / std::f32::consts::PI * (light + more), 0.03);
+}
+
+/// A plate between the lamp and the floor leaves nothing.
+#[test]
+fn a_plate_throws_a_shadow() {
+    let Some(mut room) = Room::new(Settle::Patience(16)) else { return };
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.5), 1);
+    let plate = room.stand("plate", &[(Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.5, 0.5, 0.01))], matte(0.0), 2);
+    let frame = Frame {
+        camera: Camera::looking(Vec3::new(0.0, -3.0, 0.8), Vec3::ZERO, 0.4),
+        lamps: vec![lamp(Vec3::new(0.0, 0.0, 2.0), 100.0)],
+        things: vec![floor, plate],
+        ..Default::default()
+    };
+    let light = room.middle(&frame, 1);
+    assert!(light.max_element() < 0.02, "{light}");
+}
+
+/// A piece of the wardrobe library has no material of its own, only the one that somebody wears it in. Rays ask for that one, also
+/// when she changes it.
+#[test]
+fn clothes_throw_the_shadow_of_what_somebody_wears() {
+    let Some(mut room) = Room::new(Settle::Patience(16)) else { return };
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.5), 1);
+    let renderer = room.renderer.as_mut().unwrap();
+    let [cloth, hidden] = [matte(0.0), pack::Material { kind: "hidden".into(), ..Default::default() }].map(|it| renderer.material(it));
+    let shape = renderer.shape(&mut room.gpu, "worn", &boxes_on("worn", &[(Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.5, 0.5, 0.01))], true), vec![hidden]).unwrap();
+    let bend = Some(Bend { first: 0, cage: None, wrinkles: None });
+    let mut worn = Thing { id: 2, shape, place: Affine3A::IDENTITY, materials: vec![cloth], bend, seen: true, shadow: true, person: true };
+    let frame = |worn: &Thing| Frame {
+        camera: Camera::looking(Vec3::new(0.0, -3.0, 0.8), Vec3::ZERO, 0.4),
+        lamps: vec![lamp(Vec3::new(0.0, 0.0, 2.0), 100.0)],
+        things: vec![floor.clone(), worn.clone()],
+        bones: vec![Affine3A::IDENTITY],
+        ..Default::default()
+    };
+    let dark = room.middle(&frame(&worn), 1);
+    assert!(dark.max_element() < 0.02, "{dark} reaches the floor under it");
+    worn.materials = vec![hidden];
+    near(room.middle(&frame(&worn), 1), 0.5 / std::f32::consts::PI * 25.0, 0.06);
+    worn.materials = vec![cloth];
+    let dark = room.middle(&frame(&worn), 1);
+    assert!(dark.max_element() < 0.02, "{dark} reaches the floor after she put it on again");
+}
+
+/// Whoever one looks through wears a collar around the eyes. Nobody sees that part, and it still keeps the light away.
+#[test]
+fn what_stands_around_the_eyes_is_not_drawn_and_still_throws_its_shadow() {
+    let Some(mut room) = Room::new(Settle::Patience(16)) else { return };
+    // The coat is out of the picture, and the collar right before the eye.
+    let whole = boxes_on("collar", &[(Vec3::new(0.0, 5.0, 1.0), Vec3::new(0.1, 0.1, 0.01)), (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.5, 0.5, 0.01))], true);
+    let mut about: pack::Mesh = whole.header().unwrap();
+    about.parts[0].around = 36;
+    let mut out = Writer::default();
+    for (name, it) in whole.names() {
+        out.copy(name, &it.kind, whole.bytes(name).unwrap());
+    }
+    let coat = out.memory("mesh", &about).unwrap();
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.5), 1);
+    let renderer = room.renderer.as_mut().unwrap();
+    let cloth = renderer.material(matte(0.0));
+    let shape = renderer.shape(&mut room.gpu, "coat", &coat, vec![cloth]).unwrap();
+    let worn = Thing {
+        id: 2,
+        shape,
+        place: Affine3A::IDENTITY,
+        materials: vec![],
+        bend: Some(Bend { first: 0, cage: None, wrinkles: None }),
+        seen: true,
+        shadow: true,
+        person: true,
+    };
+    let mut frame = Frame {
+        camera: Camera::looking(Vec3::Z * 1.6, Vec3::new(0.0, 0.3, 0.0), 0.05),
+        lamps: vec![lamp(Vec3::new(0.0, 0.3, 3.0), 100.0), lamp(Vec3::new(0.0, -3.0, 0.5), 20.0)],
+        things: vec![floor, worn],
+        bones: vec![Affine3A::IDENTITY],
+        ..Default::default()
+    };
+    let collar = room.middle(&frame, 1);
+    assert!(collar.max_element() < 0.02, "{collar} is not her black collar");
+    frame.viewers.push(2..3);
+    let shade = room.middle(&frame, 1);
+    frame.things.pop();
+    let open = room.middle(&frame, 1);
+    println!("the floor through her collar: {shade} with it, {open} without");
+    assert!(shade.max_element() > 0.02, "{shade}: her collar still stands before her eyes");
+    assert!(shade.max_element() < 0.5 * open.max_element(), "{shade} of {open}: her collar throws no shadow");
+}
+
+/// What rays meet of clothes may lie a little in front of what is drawn once she moves. That is no shadow on itself, and what is
+/// further away still is in the shade.
+#[test]
+fn a_coarse_shape_in_front_of_the_cloth_does_not_darken_it() {
+    let Some(mut room) = Room::new(Settle::Patience(16)) else { return };
+    // Two plates, a centimetre above each other. Only the lower one is drawn, and rays only meet the upper one.
+    let whole = boxes_on("coarse", &[(Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.5, 0.5, 0.005)), (Vec3::new(0.0, 0.0, 1.015), Vec3::new(0.5, 0.5, 0.005))], true);
+    let mut about: pack::Mesh = whole.header().unwrap();
+    let indices = whole.get::<u32>("indices").unwrap();
+    let mut out = Writer::default();
+    for (name, it) in whole.names().filter(|(name, _)| *name != "indices") {
+        out.copy(name, &it.kind, whole.bytes(name).unwrap());
+    }
+    out.put("indices", "u32", &indices[..36]).put("rays", "u32", &indices[36..]);
+    (about.parts[0].count, about.parts[0].rays) = (36, [0, 36]);
+    let path = std::env::temp_dir().join(format!("heaven-light-{}-rays", std::process::id()));
+    out.save(&path, "mesh", &about).unwrap();
+    let cloth = Blobs::open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.5), 1);
+    let renderer = room.renderer.as_mut().unwrap();
+    let paint = renderer.material(matte(0.5));
+    let shape = renderer.shape(&mut room.gpu, "coarse", &cloth, vec![paint]).unwrap();
+    let worn = Thing {
+        id: 2,
+        shape,
+        place: Affine3A::IDENTITY,
+        materials: vec![],
+        bend: Some(Bend { first: 0, cage: None, wrinkles: None }),
+        seen: true,
+        shadow: true,
+        person: true,
+    };
+    let frame = |eye: Vec3, to: Vec3| Frame {
+        camera: Camera::looking(eye, to, 0.2),
+        lamps: vec![lamp(Vec3::new(0.0, 0.0, 2.0), 100.0)],
+        things: vec![floor.clone(), worn.clone()],
+        bones: vec![Affine3A::IDENTITY],
+        ..Default::default()
+    };
+    near(room.middle(&frame(Vec3::new(0.0, -2.0, 2.5), Vec3::new(0.0, 0.0, 1.005)), 1), 0.5 / std::f32::consts::PI * 100.0 / 0.995f32.powi(2), 0.06);
+    let dark = room.middle(&frame(Vec3::new(0.0, -3.0, 0.8), Vec3::ZERO), 1);
+    assert!(dark.max_element() < 0.1, "{dark} reaches the floor under it");
+}
+
+/// Whoever comes too near the eye fades, and thin cloth goes along with her. It is drawn after everything else, so it once stayed behind.
+#[test]
+fn cloth_that_one_sees_through_fades_with_whoever_wears_it() {
+    let Some(mut room) = Room::new(Settle::Patience(64)) else { return };
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.6), 1);
+    let black = pack::Material {
+        kind: "veil".into(),
+        values: BTreeMap::from([
+            ("color".into(), vec![0.0; 3]),
+            ("rough".into(), vec![1.0]),
+            ("specular".into(), vec![0.0]),
+            ("weave".into(), vec![0.0]),
+            ("denier".into(), vec![60.0]),
+        ]),
+        ..Default::default()
+    };
+    // Small and right before the eye, because her shadow stays, and it may not lie on what is measured.
+    let tights = Thing { shadow: false, person: true, ..room.stand("tights", &[(Vec3::new(0.0, -2.7, 2.7), Vec3::new(0.1, 0.1, 0.005))], black, 2) };
+    let mut frame =
+        Frame { camera: Camera::looking(Vec3::new(0.0, -3.0, 3.0), Vec3::ZERO, 0.4), things: vec![floor, tights], sky: Vec3::ONE, ..Default::default() };
+    let worn = room.middle(&frame, 1).x;
+    assert!(worn < 0.5, "nobody sees the tights: {worn}");
+    frame.fades = vec![(2..3, 0.5)];
+    let half = room.middle(&frame, 1).x;
+    frame.fades = vec![(2..3, 1.0)];
+    let gone = room.middle(&frame, 1);
+    println!("tights before a floor of 0.6: {worn} worn, {half} half gone, {gone} gone");
+    near(gone, 0.6, 0.03);
+    assert!(half > worn + 0.02 && half < 0.6 - 0.02, "{worn}, {half}");
+}
+
+/// A skirt that nearly touches her thigh still has her tights under it. The lower sheet was once left out there, as a bare patch.
+#[test]
+fn thin_cloth_close_on_thin_cloth_hides_twice() {
+    let Some(mut room) = Room::new(Settle::Patience(64)) else { return };
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.6), 1);
+    let black = pack::Material {
+        kind: "veil".into(),
+        values: BTreeMap::from([
+            ("color".into(), vec![0.0; 3]),
+            ("rough".into(), vec![1.0]),
+            ("specular".into(), vec![0.0]),
+            ("weave".into(), vec![0.0]),
+            ("denier".into(), vec![60.0]),
+        ]),
+        ..Default::default()
+    };
+    let mut sheet = |name: &str, up: f32, id| Thing {
+        shadow: false,
+        person: true,
+        ..room.stand(name, &[(Vec3::new(0.0, 0.0, up), Vec3::new(0.5, 0.5, 0.0001))], black.clone(), id)
+    };
+    let (skirt, tights) = (sheet("skirt", 0.0025, 2), sheet("tights", 0.002, 3));
+    // The sheets throw no shadow, so the floor is as light as ever and only what lies over it counts.
+    let mut light = |things: Vec<Thing>| {
+        room.middle(
+            &Frame {
+                camera: Camera::looking(Vec3::new(0.0, -3.0, 3.0), Vec3::ZERO, 0.4),
+                lamps: vec![lamp(Vec3::new(0.0, 0.0, 2.0), 20.0)],
+                things,
+                ..Default::default()
+            },
+            1,
+        )
+        .x
+    };
+    let bare = light(vec![floor.clone()]);
+    let one = light(vec![floor.clone(), skirt.clone()]);
+    let two = light(vec![floor, skirt, tights]);
+    println!("a floor of {bare} is {one} under one sheet and {two} under two");
+    near(Vec3::splat(two / one), one / bare, 0.1);
+    assert!(one < bare * 0.8, "nobody sees the skirt");
+}
+
+/// Under an even sky a floor gives back its colour times the sky, whatever the way there.
+#[test]
+fn a_floor_under_an_even_sky() {
+    let Some(mut room) = Room::new(Settle::Patience(64)) else { return };
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.6), 1);
+    let frame = Frame { camera: Camera::looking(Vec3::new(0.0, -3.0, 3.0), Vec3::ZERO, 0.4), things: vec![floor], sky: Vec3::ONE, ..Default::default() };
+    near(room.middle(&frame, 1), 0.6, 0.02);
+}
+
+/// Inside a closed box every wall sends back half of what it gets, for ever. The sum of 1 + 1/2 + 1/4 ... is known, so this
+/// shows whether light that bounces many times is all there.
+#[test]
+fn light_bounces_on_in_a_closed_room() {
+    let Some(mut room) = Room::new(Settle::Patience(400)) else { return };
+    let (r, t) = (2.0, 0.1);
+    let walls = [(Vec3::X, 0), (Vec3::NEG_X, 0), (Vec3::Y, 1), (Vec3::NEG_Y, 1), (Vec3::Z, 2), (Vec3::NEG_Z, 2)].map(|(side, axis)| {
+        let mut half = Vec3::splat(r + t);
+        half[axis] = t / 2.0;
+        (side * (r + t / 2.0), half)
+    });
+    let box_ = room.stand("box", &walls, matte(0.5), 1);
+    let frame = Frame {
+        camera: Camera::looking(Vec3::new(0.0, -0.5, 0.0), Vec3::new(0.0, 2.0, 0.0), 0.3),
+        lamps: vec![lamp(Vec3::ZERO, 10.0)],
+        things: vec![box_],
+        ..Default::default()
+    };
+    let light = room.middle(&frame, 1);
+    // Straight from the lamp the middle of a wall gets 10 / 4, and on average a wall gets 4 pi 10 over the area of the box.
+    let (straight, average) = (2.5, 40.0 * std::f32::consts::PI / 96.0);
+    // What comes back after the first bounce is nearly even: 0.5 of the average, again and again.
+    let wanted = 0.5 / std::f32::consts::PI * (straight + average * 0.5 / (1.0 - 0.5));
+    near(light, wanted, 0.08);
+}
+
+/// From one shot to the next, nothing of the first may shine through in the second.
+#[test]
+fn a_cut_forgets_the_last_shot() {
+    for settle in [Settle::Network(Quality::Whole), Settle::Own(Quality::Whole)] {
+        let Some(mut room) = Room::new(settle) else { return };
+        // A dark floor, and a bright board that hides it from the first camera and not from the second.
+        let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(9.0, 9.0, 0.5))], matte(0.05), 1);
+        let board = room.stand("board", &[(Vec3::new(0.0, -2.0, 2.0), Vec3::new(1.5, 0.02, 1.5))], matte(0.9), 2);
+        let frame = |eye: Vec3| Frame {
+            camera: Camera::looking(eye, Vec3::ZERO, 0.4),
+            lamps: vec![lamp(Vec3::new(0.0, -6.0, 4.0), 200.0), lamp(Vec3::new(0.0, 5.0, 4.0), 20.0)],
+            things: vec![floor.clone(), board.clone()],
+            ..Default::default()
+        };
+        let (first, second) = (frame(Vec3::new(0.0, -3.0, 3.0)), frame(Vec3::new(0.0, 3.0, 3.0)));
+        room.middle(&first, 32);
+        let now = room.middle(&second, 6).x;
+        let wanted = room.middle(&second, 32).x;
+        assert!(now < wanted * 1.2 && now > wanted * 0.8, "{settle:?}: {now} a tenth of a second after the cut, and {wanted} later");
+    }
+}
+
+/// A rock face with folds in folds, so that every step coarser leaves something out.
+fn rock() -> Blobs {
+    const SIDE: u32 = 400;
+    let mut whole = heaven_bake::blocks::Whole { points: vec![], normals: vec![], tangents: vec![], uv: vec![], triangles: vec![] };
+    for (x, z) in (0..=SIDE).flat_map(|z| (0..=SIDE).map(move |x| (x, z))) {
+        let mut it = Vec3::new(x as f32 * 0.005 - 1.0, 0.0, z as f32 * 0.005 - 1.0);
+        let mut slope = [0.0; 2];
+        for fold in 0..5 {
+            let (deep, turn) = (0.002 * 2f32.powi(fold), std::f32::consts::TAU / (0.03 * 2f32.powi(fold)));
+            let (a, b) = (it.x * turn + fold as f32, it.z * turn);
+            it.y += deep * a.sin() * b.sin();
+            slope = [slope[0] + deep * turn * a.cos() * b.sin(), slope[1] + deep * turn * a.sin() * b.cos()];
+        }
+        whole.points.push(it);
+        whole.normals.push(Vec3::new(slope[0], -1.0, slope[1]).normalize());
+        whole.tangents.push(Vec4::new(1.0, 0.0, 0.0, 1.0));
+        whole.uv.push(glam::Vec2::new(it.x, it.z));
+    }
+    // What goes into blocks turns the other way around.
+    let row = SIDE + 1;
+    whole.triangles.extend(
+        (0..SIDE).flat_map(|z| (0..SIDE).map(move |x| z * row + x)).flat_map(|it| [([it, it + row + 1, it + 1], 0), ([it, it + row, it + row + 1], 0)]),
+    );
+    let path = std::env::temp_dir().join(format!("heaven-light-{}-rock", std::process::id()));
+    let part = pack::MeshPart { slot: "all".into(), first: 0, count: whole.triangles.len() as u32 * 3, casts_shadow: true, ..Default::default() };
+    let made = heaven_bake::blocks::cut(&whole);
+    heaven_bake::blocks::save(
+        &made,
+        &path,
+        pack::Blocks { stamp: String::new(), parts: vec![part], min: [-1.0, -0.1, -1.0], max: [1.0, 0.1, 1.0], blocks: vec![] },
+    )
+    .unwrap();
+    let blobs = Blobs::open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    blobs
+}
+
+/// The first picture from a new place has its finest shapes, also when it does not say that it is a cut.
+#[test]
+fn a_cut_shows_the_new_place_at_once() {
+    for cut in [true, false] {
+        let Some(mut room) = Room::new(Settle::Patience(24)) else { return };
+        let board = room.stand("board", &[(Vec3::new(50.0, 0.0, 0.0), Vec3::new(1.5, 0.02, 1.5))], matte(0.9), 1);
+        let renderer = room.renderer.as_mut().unwrap();
+        let paint = renderer.material(matte(0.8));
+        let rock = Thing { id: 2, shape: renderer.blocks(rock(), vec![paint]).unwrap(), ..board.clone() };
+        let frame = |at: Vec3, cut: bool| Frame {
+            cut,
+            camera: Camera::looking(at - Vec3::Y * 3.0, at, 0.95),
+            lamps: vec![lamp(at + Vec3::new(3.0, -2.0, 1.0), 200.0)],
+            things: vec![board.clone(), rock.clone()],
+            ..Default::default()
+        };
+        room.middle(&frame(Vec3::X * 50.0, true), 4);
+        room.middle(&frame(Vec3::ZERO, cut), 1);
+        let first = room.renderer.as_ref().unwrap().read_light(&mut room.gpu).unwrap();
+        room.middle(&frame(Vec3::ZERO, false), 6);
+        let later = room.renderer.as_ref().unwrap().read_light(&mut room.gpu).unwrap();
+        let sum = |all: &[[f32; 4]]| all.iter().map(|it| it[0]).sum::<f32>();
+        let apart = first.iter().zip(&later).map(|(a, b)| (a[0] - b[0]).abs()).sum::<f32>() / sum(&later);
+        // Noise alone makes 5%, and the coarse shape 17%.
+        assert!(sum(&later) > 0.0 && apart < 0.09, "the first picture is {:.0}% apart from the later ones, cut {cut}", apart * 100.0);
+    }
+}
+
+/// Somebody who steps out of the dark is lit at once. A memory that does not notice would keep her face black.
+#[test]
+fn light_that_changes_is_followed() {
+    for settle in [Settle::Network(Quality::Whole), Settle::Own(Quality::Whole)] {
+        let Some(mut room) = Room::new(settle) else { return };
+        let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(9.0, 9.0, 0.5))], matte(0.5), 1);
+        // Several lamps, because one alone brings no noise and is easy.
+        let frame = |power: f32| Frame {
+            camera: Camera::looking(Vec3::new(0.0, -3.0, 3.0), Vec3::ZERO, 0.4),
+            lamps: vec![lamp(Vec3::new(0.0, 0.0, 2.0), power), lamp(Vec3::new(2.0, 1.0, 2.0), 2.0), lamp(Vec3::new(-2.0, 1.0, 1.0), 1.0)],
+            things: vec![floor.clone()],
+            ..Default::default()
+        };
+        room.middle(&frame(1.0), 48);
+        let soon = room.middle(&frame(20.0), 6).x;
+        let bright = room.middle(&frame(20.0), 48).x;
+        room.middle(&frame(1.0), 6);
+        let dark = room.middle(&frame(1.0), 1).x;
+        let wanted = room.middle(&frame(1.0), 48).x;
+        eprintln!("{settle:?}: {soon:.4} on the way to {bright:.4}, and back {dark:.4} on the way to {wanted:.4}");
+        assert!(soon > bright * 0.75, "{settle:?}: {soon} a tenth of a second after the lamp went on, and {bright} later");
+        assert!(dark < wanted * 2.0, "{settle:?}: {dark} a tenth of a second after it went out, and {wanted} later");
+    }
+}
+
+/// Mist in front of the open sky is one dot of light for each pixel, so only many pictures together make it smooth.
+#[test]
+fn mist_before_the_sky_gets_calm() {
+    let haze = heaven_render::Haze { at: Vec3::new(0.0, 0.0, -5.0), radius: 5.0, height: 10.0, density: 0.05, color: Vec3::ONE };
+    let frame = Frame {
+        camera: Camera::looking(Vec3::new(0.0, -8.0, 0.0), Vec3::ZERO, 0.4),
+        lamps: vec![lamp(Vec3::new(0.0, 0.0, 3.0), 100.0)],
+        hazes: vec![haze],
+        ..Default::default()
+    };
+    // How far a pixel is from the one beside it, as a share of the light.
+    let rough = |settle, times| {
+        let mut room = Room::new(settle)?;
+        let mean = room.middle(&frame, times).x;
+        let light = room.renderer.as_ref().unwrap().read_light(&mut room.gpu).unwrap();
+        let apart: f32 = (60..84).flat_map(|y| (116..140).map(move |x| y * 256 + x)).map(|at| (light[at][0] - light[at + 1][0]).abs()).sum();
+        Some(apart / 576.0 / mean)
+    };
+    let (Some(first), Some(later)) = (rough(Settle::Own(Quality::Whole), 1), rough(Settle::Own(Quality::Whole), 48)) else { return };
+    eprintln!("{first} at first, {later} later, {:?} in truth", rough(Settle::Patience(1000), 1));
+    assert!(later < first * 0.7, "{first} at first and {later} later");
+}
+
+/// An even block of smoke with sharp sides.
+fn smoke(middle: Vec3, half: Vec3, thick: f32, color: f32, casts: bool) -> Smoke {
+    Smoke {
+        id: 9,
+        billow: Billow::Room { middle, half, yaw: 0.0, edge: 0.004, thick, drift: Vec3::ZERO },
+        color: Vec3::splat(color),
+        forward: 0.0,
+        grain: 1.0,
+        torn: 0.0,
+        turns: 0.0,
+        quick: 0.0,
+        phase: 0.0,
+        seed: 0.3,
+        lamps: 1.0,
+        beams: 1.0,
+        casts,
+        near: 0.0,
+    }
+}
+
+/// Black smoke before a floor takes away what it says, and so does smoke between a lamp and the floor.
+#[test]
+fn smoke_takes_light_away() {
+    for settle in [Settle::Patience(64), Settle::Network(Quality::Quality), Settle::Own(Quality::Quality)] {
+        let Some(mut room) = Room::new(settle) else { return };
+        let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.5), 1);
+        let mut frame = Frame {
+            camera: Camera::looking(Vec3::new(0.0, -3.0, 3.0), Vec3::ZERO, 0.4),
+            lamps: vec![lamp(Vec3::new(0.0, 0.0, 2.0), 100.0)],
+            things: vec![floor],
+            ..Default::default()
+        };
+        let (times, clear) = (if matches!(settle, Settle::Patience(_)) { 1 } else { 48 }, 0.5 / std::f32::consts::PI * 25.0);
+        // The view goes through half a metre of it at a slant.
+        frame.smoke = vec![smoke(Vec3::new(0.0, -2.0, 2.0), Vec3::new(1.0, 1.0, 0.25), 1.2, 0.0, false)];
+        near(room.middle(&frame, times), clear * (-1.2 * 0.5 * 2f32.sqrt()).exp(), 0.05);
+        frame.smoke = vec![smoke(Vec3::new(0.0, 0.0, 1.2), Vec3::new(0.3, 0.3, 0.2), 2.0, 0.0, true)];
+        near(room.middle(&frame, times), clear * (-2.0f32 * 0.4).exp(), 0.06);
+        // Air that keeps clear around the eye takes nothing from what stands close.
+        frame.smoke = vec![Smoke { near: 4.5, ..smoke(Vec3::new(0.0, -2.0, 2.0), Vec3::new(1.0, 1.0, 0.25), 1.2, 0.0, false) }];
+        near(room.middle(&frame, times), clear, 0.05);
+    }
+}
+
+/// White smoke in the dark gives back a part of what a lamp far away sends there, the same to all sides.
+#[test]
+fn smoke_is_lit_by_a_lamp() {
+    let Some(mut room) = Room::new(Settle::Patience(32)) else { return };
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -9.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.0), 1);
+    let mut frame = Frame {
+        camera: Camera::looking(Vec3::new(0.0, -6.0, 0.0), Vec3::ZERO, 0.2),
+        lamps: vec![Lamp { shadow: false, ..lamp(Vec3::new(0.0, 0.0, 20.0), 4000.0) }],
+        things: vec![floor],
+        ..Default::default()
+    };
+    frame.smoke = vec![smoke(Vec3::ZERO, Vec3::splat(0.5), 0.7, 1.0, false)];
+    let wanted = 10.0 / (4.0 * std::f32::consts::PI) * (1.0 - (-0.7f32).exp());
+    near(room.middle(&frame, 1), wanted, 0.06);
+    // And nothing when there is something before it.
+    let plate = room.stand("plate", &[(Vec3::new(0.0, -2.0, 0.0), Vec3::new(1.0, 0.01, 1.0))], matte(0.0), 2);
+    frame.things.push(plate);
+    let light = room.middle(&frame, 1);
+    assert!(light.max_element() < wanted * 0.01, "{light}");
+}
+
+/// Haze around somebody who walks goes along in steps. What was known of its light goes along with it, and is not asked all over again:
+/// the lamp is out by then, so whoever asks finds nothing.
+#[test]
+fn light_in_smoke_goes_along() {
+    let Some(mut room) = Room::new(Settle::Own(Quality::Whole)) else { return };
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -9.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.0), 1);
+    let mut frame = Frame {
+        camera: Camera::looking(Vec3::new(0.0, -6.0, 0.0), Vec3::ZERO, 0.2),
+        lamps: vec![Lamp { shadow: false, ..lamp(Vec3::new(0.0, 0.0, 20.0), 4000.0) }],
+        things: vec![floor],
+        ..Default::default()
+    };
+    frame.smoke = vec![smoke(Vec3::ZERO, Vec3::ONE, 0.35, 1.0, false)];
+    let wanted = room.middle(&frame, 40);
+    assert!(wanted.min_element() > 0.2, "{wanted}");
+    frame.lamps.clear();
+    frame.smoke = vec![smoke(Vec3::X * 0.25, Vec3::ONE, 0.35, 1.0, false)];
+    near(room.middle(&frame, 1) / wanted, 1.0, 0.08);
+    // It is no memory for ever.
+    let light = room.middle(&frame, 600);
+    assert!(light.max_element() < wanted.max_element() * 0.05, "{light}");
+}
+
+/// A thick snowfall shows in the light of a lamp, and not under a roof.
+#[test]
+fn flakes_fall_under_the_open_sky() {
+    let Some(mut room) = Room::new(Settle::Patience(2)) else { return };
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -9.5), Vec3::new(40.0, 40.0, 0.5))], matte(0.0), 1);
+    let mut frame = Frame {
+        camera: Camera::looking(Vec3::new(0.0, -6.0, 0.0), Vec3::ZERO, 0.6),
+        lamps: vec![lamp(Vec3::new(0.0, -2.0, 3.0), 4000.0)],
+        things: vec![floor],
+        ..Default::default()
+    };
+    // Fat ones that stand still, so many that they fill the middle of the picture.
+    frame.flakes = vec![Flakes {
+        fall: Vec3::NEG_Z,
+        middle: Vec3::ZERO,
+        size: Vec3::new(18.0, 18.0, 9.0),
+        went: Vec3::ZERO,
+        eye: Vec3::ZERO,
+        many: 60.0,
+        wide: [0.3, 0.4],
+        swirl: 0.0,
+        gusts: 0.0,
+        thick: 1.0,
+        shutter: 0.0,
+        longest: 0.0,
+        color: Vec3::ONE,
+        people: vec![],
+    }];
+    let open = room.middle(&frame, 1).max_element();
+    let roof = room.stand("roof", &[(Vec3::new(0.0, 0.0, 9.0), Vec3::new(40.0, 40.0, 0.1))], matte(0.0), 2);
+    frame.things.push(roof);
+    let under = room.middle(&frame, 1).max_element();
+    assert!(open > 0.5 && under < open * 0.01, "{open} in the open and {under} under a roof");
+}
+
+/// An even sky without a sun, as bright as this.
+fn outside(bright: f32, stops: f32, day: f32) -> Outside {
+    Outside {
+        toward: Vec3::Z,
+        light: Vec3::ZERO,
+        share: 1.0,
+        cover: 1.0,
+        zenith: Vec3::splat(bright),
+        horizon: Vec3::splat(bright),
+        stars: 0.0,
+        moon_way: Vec3::Z,
+        moon: 0.0,
+        scale: 1.0,
+        blown: Vec2::ZERO,
+        rain: 0.0,
+        wet: 0.0,
+        pools: 0.0,
+        lamps: 0.0,
+        windows: 0.0,
+        stops,
+        filter: 1.0,
+        day,
+        patience: 128.0,
+    }
+}
+
+/// From noon to night in one step, in the same view: nothing of the old sky, of what bounced or of what the eye got used to may stay.
+#[test]
+fn another_hour_at_once_is_there_in_the_next_picture() {
+    for settle in [Settle::Network(Quality::Quality), Settle::Own(Quality::Quality)] {
+        let Some(mut room) = Room::new(settle) else { return };
+        let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.6), 1);
+        let mut frame = Frame {
+            camera: Camera::looking(Vec3::new(0.0, -3.0, 3.0), Vec3::ZERO, 0.4),
+            things: vec![floor],
+            outside: Some(outside(8.0, -2.0, 1.0)),
+            ..Default::default()
+        };
+        let noon = room.middle(&frame, 60);
+        (frame.outside, frame.jumps) = (Some(outside(0.4, 0.0, 0.0)), 1);
+        let first = room.middle(&frame, 3);
+        // As after a cut to the same hour. The first pictures of our own way are a third too bright then, whatever the sky is.
+        frame.cut = true;
+        room.middle(&frame, 1);
+        frame.cut = false;
+        let cut = room.middle(&frame, 2);
+        assert!(noon.min_element() > cut.max_element() * 1.5, "{noon} and {cut}");
+        assert!((first / cut - 1.0).abs().max_element() < 0.05, "{settle:?}: {first} right after it, and {cut} after a cut");
+    }
+}
+
+/// Somebody who steps out of the noon into a room without a window sees it as bright as at any other hour.
+#[test]
+fn a_room_without_a_window_does_not_know_that_it_is_noon() {
+    let Some(mut room) = Room::new(Settle::Own(Quality::Whole)) else { return };
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(40.0, 40.0, 0.5))], matte(0.5), 1);
+    // Walls and a roof around the lamp, twenty metres aside.
+    let (at, wide) = (Vec3::new(20.0, 0.0, 2.0), 3.0);
+    let walls = room.stand(
+        "walls",
+        &[
+            (at + Vec3::X * wide, Vec3::new(0.1, wide, 2.2)),
+            (at - Vec3::X * wide, Vec3::new(0.1, wide, 2.2)),
+            (at + Vec3::Y * wide, Vec3::new(wide, 0.1, 2.2)),
+            (at - Vec3::Y * wide, Vec3::new(wide, 0.1, 2.2)),
+            (at + Vec3::Z * 2.0, Vec3::new(wide, wide, 0.1)),
+        ],
+        matte(0.0),
+        2,
+    );
+    let inside = Camera::looking(Vec3::new(20.0, -2.0, 2.0), Vec3::new(20.0, 0.0, 0.0), 0.4);
+    let mut frame = Frame { camera: inside, lamps: vec![lamp(Vec3::new(20.0, 0.0, 3.0), 100.0)], things: vec![floor, walls], ..Default::default() };
+    let wanted = room.middle(&frame, 48);
+    // Noon outside first, until the eye got used to it.
+    frame.camera = Camera::looking(Vec3::new(-10.0, -3.0, 3.0), Vec3::new(-10.0, 0.0, 0.0), 0.4);
+    frame.outside = Some(outside(8.0, -2.0, 1.0));
+    room.middle(&frame, 240);
+    (frame.camera, frame.cut) = (inside, true);
+    room.middle(&frame, 1);
+    frame.cut = false;
+    let light = room.middle(&frame, 47);
+    assert!((light / wanted - 1.0).abs().max_element() < 0.06, "{light} is not {wanted}");
+    // Also in the very first picture, which is only a little noisy.
+    frame.camera = Camera::looking(Vec3::new(-10.0, -3.0, 3.0), Vec3::new(-10.0, 0.0, 0.0), 0.4);
+    room.middle(&frame, 240);
+    (frame.camera, frame.cut) = (inside, true);
+    let first = room.middle(&frame, 1);
+    assert!((first / wanted - 1.0).abs().max_element() < 0.25, "{first} in the first picture is not {wanted}");
+}
+
+/// By day dark stone in the shade gives back more of the light of the sky than it was painted with, and pale stone does not. In the
+/// night both are as they were painted.
+#[test]
+fn dark_stone_is_paler_by_day() {
+    let seen = |color: f32, day: f32| -> Option<f32> {
+        let mut room = Room::new(Settle::Patience(64))?;
+        let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(color), 1);
+        let mut frame = Frame { camera: Camera::looking(Vec3::new(0.0, -3.0, 3.0), Vec3::ZERO, 0.4), things: vec![floor], ..Default::default() };
+        frame.outside = Some(outside(1.0, 0.0, day));
+        Some(room.middle(&frame, 2).x)
+    };
+    let (Some(night), Some(day)) = (seen(0.04, 0.0), seen(0.04, 1.0)) else { return };
+    assert!((day / night) > 2.0 && (day / night) < 3.6, "{day} and {night}");
+    let (night, day) = (seen(0.5, 0.0).unwrap(), seen(0.5, 1.0).unwrap());
+    assert!((day / night - 1.0).abs() < 0.05, "{day} and {night}");
+}
+
+/// A sky and smoke that nobody sees any more do not stay on the card.
+#[test]
+fn a_sky_and_smoke_give_their_memory_back() {
+    let Some(mut room) = Room::new(Settle::Own(Quality::Performance)) else { return };
+    let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.5), 1);
+    let plain = Frame {
+        camera: Camera::looking(Vec3::new(0.0, -3.0, 3.0), Vec3::ZERO, 0.4),
+        lamps: vec![lamp(Vec3::new(0.0, 0.0, 2.0), 100.0)],
+        things: vec![floor],
+        ..Default::default()
+    };
+    let draw = |room: &mut Room, frame: &Frame, times: u32| {
+        for _ in 0..times {
+            room.renderer.as_mut().unwrap().draw(&mut room.gpu, frame).unwrap();
+        }
+        room.gpu.idle();
+        room.gpu.memory() >> 20
+    };
+    draw(&mut room, &plain, 5);
+    let airy =
+        Frame { outside: Some(outside(1.0, 0.0, 1.0)), smoke: vec![smoke(Vec3::new(0.0, -2.0, 2.0), Vec3::splat(0.5), 1.0, 1.0, false)], ..plain.clone() };
+    let full = draw(&mut room, &airy, 5);
+    let rested = draw(&mut room, &plain, 620);
+    assert!(rested + 30 <= full, "{full} MB with a sky and smoke, and {rested} MB long after");
+    // And it is there again when somebody asks for it.
+    assert!(draw(&mut room, &airy, 5) >= full - 2);
+}
+
+/// A dim pilot stays on in a small room. Switching the main lamps off and on must change the indirect light too,
+/// while the camera and its reconstruction history stay in place.
+#[test]
+fn the_room_goes_dark_with_its_lamps() {
+    // A sky that nobody in the room sees changes nothing about that, whatever the hour is.
+    let skies = [None, Some(outside(0.02, 0.0, 0.0)), Some(outside(8.0, 0.0, 1.0))];
+    for (settle, sky) in [Settle::Network(Quality::Whole), Settle::Own(Quality::Whole)].into_iter().flat_map(|it| skies.map(|sky| (it, sky))) {
+        let Some(mut room) = Room::new(settle) else { return };
+        let walls = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z].map(|side| (side * 2.05, Vec3::splat(2.1) - side.abs() * 2.05));
+        let mut frame = Frame {
+            camera: Camera::looking(Vec3::new(0.0, -0.5, 0.0), Vec3::new(0.0, 2.0, 0.0), 0.3),
+            lamps: vec![lamp(Vec3::ZERO, 0.01), lamp(Vec3::Z, 0.0)],
+            things: vec![room.stand("room", &walls, matte(0.6), 1)],
+            outside: sky,
+            ..Default::default()
+        };
+        let dark = room.middle(&frame, 48).x;
+        frame.lamps[1].power = Vec3::splat(10.0);
+        let on = room.middle(&frame, 6).x;
+        let bright = room.middle(&frame, 96).x;
+        frame.lamps[1].power = Vec3::ZERO;
+        let off = room.middle(&frame, 6).x;
+        // The local reconstruction keeps its own moving average of the image. Let that finish
+        // changing, but require most of the fall in the first six frames in either renderer.
+        let network = room.renderer.as_ref().unwrap().has_network();
+        let settled = if network { off } else { room.middle(&frame, 12).x };
+        eprintln!("{settle:?}, {} by day: dark {dark}, on {on}, bright {bright}, off {off}, settled {settled}", sky.map_or(-1.0, |it| it.day));
+        assert!(bright > dark * 100.0);
+        assert!(off < dark + 0.16 * bright, "reflected light still visible after six frames");
+        assert!(settled < dark + 0.01 * bright, "the wall should return to pilot light alone");
+        assert!(on > 0.65 * bright && on < 1.3 * bright);
+    }
+}

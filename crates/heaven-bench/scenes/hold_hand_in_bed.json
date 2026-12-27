@@ -1,0 +1,70 @@
+{
+  "about": "A small one lies in a bed, and a large one who stands beside it holds a hand of hers.",
+  "people": {
+    "large": {
+      "at": [-0.66, -0.1, 0],
+      "faces": 90,
+      "score": {
+        "about": "Stand with both feet planted",
+        "fps": 60,
+        "duration": 6,
+        "beats": [
+          {
+            "time": 0,
+            "intent": "Stand with both feet planted",
+            "contacts": [
+              {"part": "left_foot", "at": [0.1, 0.02, 0], "friction": 0.75, "start": 0, "end": 6},
+              {"part": "right_foot", "at": [-0.1, 0.02, 0], "friction": 0.75, "start": 0, "end": 6}
+            ],
+            "gaze": [0.5, -0.0, 0.7]
+          }
+        ]
+      }
+    },
+    "small": {
+      "at": [0.0, -0.85, 0.62],
+      "lies": true,
+      "score": {
+        "about": "Stand with both feet planted",
+        "fps": 60,
+        "duration": 6,
+        "beats": [
+          {
+            "time": 0,
+            "intent": "Stand with both feet planted",
+            "contacts": [
+              {"part": "left_foot", "at": [0.1, 0.02, 0], "friction": 0.75, "start": 0, "end": 6},
+              {"part": "right_foot", "at": [-0.1, 0.02, 0], "friction": 0.75, "start": 0, "end": 6}
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "props": {
+    "bed": {
+      "is": {
+        "about": "A bed of 0.9 x 2 m with a firm mattress",
+        "weight": 60.0,
+        "solids": [{"hull": {"box": [0.45, 1.0, 0.09]}, "at": [0, 0, 0.53]}, {"hull": {"box": [0.39, 0.9, 0.22]}, "at": [0, 0, 0.22]}],
+        "anchors": {"top": {"at": [0, 0, 0.62], "along": [0, 1, 0], "out": [0, 0, 1]}}
+      },
+      "starts": {"lies": {"at": [0, 0, 0]}}
+    }
+  },
+  "acts": [
+    {
+      "does": "holds",
+      "who": "large",
+      "hand": "left",
+      "whose": "small",
+      "part": {"palm": "right"},
+      "grip": {"palm": ["thumb", "index", "middle", "ring", "little"]},
+      "from": 2.0,
+      "until": 4.6,
+      "comes": 1.4,
+      "goes": 1.2,
+      "gives": 0.15
+    }
+  ]
+}

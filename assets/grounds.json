@@ -1,0 +1,11 @@
+{
+  "about": "What ground is made of, by name. Metres, pascals, kilograms and degrees. heaven_asset::Ground says what each number means. A game adds its own beside these.",
+  "powder_snow": { "loose": 0.12, "bears": 1500, "stiffens": 270000, "density": 120, "packs": 0.8, "slope": 42, "sticks": 0.35, "grain": 0.004, "throws": 0.35, "dust": 0.5 },
+  "packed_snow": { "loose": 0.02, "bears": 18000, "stiffens": 3000000, "density": 400, "packs": 0.55, "slope": 55, "sticks": 0.6, "grain": 0.005, "throws": 0.25, "dust": 0.25 },
+  "dry_sand": { "loose": 0.15, "bears": 6000, "stiffens": 900000, "density": 1550, "packs": 0.1, "slope": 33, "sticks": 0.0, "grain": 0.0012, "throws": 0.3, "dust": 0.12 },
+  "wet_sand": { "loose": 0.08, "bears": 16000, "stiffens": 1500000, "density": 1900, "packs": 0.3, "slope": 60, "sticks": 0.7, "grain": 0.004, "throws": 0.08, "dust": 0.0 },
+  "mud": { "loose": 0.12, "bears": 7000, "stiffens": 460000, "density": 1750, "packs": 0.05, "slope": 25, "sticks": 0.85, "returns": 900, "grain": 0.008, "throws": 0.12, "dust": 0.0 },
+  "soil": { "loose": 0.05, "bears": 17500, "stiffens": 2500000, "density": 1300, "packs": 0.5, "slope": 45, "sticks": 0.5, "grain": 0.006, "throws": 0.12, "dust": 0.2 },
+  "turf": { "loose": 0.03, "bears": 18000, "stiffens": 4000000, "density": 1100, "packs": 0.9, "slope": 70, "sticks": 0.95, "returns": 40, "grain": 0.005, "throws": 0.02, "dust": 0.0 },
+  "cushion": { "loose": 0.1, "bears": 300, "stiffens": 45000, "density": 40, "packs": 1.0, "slope": 75, "sticks": 1.0, "returns": 0.35, "grain": 0.001, "throws": 0.0, "dust": 0.0 }
+}

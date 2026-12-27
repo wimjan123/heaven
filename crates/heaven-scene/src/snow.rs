@@ -1,0 +1,181 @@
+//! Runners on the snow that one sees. A runner is long and narrow, lies under a foot and glides. A staging and the numbers of a ride both know
+//! a smoother ground than the one that is drawn, so whatever glides is laid on the real triangles here: along the highest points under it, and
+//! pressed in a little.
+
+use std::{collections::BTreeMap, path::Path};
+
+use anyhow::{Context, Result};
+use glam::{Quat, Vec3, vec3};
+use heaven_anim::Place as Stands;
+use heaven_asset::trail;
+use serde::Deserialize;
+
+use crate::{Ground, prints::Gives};
+
+/// The part of a shape that lies on the snow, on its own axes: +Y is ahead, and its base lies at Z 0.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Runner {
+    from: f32,
+    until: f32,
+    half: f32,
+}
+
+/// So many spots along a runner, on both of its sides.
+const SPOTS: usize = 15;
+/// A runner further over the snow than the first is lifted or falls, and from the second on nothing brings it down.
+const LIFTED: [f32; 2] = [0.03, 0.09];
+/// A runner that leans over more than this against the snow stands on its edge, and stays so.
+const EDGED: f32 = 0.12;
+/// No snow is steeper than this under one runner, against how it lay.
+const STEEP: f32 = 0.15;
+
+pub struct Snow {
+    /// The place whose snow this is.
+    pub place: String,
+    pub ground: Ground,
+    /// How far a runner is pressed into each piece of it that is snow.
+    snow: Vec<Option<f32>>,
+    runners: BTreeMap<String, Runner>,
+}
+
+/// The name of a shape without its folders.
+pub(crate) fn shape(mesh: &str) -> &str {
+    mesh.rsplit('/').next().unwrap_or_default().split('.').next().unwrap_or_default()
+}
+
+fn eased([from, to]: [f32; 2], x: f32) -> f32 {
+    let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+impl Snow {
+    pub fn new(data: &Path, kinds: &[Gives], ground: Ground) -> Result<Self> {
+        let path = data.join("Runners.json");
+        let runners =
+            if trail::exists(&path) { serde_json::from_slice(&trail::read(&path)?).with_context(|| path.display().to_string())? } else { BTreeMap::new() };
+        let pressed = |name: &str| kinds.iter().find(|it| it.has(name)).map(|it| it.runners);
+        let snow = (0..ground.solids.len()).map(|it| pressed(shape(ground.solids.name(it)))).collect();
+        Ok(Self { place: ground.name.clone(), ground, snow, runners })
+    }
+
+    pub fn is_runner(&self, mesh: &str) -> bool {
+        self.runners.contains_key(shape(mesh))
+    }
+
+    /// How high a runner lies on the snow over or under a point.
+    fn high(&self, at: Vec3) -> Option<f32> {
+        let (up, down) = (0.5, 0.7);
+        let hit = self.ground.solids.ray(at + Vec3::Z * up, at - Vec3::Z * down, &|it| self.snow[it].is_none())?;
+        Some(at.z + up - hit.share * (up + down) - self.snow[hit.piece].unwrap_or_default())
+    }
+
+    /// Where a runner lies when it rests on this snow. None when it does not lie there at all, such as a runner in a hand.
+    pub fn lay(&self, mesh: &str, place: Stands) -> Option<Stands> {
+        let runner = self.runners.get(shape(mesh))?;
+        if (place.turn * Vec3::Z).z < 0.7 {
+            return None;
+        }
+        self.ground.solids.fetch(place.at, 2.0);
+        let middle = (runner.from + runner.until) / 2.0;
+        let spots: Vec<Vec3> = (0..SPOTS)
+            .flat_map(|it| {
+                let along = runner.from + (runner.until - runner.from) * it as f32 / (SPOTS - 1) as f32;
+                [-runner.half, runner.half].map(|across| vec3(across, along, 0.0))
+            })
+            .collect();
+        // How far the snow is above each spot of the base.
+        let over = |place: &Stands| -> Vec<(Vec3, f32)> {
+            spots.iter().filter_map(|spot| Some((*spot, place.point(*spot))).and_then(|(spot, at)| Some((spot, self.high(at)? - at.z)))).collect()
+        };
+        let found = over(&place);
+        if found.len() < spots.len() * 2 / 3 {
+            return None;
+        }
+        let slope = |of: &dyn Fn(Vec3) -> f32| {
+            let mean = found.iter().map(|it| it.1).sum::<f32>() / found.len() as f32;
+            found.iter().map(|it| of(it.0) * (it.1 - mean)).sum::<f32>() / found.iter().map(|it| of(it.0).powi(2)).sum::<f32>().max(1e-6)
+        };
+        let pitch = slope(&|it| it.y - middle).clamp(-STEEP, STEEP);
+        let roll = Some(slope(&|it| it.x)).filter(|it| it.abs() < EDGED).unwrap_or(0.0);
+        let mut lies = Stands { turn: (place.turn * Quat::from_rotation_x(pitch.atan()) * Quat::from_rotation_y(-roll.atan())).normalize(), ..place };
+        let up = over(&lies).iter().map(|it| it.1).fold(f32::NEG_INFINITY, f32::max);
+        lies.at.z += up;
+        let share = 1.0 - eased(LIFTED, -up);
+        (share > 0.0).then(|| place.blend(&lies, share))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use glam::Affine3A;
+
+    use super::*;
+    use crate::solid::Solids;
+
+    /// Snow with a height for each spot, and a branch that hangs over it.
+    fn snow(high: impl Fn(f32, f32) -> f32 + Send + Sync + 'static) -> Snow {
+        let step = 0.05;
+        let bed = move |mesh: &str| -> Option<Vec<[Vec3; 3]>> {
+            if mesh.ends_with("Branch") {
+                return Some(vec![[vec3(-2.0, -2.0, 0.2), vec3(2.0, -2.0, 0.2), vec3(0.0, 2.0, 0.2)]]);
+            }
+            let at = |i: i32, j: i32| vec3(i as f32 * step, j as f32 * step, high(i as f32 * step, j as f32 * step));
+            Some(
+                (-30..30)
+                    .flat_map(|i| (-30..30).flat_map(move |j| [[(i, j), (i + 1, j), (i + 1, j + 1)], [(i, j), (i + 1, j + 1), (i, j + 1)]]))
+                    .map(|it| it.map(|(i, j)| at(i, j)))
+                    .collect(),
+            )
+        };
+        let mut solids = Solids::new(Arc::new(bed));
+        for name in ["/Game/Hill/Meshes/Ground", "/Game/Hill/Meshes/Branch"] {
+            solids.stand(name, Affine3A::IDENTITY, (Vec3::splat(-2.0), Vec3::splat(2.0)), false);
+        }
+        solids.ready();
+        let ground = Ground { name: "Hill".into(), solids, controls: Vec::new(), loose: Vec::new(), arranged: Vec::new(), start: None };
+        Snow {
+            place: "Hill".into(),
+            snow: vec![Some(0.004), None],
+            ground,
+            runners: BTreeMap::from([("Runner".into(), Runner { from: -0.6, until: 0.7, half: 0.04 })]),
+        }
+    }
+
+    const RUNNER: &str = "/Game/Gear/Meshes/Runner";
+
+    #[test]
+    fn a_runner_lies_along_the_slope_that_one_sees() {
+        let snow = snow(|x, y| 0.03 + 0.05 * y + 0.04 * x);
+        let lies = snow.lay(RUNNER, Stands::HERE).unwrap();
+        let up = lies.turn * Vec3::Z;
+        assert!(up.distance(vec3(-0.04, -0.05, 1.0).normalize()) < 0.003, "{up}");
+        assert!((lies.at.z - 0.026).abs() < 0.002, "{}", lies.at);
+        let again = snow.lay(RUNNER, lies).unwrap();
+        assert!(again.at.distance(lies.at) < 1e-3, "it stays where it lies");
+    }
+
+    #[test]
+    fn a_runner_rests_on_the_highest_bumps() {
+        let snow = snow(|_, y| if (y - 0.3).abs() < 0.06 || (y + 0.4).abs() < 0.06 { 0.02 } else { 0.0 });
+        let lies = snow.lay(RUNNER, Stands::HERE).unwrap();
+        for y in [0.3, -0.4] {
+            let deep = 0.02 - lies.point(vec3(0.0, y, 0.0)).z;
+            assert!((-0.012..0.006).contains(&deep), "{deep} m at {y}");
+        }
+    }
+
+    #[test]
+    fn a_runner_in_the_air_or_in_a_hand_stays_there() {
+        let snow = snow(|_, _| 0.0);
+        assert!(snow.lay(RUNNER, Stands::new(Vec3::Z * 0.14, Quat::IDENTITY)).is_none(), "it still falls");
+        assert!(snow.lay(RUNNER, Stands::new(Vec3::ZERO, Quat::from_rotation_x(1.4))).is_none(), "it stands upright");
+        assert!(snow.lay("/Game/Gear/Meshes/Rod", Stands::HERE).is_none(), "a pole does not glide");
+        // Somebody who edges keeps the runner on its edge.
+        let edged = Quat::from_rotation_y(0.4);
+        let lies = snow.lay(RUNNER, Stands::new(Vec3::Z * 0.01, edged)).unwrap();
+        assert!(lies.turn.angle_between(edged) < 0.01);
+    }
+}

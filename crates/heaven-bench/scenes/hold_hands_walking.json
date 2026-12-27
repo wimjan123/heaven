@@ -1,0 +1,69 @@
+{
+  "about": "A large and a small one with covered hands walk ahead hand in hand, and stand still again.",
+  "people": {
+    "large": {
+      "worn": {"hands": [0.002, 0.002], "sleeves": 0.004},
+      "score": {
+        "about": "Walk ahead and stand still again",
+        "fps": 60,
+        "duration": 7,
+        "beats": [
+          {
+            "time": 0,
+            "intent": "Walk ahead and stand still again",
+            "contacts": [
+              {"part": "left_foot", "at": [0.1, 0.02, 0], "friction": 0.75, "start": 0, "end": 2.0},
+              {"part": "right_foot", "at": [-0.1, 0.02, 0], "friction": 0.75, "start": 0, "end": 2.6},
+              {"part": "left_foot", "at": [0.1, -0.08, 0], "friction": 0.75, "start": 2.5, "end": 3.2},
+              {"part": "right_foot", "at": [-0.1, -0.28, 0], "friction": 0.75, "start": 3.1, "end": 3.8},
+              {"part": "left_foot", "at": [0.1, -0.48, 0], "friction": 0.75, "start": 3.7, "end": 4.4},
+              {"part": "right_foot", "at": [-0.1, -0.68, 0], "friction": 0.75, "start": 4.3, "end": 5.0},
+              {"part": "left_foot", "at": [0.1, -0.78, 0], "friction": 0.75, "start": 4.9, "end": 7},
+              {"part": "right_foot", "at": [-0.1, -0.78, 0], "friction": 0.75, "start": 5.5, "end": 7}
+            ]
+          }
+        ]
+      }
+    },
+    "small": {
+      "at": [0.66, 0, 0],
+      "worn": {"hands": [0.0015, 0.0015], "sleeves": 0.004},
+      "score": {
+        "about": "Walk ahead and stand still again",
+        "fps": 60,
+        "duration": 7,
+        "beats": [
+          {
+            "time": 0,
+            "intent": "Walk ahead and stand still again",
+            "contacts": [
+              {"part": "right_foot", "at": [-0.1, 0.02, 0], "friction": 0.75, "start": 0, "end": 2.1},
+              {"part": "left_foot", "at": [0.1, 0.02, 0], "friction": 0.75, "start": 0, "end": 2.7},
+              {"part": "right_foot", "at": [-0.1, -0.08, 0], "friction": 0.75, "start": 2.6, "end": 3.3},
+              {"part": "left_foot", "at": [0.1, -0.28, 0], "friction": 0.75, "start": 3.2, "end": 3.9},
+              {"part": "right_foot", "at": [-0.1, -0.48, 0], "friction": 0.75, "start": 3.8, "end": 4.5},
+              {"part": "left_foot", "at": [0.1, -0.68, 0], "friction": 0.75, "start": 4.4, "end": 5.1},
+              {"part": "right_foot", "at": [-0.1, -0.78, 0], "friction": 0.75, "start": 5.0, "end": 7},
+              {"part": "left_foot", "at": [0.1, -0.78, 0], "friction": 0.75, "start": 5.6, "end": 7}
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "acts": [
+    {
+      "does": "holds",
+      "who": "large",
+      "hand": "left",
+      "whose": "small",
+      "part": {"palm": "right"},
+      "grip": {"palm": ["thumb", "index", "middle", "ring", "little"]},
+      "from": 1.5,
+      "until": 6.0,
+      "comes": 1.0,
+      "goes": 1.0,
+      "gives": 0.25
+    }
+  ]
+}

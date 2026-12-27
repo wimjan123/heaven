@@ -1,0 +1,125 @@
+{
+  "about": "Her left ring and little fingers hold a small steel case. The thumb lifts the lid and rolls the wheel. The index pushes the lid shut.",
+  "people": {
+    "one": {
+      "score": {
+        "about": "Stands and looks at what her hand does",
+        "fps": 60,
+        "duration": 5.5,
+        "beats": [
+          {
+            "time": 0,
+            "intent": "Look at the case",
+            "energy": 0.2,
+            "gaze": [0.14, -0.4, 1.2],
+            "contacts": [
+              {"part": "left_foot", "at": [0.1, 0.02, 0.0], "friction": 0.75, "start": 0.0, "end": 5.5},
+              {"part": "right_foot", "at": [-0.1, 0.02, 0.0], "friction": 0.75, "start": 0.0, "end": 5.5}
+            ]
+          },
+          {"time": 4.6, "intent": "Look up", "energy": 0.2, "lead": 0.25, "gaze": [0, -1.0, 1.5]}
+        ]
+      }
+    }
+  },
+  "props": {
+    "case": {
+      "is": {
+        "about": "A steel case of 37 x 13 x 56 mm with a lid that snaps and a wheel under it",
+        "weight": 0.056,
+        "feel": [0.5, 0.2, 2.0],
+        "middle": [0, 0, 0.024],
+        "solids": [
+          {"hull": {"box": [0.0185, 0.0065, 0.018]}, "at": [0, 0, 0.018]},
+          {"hull": {"box": [0.0085, 0.004, 0.0045]}, "at": [-0.003, 0, 0.0405]},
+          {"hull": {"round": [0.0035, 0.002]}, "at": [0.0095, 0, 0.0405], "turn": [0.70710678, 0, 0, 0.70710678], "part": "wheel"},
+          {"hull": {"box": [0.0185, 0.0065, 0.0003]}, "at": [0, 0, 0.0557], "part": "lid"},
+          {"hull": {"box": [0.0185, 0.0003, 0.0098]}, "at": [0, 0.0062, 0.0459], "part": "lid"},
+          {"hull": {"box": [0.0185, 0.0003, 0.0098]}, "at": [0, -0.0062, 0.0459], "part": "lid"},
+          {"hull": {"box": [0.0003, 0.0059, 0.0098]}, "at": [0.0182, 0, 0.0459], "part": "lid"},
+          {"hull": {"box": [0.0003, 0.0059, 0.0098]}, "at": [-0.0182, 0, 0.0459], "part": "lid"}
+        ],
+        "anchors": {
+          "low": {"at": [0, -0.0065, 0.011], "along": [0, 0, 1], "out": [0, -1, 0], "wide": 0.013, "long": 0.02},
+          "lip": {"at": [0.0185, 0.006, 0.055], "along": [0, 1, 0], "out": [1, 0, 0], "part": "lid"},
+          "top": {"at": [0.018, 0.006, 0.056], "along": [0, 1, 0], "out": [0, 0, 1], "part": "lid"},
+          "rim": {"at": [0.008072838, 0.0018, 0.043695811], "along": [0, 1, 0], "out": [-0.40776045, 0, 0.91308894], "part": "wheel"}
+        },
+        "joints": {
+          "lid": {
+            "way": "turns",
+            "at": [-0.0185, 0, 0.0361],
+            "axis": [0, -1, 0],
+            "range": [0, 2.3],
+            "heavy": 9e-06,
+            "rubs": [0.001, 2e-05],
+            "snap": {"over": 0.6, "pulls": [0.03, 0.03]},
+            "bounces": 0.15
+          },
+          "wheel": {"way": "turns", "at": [0.0095, 0, 0.0405], "axis": [0, 1, 0], "heavy": 1e-08, "rubs": [0.002, 1e-06]}
+        }
+      },
+      "starts": "held"
+    }
+  },
+  "acts": [
+    {
+      "does": "takes",
+      "who": "one",
+      "hand": "left",
+      "prop": "case",
+      "anchor": "low",
+      "grip": {"palm": ["ring", "little"]},
+      "palm": {"at": [0.004, 0.0135], "turn": [28, -20, -34]},
+      "from": 0.0
+    },
+    {
+      "does": "goes",
+      "prop": "case",
+      "anchor": "low",
+      "to": {"chest": {"who": "one", "off": [0.17, -0.39, -0.14]}},
+      "from": 0.05,
+      "until": 0.9,
+      "out": [0.96, 0.28, 0]
+    },
+    {
+      "does": "takes",
+      "who": "one",
+      "hand": "left",
+      "prop": "case",
+      "anchor": "lip",
+      "grip": {"tip": "thumb"},
+      "from": 1.3,
+      "until": 1.4833333,
+      "comes": 0.35,
+      "goes": 0.2
+    },
+    {"does": "works", "prop": "case", "joint": "lid", "to": 1.2, "from": 1.35, "until": 1.616},
+    {
+      "does": "takes",
+      "who": "one",
+      "hand": "left",
+      "prop": "case",
+      "anchor": "rim",
+      "grip": {"tip": "thumb"},
+      "from": 2.2,
+      "until": 2.6,
+      "comes": 0.3,
+      "goes": 0.2
+    },
+    {"does": "works", "prop": "case", "joint": "wheel", "to": 1.5, "from": 2.25, "until": 2.55},
+    {
+      "does": "takes",
+      "who": "one",
+      "hand": "left",
+      "prop": "case",
+      "anchor": "top",
+      "grip": {"tip": "index"},
+      "from": 3.6,
+      "until": 3.85,
+      "comes": 0.4,
+      "goes": 0.4
+    },
+    {"does": "works", "prop": "case", "joint": "lid", "to": 0.0, "from": 3.65, "until": 3.965}
+  ]
+}

@@ -1,0 +1,90 @@
+{
+  "about": "Somebody presses the handle of a door, pushes it open and goes along with it.",
+  "people": {
+    "one": {
+      "at": [0.05, -0.17, 0],
+      "score": {
+        "about": "Reaches, presses the lever and takes two steps with the leaf",
+        "fps": 60,
+        "duration": 5.0,
+        "beats": [
+          {
+            "time": 0,
+            "intent": "Look at the handle",
+            "energy": 0.3,
+            "gaze": [0.25, -0.5, 1.0],
+            "contacts": [
+              {"part": "left_foot", "at": [0.1, 0.02, 0], "friction": 0.75, "start": 0.0, "end": 2.5},
+              {"part": "right_foot", "at": [-0.1, 0.02, 0], "friction": 0.75, "start": 0.0, "end": 1.9},
+              {"part": "right_foot", "at": [-0.1, -0.264, 0], "friction": 0.75, "start": 2.4, "end": 5.0},
+              {"part": "left_foot", "at": [0.08, -0.48, 0], "friction": 0.75, "start": 3.1, "end": 5.0}
+            ]
+          },
+          {"time": 2.0, "intent": "Look where she goes", "energy": 0.35, "lead": 0.3, "gaze": [-0.1, -2.5, 1.45]},
+          {
+            "span": [3.45, 5.0],
+            "intent": "Bring the hips along with the second step",
+            "targets": [{"part": "hips", "at": [0, -0.37, 0.92], "anticipation": 1.75}]
+          }
+        ]
+      }
+    }
+  },
+  "props": {
+    "door": {
+      "is": {
+        "about": "A door of 0.84 x 2 m in its frame, which stands on the ground, with a handle that springs back",
+        "weight": 60.0,
+        "middle": [0, 0, 1.0],
+        "solids": [
+          {"hull": {"box": [0.04, 0.06, 1.04]}, "at": [-0.475, 0, 1.04]},
+          {"hull": {"box": [0.04, 0.06, 1.04]}, "at": [0.475, 0, 1.04]},
+          {"hull": {"box": [0.515, 0.06, 0.03]}, "at": [0, 0, 2.11]},
+          {"hull": {"box": [0.42, 0.02, 1.0]}, "at": [0, 0, 1.015], "part": "leaf"},
+          {"hull": {"round": [0.009, 0.02]}, "at": [0.36, 0.04, 1.02], "turn": [0.70710678, 0, 0, 0.70710678], "part": "handle"},
+          {"hull": {"pill": [0.009, 0.05]}, "at": [0.31, 0.066, 1.02], "turn": [0, 0.70710678, 0, 0.70710678], "part": "handle"}
+        ],
+        "anchors": {"lever": {"at": [0.305, 0.066, 1.02], "along": [1, 0, 0], "out": [0, 0, 1], "wide": 0.018, "long": 0.08, "round": true, "part": "handle"}},
+        "joints": {
+          "leaf": {
+            "way": "turns",
+            "at": [-0.43, 0, 0],
+            "axis": [0, 0, -1],
+            "range": [0, 1.75],
+            "heavy": 6.2,
+            "rubs": [0.4, 0.9],
+            "snap": {"over": 0.03, "pulls": [2.0, 0.0]},
+            "bounces": 0.05
+          },
+          "handle": {
+            "way": "turns",
+            "at": [0.36, 0, 1.02],
+            "axis": [0, -1, 0],
+            "range": [0, 0.75],
+            "heavy": 0.0009,
+            "rubs": [0.02, 0.01],
+            "snap": {"over": 0.74, "pulls": [0.7, 0.0]},
+            "on": "leaf"
+          }
+        }
+      },
+      "starts": {"lies": {"at": [0, -0.68, 0]}}
+    }
+  },
+  "acts": [
+    {
+      "does": "takes",
+      "who": "one",
+      "hand": "left",
+      "prop": "door",
+      "anchor": "lever",
+      "grip": {"pinch": ["thumb", "index"]},
+      "from": 1.2,
+      "until": 4.0,
+      "comes": 0.8
+    },
+    {"does": "works", "prop": "door", "joint": "handle", "to": 0.6, "from": 1.3, "until": 1.65},
+    {"does": "works", "prop": "door", "joint": "leaf", "to": 0.7, "from": 2.0, "until": 3.85},
+    {"does": "works", "prop": "door", "joint": "handle", "to": 0.0, "from": 2.8, "until": 3.2}
+  ]
+}

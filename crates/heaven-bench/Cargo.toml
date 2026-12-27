@@ -1,0 +1,25 @@
+[package]
+name = "heaven-bench"
+description = "Scene handling and physics benchmark harness for Heaven Engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+heaven-asset.workspace = true
+heaven-anim.workspace = true
+heaven-bake.workspace = true
+heaven-clip.workspace = true
+heaven-gpu.workspace = true
+heaven-render.workspace = true
+heaven-tumble.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,404 @@
+# Using Heaven Engine in another repo
+
+This guide shows how to consume Heaven Engine from a separate game repository without copying engine crates or patching engine files.
+
+## 1. Add Cargo dependencies
+
+Add the crates you need from a local checkout or Git URL in your game's `Cargo.toml`:
+
+```toml
+[dependencies]
+heaven-asset = { git = "https://github.com/wimjan123/heaven" }
+heaven-bake = { git = "https://github.com/wimjan123/heaven" }
+heaven-gpu = { git = "https://github.com/wimjan123/heaven" }
+heaven-anim = { git = "https://github.com/wimjan123/heaven" }
+heaven-clip = { git = "https://github.com/wimjan123/heaven" }
+heaven-render = { git = "https://github.com/wimjan123/heaven" }
+```
+
+Cargo fetches `heaven-tumble` along with `heaven-clip`. Name it as well only when your game lets things fall by itself.
+
+Use `{ path = "../heaven/crates/heaven-render" }` instead of `git` when iterating on the engine locally.
+
+Cargo ignores `[profile.*]` blocks in dependency workspaces. Add optimization overrides in your game's root `Cargo.toml` so hair/cloth baking and simulation stay fast in `dev` builds:
+
+```toml
+[profile.dev.package.heaven-anim]
+opt-level = 3
+
+[profile.dev.package.heaven-bake]
+opt-level = 3
+```
+
+## 2. Prepare the Slang SDK once per machine
+
+Run `setup.py` from a `heaven` checkout (or point `HEAVEN_SDK` at an existing SDK folder):
+
+```bash
+python3 path/to/heaven/tools/setup.py --no-dlss
+```
+
+Add `--dlss` on an NVIDIA RTX Linux machine that has Vulkan C headers (`vulkan/vulkan.h`) installed. By default, every game on the machine shares `~/.cache/heaven-engine/sdk`.
+
+A build that finds no DLSS files goes on without them and does not say so, and the pictures then settle differently. Print `renderer.settles()` after the first traced picture: it names what settles them, and why DLSS is missing.
+
+## 3. Configure application identity at startup
+
+Call `heaven_asset::configure` once before opening the GPU or `heaven_bake::Store`:
+
+```rust
+use heaven_asset::App;
+
+heaven_asset::configure(
+	App::new("my-game", "My Game")
+		.with_home_env("MYGAME_HOME")
+		.with_dlss_project_id("00000000-0000-0000-0000-000000000000"),
+);
+```
+
+This sets the Vulkan application name, the NVIDIA NGX project ID, the per-game cache folder (`~/.cache/my-game/heaven`, or `$MYGAME_HOME` when set), and the sealed worn-garment temp directory. Setting `MYGAME_HOME` keeps the shared SDK lookup at `HEAVEN_SDK`, `$HEAVEN_HOME/sdk`, or `~/.cache/heaven-engine/sdk`.
+
+## 4. Create the GPU and renderer with `RenderConfig`
+
+`RenderConfig::new` automatically locates the engine's bundled `shaders/` and `assets/` LUTs from the crate checkout. Add your own game look directory and fonts without editing `heaven-engine`:
+
+```rust
+use std::path::Path;
+use heaven_asset::Fonts;
+use heaven_gpu::Gpu;
+use heaven_render::{Quality, RenderConfig, Renderer, Settle};
+
+let mut gpu = Gpu::new(None)?;
+let fonts = Fonts::open_in(Path::new("assets/fonts"), "Body.ttf", "Display.ttf")?;
+let config = RenderConfig::new([1920, 1080], Settle::Network(Quality::Quality))
+	.with_extra_shaders("shaders")
+	.with_fonts(fonts);
+let mut renderer = Renderer::with_config(&mut gpu, config)?;
+```
+
+Omit `.with_fonts(...)` if you do not draw 2D text overlays. Every directory passed to `.with_extra_shaders(...)` must exist.
+
+`RenderConfig::new` defaults to `engine_shaders_dir()` and `engine_assets_dir()`, which point into the Cargo checkout (`CARGO_MANIFEST_DIR`). For packaged or redistributed game builds that run outside the build machine, ship the `shaders/` and `assets/` directories alongside your binary and pass them with `.with_shaders(...)` and `.with_assets(...)`.
+
+## Draw 2D graphics
+
+`Frame::words` is a list of `Stroke`s, the first one at the bottom. Everything is plain data in pixels from the upper left corner, so a consumer can lay out a whole screen on the CPU and test that without a card.
+
+```rust
+use glam::Vec2;
+use heaven_render::{Blending, Border, Fill, Fonts, Frame, Picture, Place, Rect, Stroke};
+
+let mut fonts = Fonts::empty();
+let title = fonts.add(std::fs::read("assets/Title.ttf")?)?;
+let line = fonts.line("Results", title, 48.0, 0.0); // width, ascent, descent and leading in pixels
+renderer.wear_fonts(fonts.clone()); // shares the font files
+let rect = Rect::new(Vec2::splat(20.0), Vec2::new(420.0, 180.0));
+let at = rect.middle() + Vec2::new(-line.wide / 2.0, (line.ascent - line.descent) / 2.0);
+
+let photo = Picture::new(size, &rgba)?; // straight alpha input, generates all mip levels on the CPU
+let photo = renderer.image(&gpu, &photo)?; // queued for upload
+
+let frame = Frame {
+	words: vec![
+		Stroke::Card { rect, radii: [12.0; 4], fill: Fill::image(photo), border: Some(Border { wide: 2.0, ink: [1.0; 4] }) },
+		Stroke::Group {
+			place: Place::turned(rect.middle(), 0.1, Vec2::splat(1.2)),
+			strokes: vec![Stroke::Write { text: "Results".into(), font: title, em: 48.0, at, apart: 0.0, ink: [1.0; 4] }],
+		},
+	],
+	blending: Blending::Light,
+	..Default::default()
+};
+```
+
+* A `Stroke::Group` moves, turns, scales, fades and clips what is in it. Groups nest. The clip uses local coordinates. Opacity multiplies each stroke. To fade a stack as one image, draw it into a canvas first. Both `Place::moved` and `Stroke::Write::at` accept fractional pixels. Legacy `Stroke::Text` still rounds its baseline origin.
+* `Fonts::add` takes a font at any time and measures its exact advances. The two `Hand` fonts keep their extra 0.0098 em behind each letter. `Fonts::fall_back` names the font for letters that another one lacks. Use `Fonts::shape` for positioned glyphs with face IDs. After adding fonts or changing the fallback, call `renderer.wear_fonts(fonts.clone())` to update the renderer.
+* `Blending::Screen`, the default, mixes in the numbers of the screen. `Blending::Light` mixes as light, using an sRGB attachment. The renderer still returns RGBA8 screen values. GPU timings report the display transform and eyes under `finish` and the overlay separately under `words`.
+* `Renderer::canvas` makes an empty picture. Draw into it with `Frame::canvases`, or with `Renderer::draw_canvas` outside of a frame. It always blends as light over nothing, and has mips. Show it with `Fill::Image` in a later canvas or in `words`, or give it a texture name for materials with `Renderer::name_image`.
+* Canvas jobs run once, in order, even after a cut. By default each job clears its target to transparent black. A scene in `Frame::canvas_scenes` supplies its own base. Sampling the target of the current job is an error. For feedback, alternate two canvases.
+* `Renderer::read_image` waits for the GPU and returns RGBA8 with RGB premultiplied in linear light and then encoded as sRGB. Give pictures and canvases back with `Renderer::drop_image`, which also cancels pending uploads and removes material texture names.
+
+For what strokes cannot do, `Renderer::pass` loads a fragment shader from one of your shader directories and `Stroke::Own` draws it in a rectangle, at its place in the list. `refresh` reloads it like a look.
+
+```hlsl
+import stroke;
+
+struct Glass { float4 ink; float soft; }
+
+[shader("vertex")]
+Corner vertex(uint corner : SV_VertexID, uint mark : SV_InstanceID) { return corner_of(corner, mark); }
+
+[shader("fragment")]
+float4 fragment(Corner corner) : SV_Target
+{
+	Glass *it = (Glass *)push.data; // the bytes of Stroke::Own::data, in the layout of a C struct
+	float2 at = place_of(corner); // from 0 to 1 in the rectangle
+	// `share_of` is the edge, the fade and the clip of its groups. `over` takes a colour of the screen and `over_light` one of light.
+	return over(it.ink.rgb, share_of(corner) * smoothstep(0, it.soft, at.x));
+}
+```
+
+The images of the stroke are `textures[push.pictures.x]` up to `.w`, and `NONE` where none was given. The shader receives linear premultiplied RGBA when it samples them. If a supplied image was dropped, the renderer skips the stroke.
+
+### Choose what lies under the strokes
+
+`Renderer::draw(&mut gpu, &frame)` draws the ordered canvas jobs first and the screen last. Choose a `heaven_render::Base` in `Frame::base` each time. The same renderer can alternate between all four.
+
+| Base | Result before `Frame::words` |
+| --- | --- |
+| `Base::Trace` (default) | The usual traced picture, including the finish and eyes. |
+| `Base::Keep` | Exactly those RGBA8 pixels from the latest trace. Opaque black until a trace completes and after every `resize`. |
+| `Base::Clear([r, g, b, a])` | One screen-space colour, components from 0 to 1. |
+| `Base::Unlit(scene)` | An indexed raster scene with its own camera, shaders and depth. |
+
+Only a trace advances jitter, previous transforms and temporal reconstruction. A clear or unlit picture leaves the saved trace intact. Change `words` while keeping the picture and resume with `Base::Trace`. Set `cut` **on the resumed trace** for a discontinuity. A trace without strokes stays in the output until it would be overwritten, so consecutive bare traces need no extra copy.
+
+The first trace loads its pipelines, LUTs, ray structures and lighting buffers. The first trace requesting `Settle::Network` tries DLSS. Until then `has_network()` is false and `dlss_memory()` is zero. Warm up a traced frame before a time-critical transition. Once loaded, tracing state stays resident for reuse. The engine's Vulkan device requirements still apply.
+
+### Draw an unlit scene on the screen or in a canvas
+
+Supply an indexed triangle list and a Slang file containing `vertex` and `fragment` entries. The file is found through the same shader directories as a stroke pass. The mesh contains exactly the vertex bytes you supply. Here each point is three floats in world space.
+
+```rust
+use glam::Mat4;
+use heaven_render::{Base, Canvas, Frame, Scene, Unlit};
+
+let points = [[-0.8f32, -0.5, 0.5], [0.8, -0.5, 0.5], [0.0, 0.75, 0.5]];
+let mesh = renderer.mesh(&gpu, &points, &[0, 1, 2])?;
+let shader = renderer.shader(&gpu, "triangle.slang")?;
+let tint = [0.0f32, 0.4, 0.5, 1.0];
+let scene = Scene {
+    camera: Mat4::IDENTITY,
+    clear: [0.0; 4],
+    draws: vec![Unlit {
+        shader, mesh: Some(mesh), data: bytemuck::bytes_of(&tint).into(), images: [None; 4],
+    }],
+};
+let tile = renderer.canvas(&gpu, [320, 180])?;
+let mut frame = Frame {
+    base: Base::Unlit(scene.clone()),
+    canvases: vec![Canvas { image: tile, strokes: vec![] }],
+    canvas_scenes: [(tile, scene)].into(),
+    ..Default::default()
+};
+renderer.draw(&mut gpu, &frame)?;
+```
+
+```hlsl
+import unlit;
+
+[shader("vertex")]
+float4 vertex(uint i : SV_VertexID) : SV_Position
+{
+    return project(((float3 *)push.vertices)[i]);
+}
+
+[shader("fragment")]
+float4 fragment() : SV_Target { return *((float4 *)push.data); }
+```
+
+* `project` multiplies by the columns of the scene's world-to-clip `Mat4`. Clip Y points up. Depth clears to 0 and passes on greater or equal, with 1 nearest. Every surviving fragment writes depth. Discard transparent holes.
+* Draws run in list order with premultiplied linear RGBA over `Scene::clear`. Four coverage samples share pixel shading. The colour resolves into the target's sRGB view before strokes. Colour and depth scratch space is shared across target sizes.
+* `push.size` is the current target in pixels. `push.pictures` holds up to four image descriptors or `NONE`. The two addresses `push.vertices` and `push.data` are zero for a missing mesh and empty data, respectively. Match the exact scalar layout and lengths in Rust and Slang. For example, add a per-vertex area number to index a colour table in `data`. Release geometry with `renderer.drop_mesh(mesh)`.
+* A draw with `mesh: None` runs three vertices. Return `backdrop(i)` from the vertex entry for full-screen coverage. Its fragment entry can write `out float depth : SV_Depth` to occlude later geometry. See the [depth-writing backdrop](../crates/heaven-render/tests/shaders/backdrop.slang) and [indexed panel](../crates/heaven-render/tests/shaders/panel.slang).
+* `canvas_scenes` supplies a base by image ID for jobs in `canvases`. Each job draws its scene, then its strokes, then generates mips. Later jobs and the screen can sample the result. A job cannot sample its own target.
+
+### Stream pictures in place
+
+Allocate once with `renderer.plane(&gpu, size, format)`. Call `update_texture` with tightly packed rows from the top. The last complete update before a draw wins. Each plane keeps its image ID and descriptor until `drop_image`. The renderer reuses staging space after warmup. If you skip an update, the plane retains its contents. New planes start at zero.
+
+```rust
+use heaven_render::Plane;
+
+let y = renderer.plane(&gpu, [width, height], Plane::R8)?;
+let uv = renderer.plane(&gpu, [width / 2, height / 2], Plane::Rg8)?;
+let depth = renderer.plane(&gpu, [width, height], Plane::R16Uint)?;
+
+// Each new, even-sized NV12 picture and its depth buffer
+renderer.update_texture(y, y_bytes)?;
+renderer.update_texture(uv, interleaved_uv_bytes)?;
+renderer.update_texture(depth, bytemuck::cast_slice(depth_u16))?;
+```
+
+Pass `[Some(y), Some(uv), Some(depth), None]` as `images`. Read the normalized channels with `textures[push.pictures.x]` and `.y`, and integer depth with `numbers[push.pictures.z].Load(...)`. The shader chooses the colour conversion and maps depth to the camera. `Plane::Rgba8Srgb` also works with `Fill::image` and expects the same premultiplication as a canvas.
+
+### Read finished pictures without waiting
+
+```rust
+use heaven_render::Readbacks;
+
+// Once, with room for six pictures up to the screen's pixel count
+renderer.readbacks = Readbacks::new(&gpu, renderer.size(), 6)?;
+
+// Each frame, take any completed results before deciding which pictures to request
+while let Some(copy) = renderer.readbacks.poll(&gpu) {
+    consume(copy.image, copy.size, copy.pixels);
+}
+frame.readbacks.clear();
+if renderer.readbacks.available() >= 2 {
+    frame.readbacks.extend([Some(tile), None]);
+}
+renderer.draw(&mut gpu, &frame)?;
+```
+
+A request returns the finished canvas (`Some(id)`) or screen (`None`), including strokes, in request order across frames. Pixels are borrowed RGBA8 rows from the top. Consume them before polling or drawing again. Polling returns `None` immediately if the oldest request is still in flight. Empty request lists record no copies. A batch that exceeds the free slots or their size fails before drawing. Drain and replace the ring to change capacity after a resize. The older `keep_next` and `kept` photo API still excludes strokes.
+
+## Add game-specific look shaders
+
+Place custom `ILook` Slang files under `<your_extra_shaders>/looks/<name>.slang`:
+
+```hlsl
+import look;
+
+struct Ceramic : ILook
+{
+	float3 color; // 0.8 0.8 0.8
+	float rough; // 0.25
+
+	Surface look(Spot spot)
+	{
+		Surface surface = Surface.of(spot);
+		surface.color = color;
+		surface.rough = rough;
+		return surface;
+	}
+}
+```
+
+Heaven Engine merges your `looks/` directory with the engine's built-in looks (your looks override built-in stems of the same name), writes `kinds.slang` into your writable cache directory, and hot-reloads changes on `renderer.refresh(&gpu)`. Core engine shaders resolve sibling imports from the engine's `shaders/` directory first, matching Slang's import rules.
+
+## Layer material translation rules
+
+Load the engine's shared Engine, MetaHuman, and `/Heaven/Cloth/*` parent rules first, then layer your game's overrides on top:
+
+```rust
+use std::path::Path;
+use heaven_bake::Translate;
+use heaven_render::engine_assets_dir;
+
+let base = engine_assets_dir().join("translate.json");
+let translate = Translate::read_all(&[base.as_path(), Path::new("assets/translate.json")])?;
+```
+
+## Optional rendering controls
+
+* Set `Frame::refit_each_frame = true` for small casts where moving garments need per-frame ray-geometry refits at all camera distances.
+* Call `renderer.prepare_smoke(&gpu)?` during startup to precompile smoke pipelines before a plume becomes visible.
+* Set `Fog::dome_horizon = Some([-0.1, 0.065])` when a static `Frame::dome` should fade smoothly into horizon fog while `Frame::outside` is `None`.
+* Use `Swapchain::put_fit` to preserve aspect ratio with black bars when the window dimensions differ from the rendered image.
+* Use `Writer::memory` in `heaven-asset` to upload procedural meshes directly from memory without writing temporary `.heav` files.
+* Use `Hair::step_moving` in `heaven-anim` for characters moving faster than normal walking speed.
+
+## Physics-grounded animation and diagnostics
+
+Heaven Engine provides pure-Rust runtime physics and offline trajectory optimization without requiring motion capture:
+
+* **Predictive walking:** pass upcoming waypoints or velocity steps to `Walker::step_with_future` (`heaven_anim::walk::{FutureStep, HorizonConfig}`) so characters lean into turns, brake early, and adapt to steps ahead.
+* **Runtime active muscle layer:** construct `BodyMass::standard(&human)` and `MuscleLayer::new(&human, body, MuscleProfile::neutral())`, then call `layer.step(&human, &target_pose, touches, &ground_fn, dt, &mut out_pose)` each frame (and `layer.apply_impulse(...)` for hits or pushes).
+* **Director score to balanced clip:** author or load a `heaven_clip::Score` JSON beat sheet and call `heaven_clip::solve_score(&score, &human)?` to obtain both the kinematic seed and the spacetime-balanced `Take` plus `measure_with_mass` reports.
+* **Offline 3-angle visual check:** inspect any `.heav`, `.bvh`, `.glb`, `.gltf`, or `Score` JSON without launching a game window:
+
+```bash
+cargo run -p heaven-clip --example inspect_take -- --score my_score.json --solve --studio-grade --output trace.json
+python3 tools/motion_preview.py trace.json --sheet sheet.png --video preview.mp4
+```
+
+## People who handle things
+
+`heaven_clip::scene::play` takes a scene in words ("her right hand has the rod by its neck, with thumb and index finger, from 2.3 s") and gives back everybody's motion and where every thing is, or an error that says who misses what, when and by how much. It never quietly returns a hand beside a thing.
+
+```rust
+use std::path::Path;
+use anyhow::Result;
+use heaven_anim::Human;
+use heaven_clip::scene::{Bodies, Budget, Scene, play};
+
+struct Cast { /* your skeletons */ }
+
+impl Bodies for Cast {
+	fn human(&self, who: &str) -> Result<Human> {
+		todo!("the Human of the skeleton that plays {who}")
+	}
+}
+
+let scene = Scene::open(Path::new("scenes/pinch.json"))?;
+let played = play(&scene, &Cast { /* .. */ }, &Budget::default())?;
+let moment = played.at(second); // every bone and every thing, also between two frames
+```
+
+* **Write the scene** with [scenes.md](scenes.md) beside you, which has every field and a whole scene. A thing is a [`Prop`](../crates/heaven-asset/src/prop.rs) with solids, a weight, and named places: `anchors` to hold it by, `slots` for what is in it, `joints` for lids, doors and wheels. Acts point at those names and never at a place in the world, so a hold stays right when somebody stands elsewhere or is taller. What somebody does with the rest of her body is her `Score`.
+* **Give each person her own `mouth`** through `Bodies::marks` when a thing goes between her lips.
+* **While you still write a scene**, use `Budget::draft()`: it keeps the motion and says in `Played::faults` what is wrong with it. Ship only what plays with `Budget::default()`.
+* **Work scenes out beforehand.** It takes about a second for a short scene, so it is not for every frame. `Played::props` keeps a thing relative to the hand, mouth or thing that has it, so breath or another face that your game adds later takes the thing along.
+* **Let flesh give way** to what somebody touches, or drawn skin shows through thin walls: real flesh is thicker than the simple shapes that a grip is worked out with. Once for each body, `renderer.flesh(gpu, shape, &cores(&blobs, &lines)?)`, where `lines` has the rest line of every limb bone and nothing for a skull or the small bones of a face. Then in every picture `frame.flesh.push(Flesh { on: thing.id, firm })` with what is within reach, out of `firm(prop, |joint, piece| ..)`, whose places may turn and move and not stretch, and the same list for whatever she wears over that skin. `crates/heaven-bench/src/stage.rs` does all of this.
+* **Look at it** with `heaven-bench` and read what the numbers say in [handling.md](handling.md).
+
+### Facing a free hand
+
+A hand target in a score can include `facing`. Give two perpendicular unit vectors on the person's score axes. The first points along the fingers and the second points out of the palm. Both turn with the person. For example, this target raises the right hand to shield a flame.
+
+```json
+{
+  "part": {"hand": "right"}, "at": [-0.05, -0.3, 1.35],
+  "facing": [[0, -0.8, 0.6], [0.6, 0.48, 0.64]],
+  "anticipation": 0.8, "follow_through": 0.5
+}
+```
+
+Omit `facing` to leave the hand's direction unspecified. Overlapping targets on the same hand must agree on `facing`. The wrist can limit the turn. Check the whole reach with `play`, including the approach and return.
+
+## Ground that gives way
+
+Set `Scene::ground` to a material name. `Bodies::material` looks it up in the shared grounds by default. Override it for game materials and pass the same ground to `Played::measure_on`.
+For a balanced `Take`, call `heaven_anim::sink::feet` before fitting hands and feed its returned contacts to `Bed`.
+For live walking, call `bed.at(second)` and pass `|p| height_of_untouched_ground(p) + bed.high(p)` to `Walker::step` as you add contacts with `bed.press`.
+
+`Played::contacts` has what feet and falling things did to the ground. `heaven_anim::contact::footfalls` makes the same out of any other `Take`, and `heaven_tumble` out of anything that falls.
+
+```rust
+use heaven_anim::bed::{Bed, Limit};
+use heaven_asset::Grounds;
+use heaven_render::{Soft, dust, engine_assets_dir, scatter};
+
+let snow = Grounds::open(&engine_assets_dir().join("grounds.json"))?.find("powder_snow")?;
+let mut bed = Bed::new(snow, 0.004).limited(Limit::default()).with(&played.contacts);
+
+// In every picture:
+let dents = Arc::new(bed.at(second).clone());
+frame.soft.push(Soft::new(1, dents, vec![ground_thing_id]));
+bed.grains(second, &|at| height_of_untouched_ground(at), wind, &mut grains);
+bed.puffs(second, wind, &mut puffs);
+scatter(&mut frame, &grains, clod_shape, picture_height); // the shape is `heaven_render::clod()`
+dust(&mut frame, &puffs, color);
+```
+
+* `Bed::new` takes the size of its squares: 0.004 m for a close-up, 0.02 m for tracks through a landscape.
+* `ground_thing_id` is the `Thing::id` of the ground, as one shape or as blocks. It needs no fine mesh: the renderer lays its own patches where something was pressed. With `Soft::place` the bed lies on something that moves, such as a cushion.
+* A game that goes on for hours calls `bed.press(contact)` for what is new and `bed.forget(second)` for what nobody goes back to. Without `limited`, every grain stays for ever.
+* The state only depends on the second, so pausing and going back give the same tracks.
+
+## 11. A whole game: scenes, text and a window
+
+`heaven-play` puts everything together. A game fills in a `Host` and hands over the words of its command line:
+
+```rust
+use heaven_play::Host;
+
+let host = Host {
+	root: checkout,                           // with BuildData and Saved in it
+	home: exports,                            // the folder with `raw` and `baked`
+	rules: vec![own.join("translate.json")],  // materials of the game
+	shaders: vec![own.join("shaders")],
+	fonts: (fonts, "Text.ttf".into(), "Bold.ttf".into()),
+	engine: None,                             // the shaders of the engine, in a packed game
+	rides: Some(vehicles::open),              // None without anything to drive
+	weathers: Some(weather::open),            // None without weather
+};
+heaven_play::run(&host, words)?;              // play, try, shot, film or place
+```
+
+* A scene is a text and a staging under `BuildData/Story/<Scene>`, and a plan under `Saved/Scenes/<Scene>/plan.json`. The game brings the tool that makes the plan.
+* `heaven_game::Ride` is a vehicle: it gets what a cue asks for and what the player holds down, and gives back meshes, lamps, sounds and events that a cue can wait for.
+* `BuildData/Soft.json` says per place which of its meshes give way: `ground` out of `assets/grounds.json`, `on` with the names of the meshes, `sinks` and `deepest` in metres. Whoever stands, kneels or lies there goes to the drawn ground, sinks in and leaves a print. A runner is what is long and narrow, lies under a foot and glides: `runners` is how far it is pressed in, and `BuildData/Runners.json` says by shape which part of it lies on the snow.
+* `heaven_play::Weathers` adds to a picture that is ready but for its captions: haze, things in the air, a glass before the eyes. It hears whether the eyes are under the open sky.
+* `play --film` plays a whole way through scenes with somebody who stands in for the player, so a change can be looked at without a window.

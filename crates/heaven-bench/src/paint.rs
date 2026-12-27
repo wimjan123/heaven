@@ -1,0 +1,179 @@
+//! Letters, lines and dots on a finished picture. The repository has no fonts, so this has its own small letters of 5 by 7 dots.
+
+use glam::{Vec2, vec2};
+
+/// Red, green and blue as a screen shows them.
+pub type Ink = [u8; 3];
+
+pub const WHITE: Ink = [236, 236, 232];
+pub const GREY: Ink = [150, 152, 156];
+pub const RED: Ink = [255, 84, 66];
+pub const GREEN: Ink = [104, 214, 130];
+pub const BLUE: Ink = [96, 160, 255];
+
+/// Red, green and blue, rows from the top.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub size: [u32; 2],
+    pub pixels: Vec<u8>,
+}
+
+/// Dots of a letter and the room behind it.
+const WIDE: u32 = 6;
+/// From one line of words to the next, in dots.
+pub const LINE: u32 = 10;
+
+impl Picture {
+    pub fn blank(size: [u32; 2], ink: Ink) -> Self {
+        Self { size, pixels: ink.repeat((size[0] * size[1]) as usize) }
+    }
+
+    /// Out of four bytes a pixel.
+    pub fn of(size: [u32; 2], rgba: &[u8]) -> Self {
+        Self { size, pixels: rgba.chunks_exact(4).flat_map(|it| [it[0], it[1], it[2]]).collect() }
+    }
+
+    pub fn at(&self, x: u32, y: u32) -> Ink {
+        let first = ((y * self.size[0] + x) * 3) as usize;
+        [self.pixels[first], self.pixels[first + 1], self.pixels[first + 2]]
+    }
+
+    fn dot(&mut self, x: i32, y: i32, ink: Ink, much: f32) {
+        if x < 0 || y < 0 || x >= self.size[0] as i32 || y >= self.size[1] as i32 {
+            return;
+        }
+        let first = ((y as u32 * self.size[0] + x as u32) * 3) as usize;
+        for (to, from) in self.pixels[first..first + 3].iter_mut().zip(ink) {
+            *to = (f32::from(*to) + (f32::from(from) - f32::from(*to)) * much.clamp(0.0, 1.0)).round() as u8;
+        }
+    }
+
+    pub fn plain(&mut self, [left, top]: [i32; 2], [wide, high]: [u32; 2], ink: Ink, much: f32) {
+        for y in top..top + high as i32 {
+            for x in left..left + wide as i32 {
+                self.dot(x, y, ink, much);
+            }
+        }
+    }
+
+    /// Words with their left top there, `large` pixels for each dot.
+    pub fn words(&mut self, text: &str, [left, top]: [i32; 2], large: u32, ink: Ink) {
+        for (index, letter) in text.chars().enumerate() {
+            let rows = LETTERS[(letter as usize).checked_sub(32).filter(|it| *it < LETTERS.len()).unwrap_or('?' as usize - 32)];
+            for (column, bits) in rows.into_iter().enumerate() {
+                for row in 0..7u32 {
+                    if bits >> row & 1 == 1 {
+                        let x = left + ((index as u32 * WIDE + column as u32) * large) as i32;
+                        self.plain([x, top + (row * large) as i32], [large; 2], ink, 1.0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// How wide words are, in pixels.
+    pub fn wide(text: &str, large: u32) -> u32 {
+        (text.chars().count() as u32 * WIDE * large).saturating_sub(large)
+    }
+
+    /// A ring, or a full dot when it is as thick as it is large.
+    pub fn ring(&mut self, at: Vec2, radius: f32, thick: f32, ink: Ink, much: f32) {
+        let reach = (radius + 1.0).ceil() as i32;
+        let middle = [at.x.round() as i32, at.y.round() as i32];
+        for y in middle[1] - reach..=middle[1] + reach {
+            for x in middle[0] - reach..=middle[0] + reach {
+                let off = vec2(x as f32, y as f32).distance(at);
+                let edge = (radius + 0.5 - off).clamp(0.0, 1.0) * (off - radius + thick + 0.5).clamp(0.0, 1.0);
+                self.dot(x, y, ink, edge * much);
+            }
+        }
+    }
+
+    /// Another picture with its left top there.
+    pub fn lay(&mut self, other: &Self, [left, top]: [u32; 2]) {
+        for y in 0..other.size[1].min(self.size[1].saturating_sub(top)) {
+            let many = other.size[0].min(self.size[0].saturating_sub(left)) as usize * 3;
+            let to = (((top + y) * self.size[0] + left) * 3) as usize;
+            let from = (y * other.size[0] * 3) as usize;
+            self.pixels[to..to + many].copy_from_slice(&other.pixels[from..from + many]);
+        }
+    }
+
+    /// As small as `size`, with the mean of everything that falls in each pixel.
+    pub fn shrunk(&self, size: [u32; 2]) -> Self {
+        let mut out = Self::blank(size, [0; 3]);
+        let edge = |it: u32, side: usize| (u64::from(it) * u64::from(self.size[side]) / u64::from(size[side])) as u32;
+        for y in 0..size[1] {
+            let rows = edge(y, 1)..edge(y + 1, 1).max(edge(y, 1) + 1);
+            for x in 0..size[0] {
+                let columns = edge(x, 0)..edge(x + 1, 0).max(edge(x, 0) + 1);
+                let mut sum = [0u32; 3];
+                for row in rows.clone() {
+                    for column in columns.clone() {
+                        for (sum, it) in sum.iter_mut().zip(self.at(column, row)) {
+                            *sum += u32::from(it);
+                        }
+                    }
+                }
+                let many = rows.len() as u32 * columns.len() as u32;
+                let first = ((y * size[0] + x) * 3) as usize;
+                out.pixels[first..first + 3].copy_from_slice(&sum.map(|it| ((it + many / 2) / many) as u8));
+            }
+        }
+        out
+    }
+}
+
+/// From a space on, five columns each, the lowest bit at the top.
+#[rustfmt::skip]
+const LETTERS: [[u8; 5]; 95] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00], [0x00, 0x00, 0x5f, 0x00, 0x00], [0x00, 0x07, 0x00, 0x07, 0x00], [0x14, 0x7f, 0x14, 0x7f, 0x14],
+    [0x24, 0x2a, 0x7f, 0x2a, 0x12], [0x23, 0x13, 0x08, 0x64, 0x62], [0x36, 0x49, 0x56, 0x20, 0x50], [0x00, 0x08, 0x07, 0x03, 0x00],
+    [0x00, 0x1c, 0x22, 0x41, 0x00], [0x00, 0x41, 0x22, 0x1c, 0x00], [0x2a, 0x1c, 0x7f, 0x1c, 0x2a], [0x08, 0x08, 0x3e, 0x08, 0x08],
+    [0x00, 0x50, 0x30, 0x00, 0x00], [0x08, 0x08, 0x08, 0x08, 0x08], [0x00, 0x60, 0x60, 0x00, 0x00], [0x20, 0x10, 0x08, 0x04, 0x02],
+    [0x3e, 0x51, 0x49, 0x45, 0x3e], [0x00, 0x42, 0x7f, 0x40, 0x00], [0x72, 0x49, 0x49, 0x49, 0x46], [0x21, 0x41, 0x49, 0x4d, 0x33],
+    [0x18, 0x14, 0x12, 0x7f, 0x10], [0x27, 0x45, 0x45, 0x45, 0x39], [0x3c, 0x4a, 0x49, 0x49, 0x31], [0x41, 0x21, 0x11, 0x09, 0x07],
+    [0x36, 0x49, 0x49, 0x49, 0x36], [0x46, 0x49, 0x49, 0x29, 0x1e], [0x00, 0x00, 0x14, 0x00, 0x00], [0x00, 0x40, 0x34, 0x00, 0x00],
+    [0x00, 0x08, 0x14, 0x22, 0x41], [0x14, 0x14, 0x14, 0x14, 0x14], [0x00, 0x41, 0x22, 0x14, 0x08], [0x02, 0x01, 0x59, 0x09, 0x06],
+    [0x3e, 0x41, 0x5d, 0x59, 0x4e], [0x7c, 0x12, 0x11, 0x12, 0x7c], [0x7f, 0x49, 0x49, 0x49, 0x36], [0x3e, 0x41, 0x41, 0x41, 0x22],
+    [0x7f, 0x41, 0x41, 0x41, 0x3e], [0x7f, 0x49, 0x49, 0x49, 0x41], [0x7f, 0x09, 0x09, 0x09, 0x01], [0x3e, 0x41, 0x41, 0x51, 0x73],
+    [0x7f, 0x08, 0x08, 0x08, 0x7f], [0x00, 0x41, 0x7f, 0x41, 0x00], [0x20, 0x40, 0x41, 0x3f, 0x01], [0x7f, 0x08, 0x14, 0x22, 0x41],
+    [0x7f, 0x40, 0x40, 0x40, 0x40], [0x7f, 0x02, 0x1c, 0x02, 0x7f], [0x7f, 0x04, 0x08, 0x10, 0x7f], [0x3e, 0x41, 0x41, 0x41, 0x3e],
+    [0x7f, 0x09, 0x09, 0x09, 0x06], [0x3e, 0x41, 0x51, 0x21, 0x5e], [0x7f, 0x09, 0x19, 0x29, 0x46], [0x26, 0x49, 0x49, 0x49, 0x32],
+    [0x03, 0x01, 0x7f, 0x01, 0x03], [0x3f, 0x40, 0x40, 0x40, 0x3f], [0x1f, 0x20, 0x40, 0x20, 0x1f], [0x3f, 0x40, 0x38, 0x40, 0x3f],
+    [0x63, 0x14, 0x08, 0x14, 0x63], [0x03, 0x04, 0x78, 0x04, 0x03], [0x61, 0x59, 0x49, 0x4d, 0x43], [0x00, 0x7f, 0x41, 0x41, 0x41],
+    [0x02, 0x04, 0x08, 0x10, 0x20], [0x00, 0x41, 0x41, 0x41, 0x7f], [0x04, 0x02, 0x01, 0x02, 0x04], [0x40, 0x40, 0x40, 0x40, 0x40],
+    [0x00, 0x03, 0x07, 0x08, 0x00], [0x20, 0x54, 0x54, 0x78, 0x40], [0x7f, 0x28, 0x44, 0x44, 0x38], [0x38, 0x44, 0x44, 0x44, 0x28],
+    [0x38, 0x44, 0x44, 0x28, 0x7f], [0x38, 0x54, 0x54, 0x54, 0x18], [0x00, 0x08, 0x7e, 0x09, 0x02], [0x08, 0x54, 0x54, 0x54, 0x3c],
+    [0x7f, 0x08, 0x04, 0x04, 0x78], [0x00, 0x44, 0x7d, 0x40, 0x00], [0x20, 0x40, 0x40, 0x3d, 0x00], [0x7f, 0x10, 0x28, 0x44, 0x00],
+    [0x00, 0x41, 0x7f, 0x40, 0x00], [0x7c, 0x04, 0x78, 0x04, 0x78], [0x7c, 0x08, 0x04, 0x04, 0x78], [0x38, 0x44, 0x44, 0x44, 0x38],
+    [0x7c, 0x14, 0x14, 0x14, 0x08], [0x08, 0x14, 0x14, 0x18, 0x7c], [0x7c, 0x08, 0x04, 0x04, 0x08], [0x48, 0x54, 0x54, 0x54, 0x24],
+    [0x04, 0x04, 0x3f, 0x44, 0x24], [0x3c, 0x40, 0x40, 0x20, 0x7c], [0x1c, 0x20, 0x40, 0x20, 0x1c], [0x3c, 0x40, 0x30, 0x40, 0x3c],
+    [0x44, 0x28, 0x10, 0x28, 0x44], [0x0c, 0x50, 0x50, 0x50, 0x3c], [0x44, 0x64, 0x54, 0x4c, 0x44], [0x00, 0x08, 0x36, 0x41, 0x00],
+    [0x00, 0x00, 0x77, 0x00, 0x00], [0x00, 0x41, 0x36, 0x08, 0x00], [0x02, 0x01, 0x02, 0x04, 0x02],
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_stand_where_they_were_asked_and_never_beyond_the_edge() {
+        let mut picture = Picture::blank([40, 12], [0; 3]);
+        picture.words("H1", [1, 2], 1, WHITE);
+        assert_eq!(picture.at(1, 2), WHITE);
+        assert_eq!(picture.at(3, 5), WHITE, "the bar of an H");
+        assert_eq!(picture.at(3, 2), [0; 3]);
+        picture.words("far beyond", [30, -3], 3, WHITE);
+        assert_eq!(Picture::wide("H1", 2), 22);
+    }
+
+    #[test]
+    fn a_smaller_picture_keeps_its_light() {
+        let mut picture = Picture::blank([8, 8], [0; 3]);
+        picture.plain([0, 0], [4, 8], [200, 100, 50], 1.0);
+        let small = picture.shrunk([4, 2]);
+        assert_eq!((small.at(0, 0), small.at(3, 1)), ([200, 100, 50], [0; 3]));
+        assert_eq!(picture.shrunk([1, 1]).at(0, 0), [100, 50, 25]);
+    }
+}

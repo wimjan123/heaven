@@ -1,0 +1,16 @@
+[profile.default]
+fail-fast = false
+status-level = "fail"
+final-status-level = "slow"
+slow-timeout = { period = "30s", terminate-after = 20 }
+
+[test-groups]
+card = { max-threads = 4 }
+
+[[profile.default.overrides]]
+filter = """
+(package(heaven-gpu) | package(heaven-render)) & kind(test)
+| package(heaven-render) & test(=own::tests::no_light_is_too_bright_to_remember)
+| package(heaven-asset) & binary(raw)
+"""
+test-group = "card"

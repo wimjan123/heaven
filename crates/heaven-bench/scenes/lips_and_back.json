@@ -1,0 +1,41 @@
+{
+  "about": "Take a rod from the lips, lower it, put it back and take it out again.",
+  "people": {
+    "one": {
+      "score": {
+        "about": "Stand with both feet planted",
+        "fps": 60,
+        "duration": 8.0,
+        "beats": [{
+          "time": 0.0, "intent": "Stand",
+          "contacts": [
+            {"part":"left_foot", "at":[0.1,0.02,0], "friction":0.75, "start":0, "end":8},
+            {"part":"right_foot", "at":[-0.1,0.02,0], "friction":0.75, "start":0, "end":8}
+          ]
+        }]
+      }
+    }
+  },
+  "props": {
+    "rod": {
+      "starts":"held",
+      "is": {
+        "weight":0.005,
+        "solids":[{"hull":{"round":[0.004,0.042]}}],
+        "anchors":{
+          "end":{"at":[0,0,0.042],"along":[0,0,1],"out":[1,0,0],"wide":0.008,"round":true},
+          "neck":{"at":[0,0,0.02],"along":[0,0,1],"out":[1,0,0],"wide":0.008,"long":0.012,"round":true}
+        }
+      }
+    }
+  },
+  "acts":[
+    {"does":"lips","who":"one","prop":"rod","anchor":"end","from":0,"until":1.5},
+    {"does":"takes","who":"one","hand":"right","prop":"rod","anchor":"neck","grip":{"pinch":["thumb","index"]},"from":1.3,"comes":1.0,"until":4.3,"goes":1.0},
+    {"does":"goes","prop":"rod","anchor":"neck","to":{"world":{"at":[-0.15,-0.35,1.25]}},"from":1.5,"until":2.5},
+    {"does":"goes","prop":"rod","anchor":"end","to":{"mouth":{"who":"one"}},"along":[0,1,0],"from":3.1,"until":4.1},
+    {"does":"lips","who":"one","prop":"rod","anchor":"end","from":4.1,"until":6.5},
+    {"does":"takes","who":"one","hand":"right","prop":"rod","anchor":"neck","grip":{"pinch":["thumb","index"]},"from":6.3,"comes":1.0},
+    {"does":"goes","prop":"rod","anchor":"neck","to":{"world":{"at":[-0.15,-0.35,1.25]}},"from":6.5,"until":7.5}
+  ]
+}

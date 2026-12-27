@@ -1,0 +1,6 @@
+{
+  "about": "Synthetic poses for testing the grip parser and hand goals.",
+  "flat": {"closed": 0.0, "carries": true},
+  "knob": {"closed": 0.65, "curl": [0.2, 0, 0, 0, 0]},
+  "Takes": {"closed": 0.1, "takes": 0.75}
+}

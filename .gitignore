@@ -1,0 +1,13 @@
+/target/
+/shaders/kinds.slang
+/shaders/.kinds.*.slang
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.env.*
+*.key
+*.pem
+Saved/
+
+.private-names

@@ -1,0 +1,53 @@
+//! Says what stands where at a second of a scene, and brings the files for it to the card.
+
+pub mod air;
+pub mod atlas;
+pub mod basics;
+mod before;
+mod body;
+mod cast;
+mod change;
+pub mod climate;
+mod collar;
+pub mod dress;
+pub mod gait;
+pub mod ground;
+pub mod hours;
+mod library;
+mod location;
+pub mod mood;
+mod owned;
+mod pieces;
+pub mod place;
+pub mod plan;
+mod prints;
+pub mod shelter;
+mod snow;
+pub mod solid;
+mod stage;
+mod surface;
+mod weather;
+
+pub use atlas::{Atlas, Lies};
+pub use body::Body;
+pub use cast::Cast;
+pub use change::Change;
+pub use climate::Climate;
+pub use dress::{Dresser, Wish};
+pub use gait::Gait;
+pub use ground::Ground;
+/// Somebody whom a vehicle carries.
+pub use heaven_anim::{
+    Place as Stands,
+    mount::{Fist, Holds, Mount},
+};
+pub use heaven_asset::wrinkles;
+/// Where files lie, for whoever only reads them.
+pub use heaven_bake::{Store, Translate, plain};
+/// Everybody's bones and clips.
+pub use heaven_clip::People;
+pub use library::{Grown, Library, Person, Worn, own};
+pub use mood::{Mood, Moods};
+pub use owned::Uses;
+pub use shelter::Shelter;
+pub use stage::{Around, Carry, Stage};

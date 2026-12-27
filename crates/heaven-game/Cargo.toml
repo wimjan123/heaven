@@ -1,0 +1,25 @@
+[package]
+name = "heaven-game"
+description = "Game-loop rules, saves, dialogue, menus, walking, and audio for Heaven Engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+heaven-asset.workspace = true
+heaven-scene.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+cpal = "0.18"
+# The clock of this computer, for when somebody saved a game.
+jiff = "1"
+png = "0.18"
+
+[lints]
+workspace = true

@@ -1,0 +1,980 @@
+//! A scene: the plan says what everybody does, the place stands around them, and a [`Frame`] comes out.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::Arc,
+};
+
+use anyhow::{Context, Result};
+use glam::{Affine3A, Mat3A, Quat, Vec3};
+use heaven_anim::mount::{Holds, Mount, hold, standing};
+use heaven_asset::{
+    live::{self, Live},
+    trail,
+};
+use heaven_gpu::Gpu;
+use heaven_render::{Camera, Frame, Lamp, LampKind, Lens, Renderer, ShapeId, Thing};
+
+use crate::{
+    Cast, Climate, Library, Mood, Moods, Store,
+    atlas::Atlas,
+    before::{at_lips, brought, follows},
+    body::Body,
+    climate::{self, Leg, Reel, Sorts},
+    ground::Ground,
+    location::Location,
+    owned::Uses,
+    place::{PANEL, Place},
+    plan::{Moment, OUTFIT, Plan, Who, reach::Built},
+    prints::{Brought, Gives, Prints},
+    shelter::Shelter,
+    snow::{Snow, shape},
+};
+
+/// How wide a player who walks sees, in radians.
+const PLAYER: f32 = 74.0 * std::f32::consts::PI / 180.0;
+
+/// A thing that a scene moves.
+struct Prop {
+    thing: Option<(ShapeId, Vec<heaven_render::MaterialId>)>,
+    /// The thing of the place that it moves instead.
+    actor: String,
+    /// What of it is on the card.
+    _uses: Option<Uses>,
+}
+
+/// Where somebody stands in a room, for each of these places in turn. None for a place of which nobody knows what is solid, and nothing
+/// for a scene without an hour or a weather: snow and haze come from above without any wind as well.
+fn sheltered<'a>(reel: &Reel, store: &Store, own: &Path, atlas: &Atlas, data: &Path, places: impl Iterator<Item = &'a str>) -> Vec<Option<(Ground, Shelter)>> {
+    if reel.is_empty() {
+        return Vec::new();
+    }
+    let one = |name| match Ground::open(store, data, own, atlas, name) {
+        Ok(ground) => {
+            let shelter = Shelter::open(data, &ground);
+            Some((ground, shelter))
+        }
+        Err(why) => {
+            trail::lost(format!("the weather comes into the rooms of {name}: {why:#}"));
+            None
+        }
+    };
+    places.map(one).collect()
+}
+
+/// The way to a second of the strip through these beats, with the bridges between them, and how far it is into the last part. The
+/// strip has every branch behind the one before, so a second of it says nothing about how long somebody was on his way.
+fn route(plan: &Plan, way: &[usize], second: f64) -> (Vec<Leg>, f64) {
+    let frame = second * plan.fps();
+    let bridge = plan.bridges().iter().find(|it| (f64::from(it.start)..f64::from(it.end)).contains(&frame));
+    let mut through = way.to_vec();
+    match (plan.beat_at(second), bridge) {
+        (Some(here), _) if through.last() != Some(&here) => through.push(here),
+        // Somebody who asks for a second on a bridge without a story came the way that it was made for.
+        (None, Some(bridge)) if through.is_empty() => through = plan.way(bridge.from).into_iter().chain([bridge.from]).collect(),
+        _ => {}
+    }
+    let mut out: Vec<(Leg, u32)> = plan
+        .legs(None, &through)
+        .into_iter()
+        .map(|it| {
+            (
+                Leg { name: it.beat.map_or_else(String::new, |beat| plan.beats()[beat].id.clone()), seconds: it.frames.len() as f64 / plan.fps() },
+                it.frames.start,
+            )
+        })
+        .collect();
+    if let Some(bridge) = bridge.filter(|_| plan.beat_at(second).is_none()) {
+        out.push((Leg { name: String::new(), seconds: f64::from(bridge.end - bridge.start) / plan.fps() }, bridge.start));
+    }
+    let inside = out.last().map_or(0.0, |it| (frame - f64::from(it.1)).max(0.0) / plan.fps());
+    (out.into_iter().map(|it| it.0).collect(), inside)
+}
+
+/// What somebody has to change into during a scene. Each outfit is a whole body of its own, cut for what goes over it.
+struct Closet {
+    /// What she comes in, and what she has on.
+    first: String,
+    on: String,
+    others: BTreeMap<String, Option<Body>>,
+    /// What her steps sound like in each.
+    steps: BTreeMap<String, Option<String>>,
+}
+
+/// The one whose eyes the camera is, while something hangs before them that is in a hand.
+#[derive(Clone, Debug)]
+pub struct Carry {
+    /// Where he stands. The turn is that of his body against one at rest, which faces [`heaven_anim::AHEAD`].
+    pub feet: heaven_anim::Place,
+    pub eyes: Vec3,
+    /// How his head is turned, against the same rest.
+    pub looks: Quat,
+    /// The left hand first.
+    pub hands: [Option<Holds>; 2],
+    /// His hands do what the staging has them do. Then these are not asked, and his body is the staged one, brought to his eyes.
+    /// True when it keeps facing the way it does, because his hands are at something that has its place. Otherwise it turns with him.
+    pub staged: Option<bool>,
+}
+
+impl Closet {
+    /// Another outfit on, or the one she came in. One that could not be made leaves her as she is.
+    fn change(&mut self, body: &mut Option<Body>, outfit: Option<&str>) {
+        let wanted = outfit.unwrap_or(&self.first);
+        if wanted == self.on {
+            return;
+        }
+        if let Some(next) = self.others.remove(wanted) {
+            let before = std::mem::replace(body, next);
+            self.others.insert(std::mem::replace(&mut self.on, wanted.into()), before);
+        }
+    }
+}
+
+/// Another map in which the scene goes on.
+struct Next {
+    name: String,
+    place: Place,
+    /// How the axes of the place where the scene began lie in this one.
+    lies: heaven_anim::Place,
+    /// What each thing of the scene is called here. Empty for one that this place does not have.
+    actors: Vec<String>,
+}
+
+pub struct Stage {
+    pub plan: Plan,
+    pub place: Place,
+    next: Vec<Next>,
+    /// The place that the last picture was in.
+    was: String,
+    bodies: Vec<Option<Body>>,
+    /// What everybody has on now, and what they change into later, whole and ready.
+    closets: Vec<Closet>,
+    props: Vec<Prop>,
+    moment: Moment,
+    /// The second of the last picture.
+    last: Option<f64>,
+    /// The beats somebody came through, for what is worn. Without a story it is the way the scene was staged.
+    pub played: Option<Vec<usize>>,
+    /// Seconds since the last picture, when somebody plays it. Then hair and cloth go on through an answer and a loop.
+    pub passed: Option<f32>,
+    /// The second of the strip that this one still comes from, and how much of it is left.
+    pub melts: Option<(f64, f32)>,
+    /// The hour and the weather that the staging asks for. Without one it is the approved night.
+    reel: Reel,
+    moods: Moods,
+    sky: Live<(Reel, Moods)>,
+    /// How hands take hold of something. Whoever reaches for it follows that.
+    grips: Live<heaven_clip::Grips>,
+    /// Why nobody holds anything after the newest version of that.
+    fails: Option<String>,
+    /// Goes up when somebody changed that in the data.
+    pub round: u32,
+    /// Where somebody stands in a room, for each place in turn. Only for a scene that asks for an hour or a weather.
+    shelters: Vec<Option<(Ground, Shelter)>>,
+    /// Only lamps with one of these in their name burn, to see what each one does. All of them when it is empty.
+    pub only: Vec<String>,
+    /// The player walks through it himself, so the one whose eyes the camera is has no body here.
+    pub alone: bool,
+    /// Pieces of the place that somebody moved while he walked, such as a door. What the scene moves goes first.
+    pub doors: Vec<(String, Affine3A)>,
+    /// Whoever moves along with a vehicle, and where she is instead of on her strip. What she holds goes with her.
+    pub moves: Vec<(String, crate::Lies)>,
+    /// Whoever a vehicle carries, and where it has her hips, hands and feet. What she holds goes with her. When she is the one whose eyes the
+    /// camera is, she has a body here as well, without a head.
+    pub mounts: Vec<(String, Mount)>,
+    /// What is in his hands. Then he has a body here as well, without a head.
+    pub carry: Option<Carry>,
+    /// Somebody watches the one whose eyes the camera is from outside, so there she has a head.
+    pub whole: bool,
+    /// Where the picture is seen from, when that is on its way between the staged camera and his own eyes. Whoever it comes from behind has a head.
+    pub lens: Option<Vec3>,
+    /// How those are built, in the order of the cast, as soon as something carries them.
+    built: Vec<Option<Built>>,
+    people: Cast,
+    /// The light of the last picture.
+    pub lit: Mood,
+    /// The hour and the weather of the last picture, when the scene asks for any.
+    pub climate: Option<Climate>,
+    /// What everybody wore in the last picture: who, which switch and how it stands.
+    wore: Vec<(String, String, String)>,
+    /// Who holds which thing of the scene, by the names of both.
+    holds: Vec<Option<String>>,
+    /// And who holds which lamp of it, and which part of its light comes and goes as that of a flame.
+    shines: Vec<(Option<String>, f32)>,
+    /// The ground that gives way under everybody, for a place that has any.
+    prints: Vec<Prints>,
+    /// The same ground for runners.
+    snow: Vec<Snow>,
+}
+
+/// Where everybody and everything of a scene is, for a player who walks in it.
+#[derive(Clone, Debug, Default)]
+pub struct Around {
+    /// The feet of everybody else, by name.
+    pub people: Vec<(String, Vec3)>,
+    /// Things that the scene moves, by the name of the prop or of their actor in the place.
+    pub things: Vec<(String, Affine3A)>,
+    /// What the staging has the player hold before him, and not at his lips.
+    pub works: Option<Vec3>,
+}
+
+impl Stage {
+    /// `root` is the checkout: BuildData beside Saved/Scenes with the plan.
+    pub fn open(gpu: &mut Gpu, renderer: &mut Renderer, library: &mut Library, root: &Path, scene: &str) -> Result<Self> {
+        let path = root.join(format!("Saved/Scenes/{scene}/plan.json"));
+        let store = library.store.clone();
+        let mut plan = Plan::open(&path, |line| store.clip(line).map(Arc::new))
+            .with_context(|| format!("{scene} has no plan yet. The command `plan {scene}` makes it"))?;
+        let people = Cast::new(store.clone(), &root.join("BuildData"));
+        plan.equip(&people, &root.join("BuildData"))?;
+        let map: serde_json::Value = serde_json::from_slice(&trail::read(&path)?)?;
+        library.near(plan.places().iter().flat_map(|it| Location::new(&root.join("BuildData"), it).folders()).collect());
+        let place = Place::open(gpu, renderer, library, map["map"].as_str().context("a plan without a map")?, &root.join("BuildData"))?;
+        let (data, montage) = (root.join("BuildData"), root.join(format!("BuildData/Story/{scene}/montage.json")));
+        let (own, told) = (root.join("BuildData"), montage.clone());
+        let (_, grips) = Live::open(move || heaven_clip::Grips::open(&own))?;
+        let ((reel, moods), sky) = Live::open(move || {
+            let staged: serde_json::Value = if trail::exists(&montage) {
+                serde_json::from_slice(&trail::read(&montage)?).with_context(|| montage.display().to_string())?
+            } else {
+                serde_json::Value::Null
+            };
+            let made = || -> Result<_> { Ok((Reel::new(Sorts::open(&data)?, climate::asked(&staged)?)?, Moods::read(&staged)?)) };
+            made().with_context(|| montage.display().to_string())
+        })?;
+        let mut next = Vec::new();
+        let atlas = Atlas::open(&root.join("BuildData"))?;
+        for name in plan.places().into_iter().skip(1) {
+            let (Some(home), Some(lies)) = (atlas.find(&name), atlas.across(&name, plan.place_at(0.0))) else { continue };
+            let place = Place::open(gpu, renderer, library, &home.map, &root.join("BuildData"))?;
+            let lies = heaven_anim::Place::new(lies.at, Quat::from_rotation_z(lies.yaw));
+            let first = plan.at(0.0);
+            let actors = plan
+                .things()
+                .zip(&first.things)
+                .map(|((actor, mesh, _), thing)| {
+                    let shape = mesh.rsplit('/').next().unwrap_or_default().split('.').next().unwrap_or_default();
+                    if place.has(actor) {
+                        actor.to_owned()
+                    } else {
+                        place.called(shape, Some(lies.point(thing.place.at))).pop().map(|it| it.0).unwrap_or_default()
+                    }
+                })
+                .collect();
+            next.push(Next { name, place, lies, actors });
+        }
+        let maps = std::iter::once(plan.place_at(0.0)).chain(next.iter().map(|it: &Next| it.name.as_str()));
+        let shelters = sheltered(&reel, &store, &library.own, &atlas, &root.join("BuildData"), maps);
+        let staged: serde_json::Value = if trail::exists(&told) {
+            serde_json::from_slice(&trail::read(&told)?).with_context(|| told.display().to_string())?
+        } else {
+            serde_json::Value::Null
+        };
+        let outfits =
+            |who: &str| -> Vec<String> { staged["outfits"][who].as_array().into_iter().flatten().filter_map(|it| it.as_str().map(str::to_owned)).collect() };
+        let (count, dresser) = (plan.cast().count() as u64, library.dresser.clone());
+        let (mut bodies, mut closets) = (Vec::new(), Vec::new());
+        for (index, who) in plan.cast().enumerate() {
+            // The scene says in `outfits` what they wear, and otherwise they wear what is theirs.
+            let first = outfits(&who.name);
+            let mut dressed = |outfit: &[String], round: u64| {
+                let wish = if outfit.is_empty() { Ok(crate::Wish::default()) } else { dresser.wish(outfit) };
+                let person = wish.and_then(|wish| library.person_in(gpu, renderer, who.character.rsplit("BP_").next().unwrap_or_default(), &wish));
+                person.and_then(|person| Body::new(person, (index as u64 + 1 + round * count) << 20, &who.bones, plan.controls()))
+            };
+            bodies.push(dressed(&first, 0).map_err(|error| trail::lost(format!("{} stays away: {error:#}", who.name))).ok());
+            let mut closet = Closet { first: first.join(" "), on: first.join(" "), steps: BTreeMap::new(), others: BTreeMap::new() };
+            for (round, name) in plan.outfits(&who.name).into_iter().filter(|it| *it != closet.on).enumerate() {
+                let outfit: Vec<String> = name.split(' ').map(str::to_owned).collect();
+                match dressed(&outfit, round as u64 + 1) {
+                    Ok(body) => drop(closet.others.insert(name.into(), Some(body))),
+                    Err(error) => trail::lost(format!("{} does not change into {name}: {error:#}", who.name)),
+                }
+                closet.steps.insert(name.into(), dresser.steps(&who.name, &outfit));
+            }
+            closet.steps.insert(closet.on.clone(), dresser.steps(&who.name, &first));
+            closets.push(closet);
+        }
+        // A shape of several parts has a number behind the name of each.
+        let held = |name: &str| {
+            let known = &staged["props"];
+            known.get(name).or_else(|| known.get(name.rsplit_once('_')?.0))?["held"].as_str()
+        };
+        let holds = plan.things().map(|(name, ..)| Some(held(name)?.split('.').next()?.to_owned())).collect();
+        // A lamp hangs on somebody, or on a thing that somebody holds.
+        let shines = plan.lamps().map(|name| {
+            let lamp = &staged["lamps"][name];
+            let on = lamp["at"].as_str().or_else(|| held(lamp["at"]["prop"].as_str()?));
+            (on.and_then(|it| Some(it.split_once('.')?.0.to_owned())), lamp["flickers"].as_f64().unwrap_or(0.0) as f32)
+        });
+        let shines = shines.collect();
+        plan.hang(held)?;
+        let mut props = Vec::new();
+        let first = plan.at(0.0);
+        for (index, (name, mesh, material)) in plan.things().enumerate() {
+            // A scene that brings a shape that the place already has, such as the cabin of a lift, means that one.
+            let shape = mesh.rsplit('/').next().unwrap_or_default().split('.').next().unwrap_or_default();
+            let actor = if place.has(name) { Some(name.to_owned()) } else { place.called(shape, Some(first.things[index].place.at)).pop().map(|it| it.0) };
+            let own = actor.is_none();
+            let (thing, uses) = if own {
+                let materials = if material.is_empty() { vec![] } else { vec![material.to_owned()] };
+                let (mut loaded, uses) = library.load(gpu, renderer, &[(mesh.to_owned(), materials.clone())])?;
+                // Without its shape a thing is not there, and the scene goes on.
+                let thing = loaded.remove(0).and_then(|(shape, _)| {
+                    let dressed = library.dress(mesh, &materials);
+                    dressed.map_err(|error| trail::lost(format!("{name} is not there: {error:#}"))).ok().map(|it| (shape, it))
+                });
+                (thing, Some(uses))
+            } else {
+                (None, None)
+            };
+            props.push(Prop { thing, actor: actor.unwrap_or_default(), _uses: uses });
+        }
+        // Each place of the scene says for itself what gives way there.
+        let (mut prints, mut snow) = (Vec::new(), Vec::new());
+        let first = (plan.place_at(0.0).to_owned(), None, &place);
+        let gives = std::iter::once(first).chain(next.iter().map(|it: &Next| (it.name.clone(), Some(&it.lies), &it.place)));
+        for (name, lies, place) in gives {
+            let gives = Gives::open(&root.join("BuildData"), &name)?;
+            if gives.is_empty() {
+                continue;
+            }
+            let mut ground = Ground::open(&store, &root.join("BuildData"), &library.own, &atlas, &name)?;
+            let built: Vec<_> = plan
+                .cast()
+                .zip(&bodies)
+                .map(|(who, body)| {
+                    let built = Built::of(who, &people).map_err(|why| trail::lost(format!("{} leaves no prints: {why:#}", who.name))).ok()?;
+                    Some((built, body.as_ref().map_or(0.0, Body::lift)))
+                })
+                .collect();
+            // Fresh snow that comes with a scene carries people as well, while it is there.
+            let soft = |mesh: &str| gives.iter().any(|it| it.has(shape(mesh)));
+            let own = plan.things().enumerate().filter(|(index, it)| props[*index].thing.is_some() && soft(it.1));
+            let brought = own.map(|(thing, it)| Ok(Brought { thing, piece: ground.bring(&store, it.1)? })).collect::<Result<Vec<_>>>()?;
+            let mut trod = Prints::new(&gives, &plan, &mut ground, &brought, lies, &built)?;
+            trod.find(|names| place.numbers(names));
+            prints.push(trod);
+            snow.push(Snow::new(&root.join("BuildData"), &gives, ground)?);
+        }
+        Ok(Self {
+            plan,
+            place,
+            next,
+            was: String::new(),
+            bodies,
+            closets,
+            props,
+            moment: Moment::default(),
+            last: None,
+            played: None,
+            passed: None,
+            melts: None,
+            reel,
+            moods,
+            sky,
+            grips,
+            fails: None,
+            round: 0,
+            shelters,
+            only: Vec::new(),
+            alone: false,
+            doors: Vec::new(),
+            moves: Vec::new(),
+            mounts: Vec::new(),
+            carry: None,
+            whole: false,
+            lens: None,
+            built: Vec::new(),
+            people,
+            lit: Mood::default(),
+            climate: None,
+            wore: Vec::new(),
+            holds,
+            shines,
+            prints,
+            snow,
+        })
+    }
+
+    /// Everything as it is at a second of the strip.
+    pub fn frame(&mut self, second: f64, frame: &mut Frame) {
+        // Time that goes back or skips ahead is a cut for everything that swings.
+        let passed = self.passed.or(self.last.map(|last| second - last).filter(|passed| (0.0..0.2).contains(passed)).map(|passed| passed as f32));
+        self.last = Some(second);
+        frame.shifts.clear();
+        frame.wrinkles.clear();
+        frame.lamps.clear();
+        frame.things.clear();
+        frame.bones.clear();
+        frame.hazes.clear();
+        frame.hair.clear();
+        frame.viewers.clear();
+        frame.seconds = second as f32;
+        // Somebody may come into a scene right in front of the lens.
+        frame.hides = 0.0;
+        self.plan.fill(second, &mut self.moment);
+        if let Some((from, share)) = self.melts {
+            let from = self.plan.at(from);
+            // An answer that begins with another shot is there at once.
+            let cuts = !self.alone && matches!((&self.moment.view, &from.view), (Some(to), Some(from)) if to.cuts(from));
+            if !cuts {
+                self.moment.melt(&from, share);
+            }
+        }
+        // The other map lies in the same world, so everything goes there as it stands and only the axes are others.
+        let here = self.plan.place_at(second).to_owned();
+        let next = self.next.iter().position(|it| it.name == here);
+        if let Some(next) = next {
+            self.moment.go(&self.next[next].lies);
+        }
+        frame.cut |= !self.was.is_empty() && self.was != here;
+        self.was = here;
+        for (who, lies) in &self.moves {
+            let Some(index) = self.plan.cast().position(|it| it.name == *who) else { continue };
+            let Some(root) = self.moment.people[index].body.first().copied() else { continue };
+            // Only over the ground and around: how she leans is hers.
+            let ahead = root.turn * heaven_anim::AHEAD;
+            let turned = Quat::from_rotation_z(lies.yaw - (-ahead.x).atan2(ahead.y));
+            let moved = heaven_anim::Place::new(lies.at - turned * root.at, turned);
+            self.moment.people[index].body[0] = root.within(&moved);
+            for (thing, _) in self.moment.things.iter_mut().zip(&self.holds).filter(|(_, by)| by.as_ref() == Some(who)) {
+                thing.place = heaven_anim::Place { scale: thing.place.scale, ..thing.place.within(&moved) };
+            }
+        }
+        self.sink(second);
+        self.mount();
+        self.carries();
+        self.rest();
+        let way = self.played.clone().unwrap_or_else(|| self.plan.beat_at(second).map(|beat| self.plan.way(beat)).unwrap_or_default());
+        let climate = self.climate(&way, second);
+        self.climate = (!self.reel.is_empty()).then(|| climate.clone());
+        let mood = self.mood(&way, second);
+        self.lit = mood.clone();
+        let moment = &self.moment;
+        let worn = self.plan.worn(&way, second);
+        for ((who, body), closet) in self.plan.cast().zip(&mut self.bodies).zip(&mut self.closets) {
+            closet.change(body, worn.iter().find(|it| it.who == who.name && it.switch == OUTFIT).and_then(|it| it.state));
+        }
+        self.wore = worn.iter().filter_map(|it| Some((it.who.to_string(), it.switch.to_string(), it.state?.to_string()))).collect();
+
+        let names: Vec<&str> = self.plan.things().map(|(name, ..)| name).collect();
+        let mut moved: HashMap<&str, Option<Affine3A>> = HashMap::new();
+        for (index, (name, thing)) in names.iter().zip(&moment.things).enumerate() {
+            // A thing that somebody puts down later is there from that moment on.
+            let there = worn.iter().find(|it| it.who.strip_prefix("Prop_") == Some(name) && it.switch == "there").map(|it| it.state == Some("yes"));
+            let at = (thing.visible && there.unwrap_or(true)).then(|| thing.place.matrix());
+            match (&self.props[index].thing, at) {
+                (Some((shape, materials)), Some(place)) => frame.things.push(Thing {
+                    id: number(index),
+                    shape: *shape,
+                    place,
+                    materials: materials.clone(),
+                    bend: None,
+                    seen: true,
+                    shadow: true,
+                    person: true,
+                }),
+                (Some(_), None) => {}
+                (None, at) => {
+                    moved.insert(next.map_or(&self.props[index].actor, |it| &self.next[it].actors[index]), at);
+                }
+            }
+        }
+        for (name, place) in &self.doors {
+            moved.entry(name).or_insert(Some(*place));
+        }
+        let lit = |name: &str| crate::place::lit(&self.only, name);
+        next.map_or(&self.place, |it| &self.next[it].place).stand(&moved, lit, &climate, &mood, frame);
+        let air = &next.map_or(&self.place, |it| &self.next[it].place).air;
+        for (index, ((_, mesh, _), thing)) in self.plan.things().zip(&moment.things).enumerate().filter(|it| it.1.1.visible) {
+            air.smokes(number(index), mesh, &thing.place.matrix(), &climate, frame);
+        }
+        // Only where there is weather, only when the staging asks for wind, and not for somebody in a room.
+        let gust = if self.climate.is_some() || next.map_or(&self.place, |it| &self.next[it].place).air.day.is_some() {
+            climate.gust(second as f32)
+        } else {
+            Vec3::ZERO
+        };
+        let shelter = self.shelters.get(next.map_or(0, |it| it + 1)).and_then(Option::as_ref).filter(|_| gust != Vec3::ZERO);
+
+        for ((body, person), who) in self.bodies.iter_mut().zip(&moment.people).zip(self.plan.cast()) {
+            let Some(body) = body.as_mut().filter(|_| {
+                person.present
+                    && !person.body.is_empty()
+                    && !(self.alone && who.viewer && self.carry.is_none() && !self.mounts.iter().any(|it| it.0 == who.name))
+            }) else {
+                continue;
+            };
+            let switches = worn.iter().filter(|it| it.who == who.name).filter_map(|it| Some((it.switch, it.state?))).collect();
+            let head = person.body[0].at + Vec3::Z * 1.4;
+            frame.wind = shelter.map_or(Vec3::ZERO, |(ground, shelter)| {
+                ground.solids.fetch(head, 9.0);
+                if shelter.is_indoors(&ground.solids, head) { Vec3::ZERO } else { gust * Shelter::lee(&ground.solids, head, gust) }
+            });
+            // While somebody plays, his own camera is in the picture and not the staged one.
+            let lens = self.lens.or(moment.view.as_ref().filter(|_| !self.alone).map(|it| it.at));
+            body.stand(person, &switches, lens, passed, frame);
+        }
+
+        let dances = 0.36 * (second * 35.2).sin() + 0.31 * (second * 57.0).cos() + 0.33 * (second * 18.0).sin();
+        for ((lamp, _), (_, flickers)) in moment.lamps.iter().zip(self.plan.lamps()).zip(&self.shines).filter(|((it, name), _)| it.lumens > 0.0 && lit(name)) {
+            let turn = Mat3A::from_quat(lamp.place.turn);
+            let half = lamp.size / 2.0;
+            frame.lamps.push(Lamp {
+                kind: match lamp.cone {
+                    // A flame shines all around.
+                    _ if *flickers > 0.0 => LampKind::Sphere,
+                    Some([inner, outer]) => LampKind::Spot { inner, outer },
+                    None => LampKind::Panel { across: Vec3::from(turn * glam::Vec3A::NEG_Y) * half, up: Vec3::from(turn * glam::Vec3A::Z) * half },
+                },
+                at: lamp.place.at,
+                ahead: Vec3::from(turn * glam::Vec3A::X),
+                power: lamp.color * lamp.lumens / if *flickers > 0.0 { 4.0 * std::f32::consts::PI } else { PANEL } * (1.0 + flickers * dances as f32),
+                radius: half,
+                reach: lamp.reach,
+                shadow: lamp.shadow,
+                people_only: lamp.people_only,
+                mirrored: 1.0,
+                housing: 0.0,
+            });
+        }
+        if let Some(view) = &moment.view {
+            let (fstop, focus) = view.lens();
+            // The plan looks along X and the camera along Y.
+            frame.camera = Camera {
+                eye: view.at,
+                turn: view.turn * Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2),
+                width: view.fov.to_radians(),
+                lens: Some(Lens { fstop, focus }),
+            };
+        } else if let Some(mark) = self.plan.mark() {
+            // The player walks here by himself. A film looks from where the scene expects him, at whoever is nearest.
+            let near = self.faces().map(|it| (it, it.distance(mark.at))).filter(|it| (0.4..12.0).contains(&it.1)).min_by(|a, b| a.1.total_cmp(&b.1));
+            frame.camera = Camera::looking(mark.at, near.map_or(mark.at + mark.turn * Vec3::X, |it| it.0), PLAYER);
+        }
+        frame.soft.clear();
+        if let Some(prints) = self.prints.iter_mut().find(|it| it.place == self.was) {
+            let mut way = way;
+            way.extend(self.plan.beat_at(second).filter(|it| !way.contains(it)));
+            frame.soft.extend(prints.lay(&way, self.plan.behind(second), second, frame.camera.eye));
+        }
+    }
+
+    /// Whoever stands in soft ground sinks, with what she holds. What the staging moves by itself goes along as far as a hand is at it, and no
+    /// deeper than the ground, so that nobody's fingers are under the thing that she takes.
+    fn sink(&mut self, second: f64) {
+        let Some(prints) = self.prints.iter().find(|it| it.place == self.was) else { return };
+        let mut along = vec![0.0f32; self.moment.things.len()];
+        self.built.resize_with(self.plan.cast().len(), || None);
+        for (index, who) in self.plan.cast().enumerate() {
+            let sinks = prints.sinks(index, second);
+            let rides = self.moves.iter().any(|it| it.0 == who.name) || self.mounts.iter().any(|it| it.0 == who.name);
+            let person = &mut self.moment.people[index];
+            if sinks == 0.0 || rides || person.body.is_empty() {
+                continue;
+            }
+            build(&mut self.built[index], who, &self.people);
+            if let Some(built) = self.built[index].as_ref().filter(|_| person.present) {
+                let (human, posed) = (&built.human, built.human.place(&built.pose(&person.body)));
+                let palms = [0, 1].map(|side| posed.bone(human.arm[side].end).at.midpoint(posed.bone(human.fingers[side][2][0]).at));
+                for (along, (thing, _)) in along.iter_mut().zip(self.moment.things.iter().zip(&self.holds)).filter(|it| it.1.0.visible && it.1.1.is_none()) {
+                    let near = palms.iter().map(|it| it.distance(thing.place.at)).fold(f32::INFINITY, f32::min);
+                    let goes = goes_along(near) * sinks.min((thing.place.at.z - person.body[0].at.z).max(0.0));
+                    *along = if goes.abs() > along.abs() { goes } else { *along };
+                }
+            }
+            person.body[0].at.z -= sinks;
+            self.moment.things.iter_mut().zip(&self.holds).filter(|(_, by)| by.as_ref() == Some(&who.name)).for_each(|(it, _)| it.place.at.z -= sinks);
+            if let Some(view) = self.moment.view.as_mut().filter(|_| who.viewer) {
+                view.at.z -= sinks;
+            }
+        }
+        self.moment.things.iter_mut().zip(along).for_each(|(it, along)| it.place.at.z -= along);
+    }
+
+    /// Puts everybody whom a vehicle carries on it.
+    fn mount(&mut self) {
+        self.built.resize_with(self.plan.cast().len(), || None);
+        for (who, mount) in &self.mounts {
+            let Some((index, about)) = self.plan.cast().enumerate().find(|(_, it)| it.name == *who) else { continue };
+            let person = &mut self.moment.people[index];
+            if person.body.is_empty() {
+                continue;
+            }
+            build(&mut self.built[index], about, &self.people);
+            let Some(built) = &self.built[index] else { continue };
+            if about.viewer && self.alone {
+                (person.present, person.head) = (true, self.whole);
+            }
+            let human = &built.human;
+            let before = built.pose(&person.body);
+            let stood = human.place(&before);
+            let (mut pose, mut posed) = (before.clone(), stood.clone());
+            let lift = self.bodies[index].as_ref().map_or(0.0, Body::lift);
+            heaven_anim::mount::mount(human, &mut pose, &mut posed, mount, lift);
+            built.put(&pose, &before, &mut person.body);
+            person.busy = [1.0; 2];
+            // What is at a foot goes with that foot, and what is in a hand with that hand.
+            let ends = [human.arm, human.leg].concat();
+            for (thing, _) in self.moment.things.iter_mut().zip(&self.holds).filter(|(thing, by)| thing.visible && by.as_ref() == Some(who)) {
+                let far = |bone: u16| stood.bone(bone).at.distance_squared(thing.place.at);
+                let Some(bone) = ends.iter().map(|it| it.end).min_by(|a, b| far(*a).total_cmp(&far(*b))) else { continue };
+                thing.place = thing.place.against(stood.bone(bone)).within(posed.bone(bone));
+            }
+        }
+    }
+
+    /// Puts the hands of the one who looks round what he lifts. On foot he has no staged body, so then he stands under his own eyes.
+    fn carries(&mut self) {
+        let Some(carry) = &self.carry else { return };
+        let Some((index, about)) = self.plan.cast().enumerate().find(|(_, it)| it.viewer) else { return };
+        let person = &mut self.moment.people[index];
+        if person.body.is_empty() {
+            return;
+        }
+        self.built.resize_with(self.plan.cast().len(), || None);
+        build(&mut self.built[index], about, &self.people);
+        let Some(built) = &self.built[index] else { return };
+        (person.present, person.head) = (true, self.whole);
+        let human = &built.human;
+        let before = built.pose(&person.body);
+        let (mut pose, mut posed) = (before.clone(), human.place(&before));
+        if let Some(stays) = carry.staged {
+            let head = posed.bone(human.head());
+            let turn = human.turned(&posed, human.head());
+            let eyes = heaven_anim::Place::new(head.at + turn * heaven_anim::mount::EYES, turn);
+            let mut moved = brought(eyes, carry.eyes, (!stays).then_some(carry.feet.turn));
+            // A body at rest faces the other way than a view does.
+            let round = Quat::from_rotation_z(std::f32::consts::PI);
+            let (view, looks) = (heaven_anim::Place::new(eyes.at, eyes.turn * round), carry.looks * round);
+            if !stays {
+                let low = human.arm.iter().map(|it| eyes.at.z - posed.bone(it.end).at.z).fold(f32::INFINITY, f32::min);
+                moved = follows(moved, carry.eyes, looks, low);
+            }
+            person.body[0] = person.body[0].within(&moved);
+            person.busy = [1.0; 2];
+            for (thing, _) in self.moment.things.iter_mut().zip(&self.holds).filter(|(_, by)| by.as_ref() == Some(&about.name)) {
+                let lips = at_lips(thing.place, view, carry.eyes, looks);
+                thing.place = lips.unwrap_or(heaven_anim::Place { scale: thing.place.scale, ..thing.place.within(&moved) });
+            }
+            for (lamp, _) in self.moment.lamps.iter_mut().zip(&self.shines).filter(|(_, by)| by.0.as_ref() == Some(&about.name)) {
+                lamp.place = lamp.place.within(&moved);
+            }
+            return;
+        }
+        let rides = self.mounts.iter().any(|it| it.0 == about.name);
+        if !rides {
+            let lift = self.bodies[index].as_ref().map_or(0.0, Body::lift);
+            heaven_anim::mount::mount(human, &mut pose, &mut posed, &standing(human, carry.feet, carry.eyes, carry.looks), lift);
+        }
+        hold(human, &mut pose, &mut posed, &carry.hands, carry.feet.turn, !rides);
+        built.put(&pose, &before, &mut person.body);
+        person.busy = [1.0; 2];
+    }
+
+    /// Whether the one who looks has something on that goes with this state of a switch, as things stand now.
+    pub fn viewer_has(&self, switch: &str, state: &str) -> bool {
+        let body = self.plan.cast().position(|it| it.viewer).and_then(|it| self.bodies[it].as_ref());
+        body.is_some_and(|body| {
+            let now = self.viewer_wears(switch).or_else(|| body.person.switches.get(switch).cloned());
+            now.as_deref() == Some(state) && body.person.worn.iter().any(|it| it.when.iter().any(|it| it.0 == switch && it.1 == state))
+        })
+    }
+
+    /// Lays the parts of a vehicle that glide on the snow that one sees, and whoever stands on them goes along. Call it after `mounts` is set.
+    pub fn glide<'a>(&mut self, parts: impl Iterator<Item = (&'a str, &'a mut Affine3A)>) {
+        let Some(snow) = self.snow.iter().find(|it| it.place == if self.was.is_empty() { self.plan.place_at(0.0) } else { &self.was }) else { return };
+        let mut lain = Vec::new();
+        for (mesh, place) in parts.filter(|it| snow.is_runner(it.0)) {
+            let (scale, turn, at) = place.to_scale_rotation_translation();
+            let was = heaven_anim::Place { at, turn, scale };
+            if let Some(lies) = snow.lay(mesh, was) {
+                *place = lies.matrix();
+                lain.push((was, lies));
+            }
+        }
+        for (_, mount) in &mut self.mounts {
+            let soles = mount.soles.map(|sole| {
+                let far = |it: &(heaven_anim::Place, heaven_anim::Place)| it.0.at.distance(sole.at);
+                let runner = lain.iter().filter(|it| far(it) < 0.2).min_by(|a, b| far(a).total_cmp(&far(b)));
+                runner.map_or(sole, |(was, lies)| sole.against(was).within(lies))
+            });
+            // Her knees take the bumps, so her hips and her eyes stay calm.
+            mount.soles = soles;
+        }
+    }
+
+    /// Lays every runner of the staging on the snow. Whoever stands on them goes along, and her knees take what differs between both.
+    fn rest(&mut self) {
+        let Some(snow) = self.snow.iter().find(|it| it.place == self.was) else { return };
+        let meshes: Vec<bool> = self.plan.things().map(|it| snow.is_runner(it.1)).collect();
+        if !meshes.contains(&true) {
+            return;
+        }
+        let names: Vec<&str> = self.plan.things().map(|it| it.1).collect();
+        let shown = |things: &[crate::plan::Thing], it: usize| meshes[it] && things[it].visible;
+        let mut trod = vec![false; names.len()];
+        self.built.resize_with(self.plan.cast().len(), || None);
+        for (index, about) in self.plan.cast().enumerate() {
+            let person = &mut self.moment.people[index];
+            if person.body.is_empty() || !person.present {
+                continue;
+            }
+            build(&mut self.built[index], about, &self.people);
+            let Some(built) = &self.built[index] else { continue };
+            let human = &built.human;
+            let before = built.pose(&person.body);
+            let mut posed = human.place(&before);
+            let held = |it: usize| self.holds[it].as_ref() == Some(&about.name);
+            let mut feet: [Option<(usize, heaven_anim::Place)>; 2] = [None; 2];
+            for it in 0..names.len() {
+                if !shown(&self.moment.things, it) || trod[it] || !(held(it) || self.holds[it].is_none()) {
+                    continue;
+                }
+                let place = self.moment.things[it].place;
+                // Her ankle is right over the middle of a runner that she stands on. The one in her hand is none, and neither is one beside her.
+                let side = (0..2).find(|side| {
+                    let ankle: Vec3 = heaven_anim::Place::new(posed.bone(human.leg[*side].end).at, Quat::IDENTITY).against(&place).at;
+                    ankle.truncate().length() < 0.1 && (0.0..0.25).contains(&ankle.z)
+                });
+                if let (Some(side), Some(lies)) = (side, snow.lay(names[it], place)) {
+                    (feet[side], trod[it]) = (Some((it, lies)), true);
+                }
+            }
+            if feet.iter().all(Option::is_none) {
+                continue;
+            }
+            let goals = [0, 1].map(|side| {
+                let (it, lies) = feet[side]?;
+                Some(posed.bone(human.leg[side].end).against(&self.moment.things[it].place).within(&lies))
+            });
+            // Her body goes up or down with the lower one of both, and a foot without a runner stays. While a ride carries her, her knees take it all.
+            let rides = self.mounts.iter().find(|it| it.0 == about.name).map_or(0.0, |it| it.1.much);
+            let up = [0, 1]
+                .map(|side| goals[side].map_or(0.0, |it: heaven_anim::Place| it.at.z - posed.bone(human.leg[side].end).at.z))
+                .into_iter()
+                .fold(f32::INFINITY, f32::min)
+                * (1.0 - rides);
+            person.body[0].at.z += up;
+            for it in (0..names.len()).filter(|it| held(*it)) {
+                self.moment.things[it].place.at.z += up;
+            }
+            if let Some(view) = self.moment.view.as_mut().filter(|_| about.viewer) {
+                view.at.z += up;
+            }
+            let raised = built.pose(&person.body);
+            let mut pose = raised.clone();
+            pose.place(&human.skeleton, &mut posed);
+            for side in [0, 1] {
+                let goal = goals[side].unwrap_or_else(|| {
+                    let foot = *posed.bone(human.leg[side].end);
+                    heaven_anim::Place { at: foot.at - Vec3::Z * up, ..foot }
+                });
+                human.leg[side].reach(&human.skeleton, &mut pose, &mut posed, goal.at, goal.turn);
+            }
+            built.put(&pose, &raised, &mut person.body);
+            for (it, lies) in feet.into_iter().flatten() {
+                self.moment.things[it].place = lies;
+            }
+        }
+        for it in 0..names.len() {
+            let lies = (shown(&self.moment.things, it) && !trod[it]).then_some(self.moment.things[it].place).and_then(|place| snow.lay(names[it], place));
+            self.moment.things[it].place = lies.unwrap_or(self.moment.things[it].place);
+        }
+    }
+
+    /// The light at a second of the strip, after the beats that somebody came through.
+    pub fn mood(&self, way: &[usize], second: f64) -> Mood {
+        let (way, inside) = route(&self.plan, way, second);
+        self.moods.at(&way, inside)
+    }
+
+    /// The hour and the weather at a second of the strip, after the beats that somebody came through.
+    fn climate(&mut self, way: &[usize], second: f64) -> Climate {
+        if self.reel.is_empty() {
+            return Climate::default();
+        }
+        let (way, inside) = route(&self.plan, way, second);
+        self.reel.at(&way, inside, self.passed)
+    }
+
+    /// Takes over places that changed on disk.
+    pub fn refresh(&mut self, gpu: &mut Gpu, renderer: &mut Renderer, library: &mut Library) -> Result<()> {
+        if let Some((reel, moods)) = if live::is_on() { self.sky.take() } else { self.sky.now()? } {
+            (self.reel, self.moods) = (reel, moods);
+            if self.shelters.is_empty() {
+                let data = library.root().join("BuildData");
+                let maps = std::iter::once(self.plan.place_at(0.0)).chain(self.next.iter().map(|it| it.name.as_str()));
+                self.shelters = sheltered(&self.reel, &library.store, &library.own, &Atlas::open(&data)?, &data, maps);
+            }
+            self.round += 1;
+        }
+        if (if live::is_on() { self.grips.take() } else { self.grips.now()? }).is_some() {
+            let data = library.root().join("BuildData");
+            let took = self.plan.equip(&Cast::new(library.store.clone(), &data), &data);
+            self.fails = took.as_ref().err().map(|why| format!("{why:#}"));
+            if !live::is_on() {
+                took?;
+            }
+        }
+        let name = self.plan.place_at(0.0).to_owned();
+        for (name, place) in std::iter::once((&name, &mut self.place)).chain(self.next.iter_mut().map(|it| (&it.name, &mut it.place))) {
+            // What gives way can have other numbers now.
+            if place.refresh(gpu, renderer, library)? {
+                self.prints.iter_mut().filter(|it| it.place == *name).for_each(|it| it.find(|names| place.numbers(names)));
+            }
+        }
+        Ok(())
+    }
+
+    /// What is wrong with the files of its places as they lie on the disk now.
+    pub fn wrong(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.place)
+            .chain(self.next.iter().map(|it| &it.place))
+            .filter_map(Place::wrong)
+            .chain(&self.sky.wrong)
+            .chain(&self.grips.wrong)
+            .chain(&self.fails)
+    }
+
+    /// What the steps of the one whose eyes the camera is sound like in what she has on.
+    pub fn steps(&self) -> Option<&str> {
+        let index = self.plan.cast().position(|it| it.viewer)?;
+        let closet = &self.closets[index];
+        closet.steps.get(&closet.on)?.as_deref()
+    }
+
+    /// How the one whose eyes the camera is wears something, such as `down` for `visor`.
+    pub fn viewer_wears(&self, switch: &str) -> Option<String> {
+        let who = self.plan.cast().find(|it| it.viewer)?;
+        self.wore.iter().find(|it| it.0 == who.name && it.1 == switch).map(|it| it.2.clone())
+    }
+
+    /// How much open sky there is over a point, from 0 in a room to 1.
+    pub fn open_above(&self, at: Vec3) -> f32 {
+        let next = self.next.iter().position(|it| it.name == self.was);
+        let Some(Some((ground, shelter))) = self.shelters.get(next.map_or(0, |it| it + 1)) else { return 1.0 };
+        ground.solids.fetch(at, 9.0);
+        if shelter.is_indoors(&ground.solids, at) { 0.0 } else { 1.0 }
+    }
+
+    /// How much of a wind gets to a point past the walls that stand before it, from 0.2 to 1.
+    pub fn lee(&self, at: Vec3, wind: Vec3) -> f32 {
+        let next = self.next.iter().position(|it| it.name == self.was);
+        let Some(Some((ground, _))) = self.shelters.get(next.map_or(0, |it| it + 1)) else { return 1.0 };
+        ground.solids.fetch(at, 14.0);
+        Shelter::lee(&ground.solids, at, wind)
+    }
+
+    /// Between the eyes of everybody whose face can be seen in the last frame.
+    pub fn faces(&self) -> impl Iterator<Item = Vec3> {
+        self.bodies.iter().zip(&self.moment.people).filter(|(_, person)| person.present && person.head).filter_map(|(body, _)| body.as_ref()?.eyes())
+    }
+
+    /// Where everybody and everything of the last picture was.
+    pub fn around(&self) -> Around {
+        let shown = self.moment.people.iter().zip(self.plan.cast()).filter(|(it, who)| it.present && !who.viewer && !it.body.is_empty());
+        let next = self.next.iter().position(|it| it.name == self.was);
+        let things = self.plan.things().zip(&self.moment.things).enumerate().filter(|(_, (_, it))| it.visible);
+        Around {
+            people: shown.map(|(it, who)| (who.name.clone(), it.body[0].at)).collect(),
+            things: things
+                .flat_map(|(index, ((name, ..), it))| {
+                    let actor = next.map_or(&self.props[index].actor, |it| &self.next[it].actors[index]);
+                    let actor = Some(actor.clone()).filter(|it| !it.is_empty() && it != name);
+                    let place = it.place.matrix();
+                    [Some(name.to_owned()), actor].into_iter().flatten().map(move |name| (name, place))
+                })
+                .collect(),
+            works: self.works(),
+        }
+    }
+
+    fn works(&self) -> Option<Vec3> {
+        let carry = self.carry.as_ref().filter(|it| it.staged.is_some())?;
+        let viewer = self.plan.cast().find(|it| it.viewer)?;
+        let held = self.moment.things.iter().zip(&self.holds).filter(|(it, by)| it.visible && by.as_ref() == Some(&viewer.name));
+        let before = held.map(|(it, _)| it.place.at).filter(|at| (crate::before::HANDS..1.0).contains(&at.distance(carry.eyes)) && at.z < carry.eyes.z);
+        before.min_by(|a, b| a.distance(carry.eyes).total_cmp(&b.distance(carry.eyes)))
+    }
+
+    pub fn moment(&self) -> &Moment {
+        &self.moment
+    }
+}
+
+/// How much of the sinking a thing takes over that is so many metres from the middle of a hand: all of it in that hand, and nothing out of reach.
+fn goes_along(near: f32) -> f32 {
+    let share = ((0.25 - near) / (0.25 - 0.1)).clamp(0.0, 1.0);
+    share * share * (3.0 - 2.0 * share)
+}
+
+/// The number in a picture of a thing that the scene brings along.
+pub(crate) fn number(thing: usize) -> u64 {
+    (1 << 40) + thing as u64
+}
+
+/// How one of the cast is built, for whoever has to move her limbs. It is worked out once.
+fn build(built: &mut Option<Built>, about: &Who, people: &Cast) {
+    if built.is_none() {
+        *built = Built::of(about, people).map_err(|why| trail::lost(format!("nothing can carry {}: {why:#}", about.name))).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_at_a_hand_sinks_with_it() {
+        assert_eq!([0.0, 0.08, 0.25, 2.0].map(goes_along), [1.0, 1.0, 0.0, 0.0]);
+        assert!((goes_along(0.175) - 0.5).abs() < 1e-6, "and nothing jumps when a hand comes for it");
+    }
+
+    #[test]
+    fn somebody_changes_clothes_and_comes_back_in_the_first_ones() {
+        let shoes = |name: &str, sound: &str| (name.to_owned(), Some(sound.to_owned()));
+        let mut closet = Closet {
+            first: "House".into(),
+            on: "House".into(),
+            others: BTreeMap::from([("Street Hat".into(), None)]),
+            steps: BTreeMap::from([shoes("House", "Sock"), shoes("Street Hat", "Boot")]),
+        };
+        let mut body = None;
+        let mut heard = |outfit| {
+            closet.change(&mut body, outfit);
+            closet.steps[&closet.on].clone().unwrap()
+        };
+        assert_eq!(heard(None), "Sock");
+        assert_eq!(heard(Some("Street Hat")), "Boot");
+        assert_eq!(heard(Some("Nobody made this")), "Boot", "she keeps on what she has");
+        // Another answer brings the story to where she did not change.
+        assert_eq!(heard(None), "Sock");
+    }
+
+    /// A room of four walls and a ceiling, with the sky beside it.
+    #[test]
+    fn no_calm_snow_falls_in_a_room() {
+        let folder = std::env::temp_dir().join(format!("heaven-stage-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("Places")).unwrap();
+        let walls = r#"{"at": [2, 0, 1], "size": [0.2, 4, 3]}, {"at": [-2, 0, 1], "size": [0.2, 4, 3]}, {"at": [0, 2, 1], "size": [4, 0.2, 3]}, {"at": [0, -2, 1], "size": [4, 0.2, 3]}"#;
+        std::fs::write(folder.join("Places/Hut.json"), format!(r#"{{"boxes": [{walls}, {{"at": [0, 0, 2.6], "size": [5, 5, 0.2]}}]}}"#)).unwrap();
+        std::fs::write(folder.join("Air.json"), r#"{"weathers": {"rain": {}, "snow": {"rain": 0, "wind": 0}}}"#).unwrap();
+        let (store, atlas, sorts) = (Store::new(&folder), Atlas::open(&folder).unwrap(), Sorts::open(&folder).unwrap());
+        let made = |climate: serde_json::Value| {
+            let reel = Reel::new(sorts.clone(), climate::asked(&serde_json::json!({ "climate": climate })).unwrap()).unwrap();
+            sheltered(&reel, &store, &folder, &atlas, &folder, ["Hut", "Nowhere"].into_iter())
+        };
+        let shelters = made(serde_json::json!({"weather": "snow"}));
+        let nothing = made(serde_json::Value::Null);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(nothing.is_empty(), "nobody asks for weather");
+        let (ground, shelter) = shelters[0].as_ref().unwrap();
+        ground.solids.fetch(Vec3::ZERO, 9.0);
+        assert!(shelter.is_indoors(&ground.solids, Vec3::Z * 1.4));
+        assert!(!shelter.is_indoors(&ground.solids, Vec3::new(20.0, 0.0, 1.4)));
+        assert!(shelters[1].is_none(), "a place that does not open leaves the others alone");
+    }
+}
