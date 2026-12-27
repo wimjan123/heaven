@@ -144,7 +144,7 @@ impl Watched {
             "clock": window.second, "focus": window.focus, "grabbed": window.grabbed, "ms": window.ms,
             "scene": name, "second": second, "cue": moment.map(|it| &it.at), "past": moment.map_or(0, |it| it.past.len()),
             "over": game.play.is_over(), "directed": game.is_directed(plan), "still": game.stands_still(), "speed": game.speed,
-            "page": page, "says": game.says(plan), "prompt": game.prompt(), "offers": offers.collect::<Vec<_>>(),
+            "page": page, "notice": game.menu.notice(), "says": game.says(plan), "prompt": game.prompt(), "offers": offers.collect::<Vec<_>>(),
             "dark": plan.dark(second), "titles": plan.titles(second).count(), "stuck": game.stuck, "wrong": table.wrong,
             "waits": moment.is_some_and(|it| game.staging.waits.contains_key(&it.at)),
             "goal": goal.map(|(at, within, faces)| json!({"at": list(at), "within": within, "faces": faces.map(list)})),

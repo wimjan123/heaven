@@ -28,8 +28,15 @@ pub(crate) const REACHES: f32 = 0.6;
 /// Where the player has to be: near somebody, or on a spot of the place.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reach {
-    Near { who: String, within: f32 },
-    At(String),
+    Near {
+        who: String,
+        within: f32,
+    },
+    /// `within` is how near the middle of the spot he has to come. None is on the spot itself, as large as the place has it.
+    At {
+        spot: String,
+        within: Option<f32>,
+    },
 }
 
 /// What begins a scene in the world.
@@ -110,6 +117,17 @@ struct File {
     player: Value,
 }
 
+/// Whether a vehicle has something for him to do in a cue with this under `vehicle`: he drives it, takes steps with it, looks at something
+/// from it, or brings it to where the cue goes on. One that only stands there or carries him leaves his hands free.
+fn is_busy(asks: &Value) -> bool {
+    let has = |name: &str| match &asks[name] {
+        Value::Null | Value::Bool(false) => false,
+        Value::Array(all) => !all.is_empty(),
+        _ => true,
+    };
+    ["drives", "does", "looks_at", "goes_on"].into_iter().any(has)
+}
+
 fn number(from: &Value, otherwise: f32) -> f32 {
     from.as_f64().map_or(otherwise, |it| it as f32)
 }
@@ -146,6 +164,11 @@ fn aims(from: &Value, scene: &Scene) -> Result<BTreeMap<String, Aim>> {
 }
 
 impl Staging {
+    /// Whether his hands are free for this cue. What a vehicle asks of him in the same one has a prompt of its own.
+    pub fn frees_hands(&self, cue: &str) -> bool {
+        self.vehicles.get(cue).is_none_or(|it| !is_busy(&it.0))
+    }
+
     /// `root` is the checkout. A scene without a staging has nothing to say.
     pub fn open(root: &Path, scene: &Scene, atlas: &Atlas) -> Result<Self> {
         let own = |name: &str| crate::scene::file(root, &scene.name).with_file_name(name);
@@ -188,8 +211,11 @@ impl Staging {
             .iter()
             .filter_map(|(name, cue)| {
                 let it = cue.get("waits")?;
-                let reach =
-                    it["at"].as_str().map_or_else(|| Reach::Near { who: text(&it["near"]), within: number(&it["within"], CUE) }, |at| Reach::At(at.into()));
+                let within = it["within"].as_f64().map(|it| it as f32);
+                let reach = it["at"].as_str().map_or_else(
+                    || Reach::Near { who: text(&it["near"]), within: within.unwrap_or(CUE) },
+                    |at| Reach::At { spot: at.into(), within: within.filter(|it| *it > 0.0) },
+                );
                 Some((name.clone(), (reach, number(&it["most"], 0.0))))
             })
             .collect();
