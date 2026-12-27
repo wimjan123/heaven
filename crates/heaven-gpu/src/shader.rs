@@ -6,14 +6,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{CStr, CString, c_char, c_int, c_void},
     hash::{DefaultHasher, Hasher},
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, LazyLock, Mutex, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Sender},
     },
     time::{Duration, Instant},
 };
@@ -699,6 +697,7 @@ fn sealed(folder: &Path, file: &str, entry: &str, defines: &[(String, String)]) 
 const COMPILED: &str = "compiled";
 
 /// Hash of one module file and everything it transitively imports under `defines`.
+#[cfg(slang_lib)]
 fn module_hash(dirs: &[PathBuf], file: &str, defines: &[(String, String)]) -> Result<u64> {
     let mut files = BTreeSet::new();
     gather(dirs, file, defines, &mut files)?;
@@ -729,6 +728,7 @@ fn kept(dirs: &[PathBuf], file: &str, entry: &str, defines: &[(String, String)])
 }
 
 /// Per-search-path, per-defines folder holding precompiled `.slang-module` files for fast incremental reloads.
+#[cfg(slang_lib)]
 fn mod_cache_dir(dirs: &[PathBuf], defines: &[(String, String)]) -> PathBuf {
     let mut hash = DefaultHasher::new();
     for folder in dirs {
@@ -746,9 +746,11 @@ fn mod_cache_dir(dirs: &[PathBuf], defines: &[(String, String)]) -> PathBuf {
     home().join("shaders").join(format!("mods-{VERSION}")).join(format!("{:016x}", hash.finish()))
 }
 
+#[cfg(slang_lib)]
 static MOD_SYNC: Mutex<()> = Mutex::new(());
 
 /// Remove any cached `.slang-module` whose transitive input hash changed, and return the current hashes.
+#[cfg(slang_lib)]
 fn sync_modules(dirs: &[PathBuf], defines: &[(String, String)], mod_dir: &Path) -> BTreeMap<String, u64> {
     let _guard = MOD_SYNC.lock().unwrap();
     let _ = std::fs::create_dir_all(mod_dir.join("looks"));
@@ -790,6 +792,14 @@ fn sync_modules(dirs: &[PathBuf], defines: &[(String, String)], mod_dir: &Path) 
 
 #[cfg(slang_lib)]
 mod inproc {
+    use std::{
+        ffi::{CStr, CString, c_char, c_int, c_void},
+        sync::{
+            LazyLock,
+            mpsc::{self, Sender},
+        },
+    };
+
     use super::*;
 
     unsafe extern "C" {

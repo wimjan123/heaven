@@ -53,11 +53,15 @@ fn has_vulkan_headers_linux() -> Option<PathBuf> {
     None
 }
 
-fn watch_path(watched: &mut BTreeSet<PathBuf>, path: &Path) {
-    let target = if path.exists() { Some(path.to_path_buf()) } else { path.ancestors().skip(1).find(|ancestor| ancestor.exists()).map(Path::to_path_buf) };
-    if let Some(target) = target
-        && watched.insert(target.clone())
-    {
+fn watch_path(watched: &mut BTreeSet<PathBuf>, sdk_root: &Path, path: &Path) {
+    // Only walk up to an existing ancestor within `sdk_root`. Walking above `sdk_root` can land on
+    // `~/.cache` or `/`, causing Cargo to recursively hash huge or virtual directory trees.
+    let target = if path.exists() {
+        path.to_path_buf()
+    } else {
+        path.ancestors().skip(1).take_while(|ancestor| ancestor.starts_with(sdk_root)).find(|ancestor| ancestor.exists()).unwrap_or(sdk_root).to_path_buf()
+    };
+    if watched.insert(target.clone()) {
         println!("cargo:rerun-if-changed={}", target.display());
     }
 }
@@ -76,7 +80,7 @@ fn main() {
     let mut watched = BTreeSet::new();
 
     let slang_inc = sdk_root.join(format!("slang-{SLANG_VERSION}/include"));
-    watch_path(&mut watched, &slang_inc.join("slang.h"));
+    watch_path(&mut watched, &sdk_root, &slang_inc.join("slang.h"));
     if system == "linux" && slang_inc.join("slang.h").exists() {
         cc::Build::new().cpp(true).std("c++17").file("src/slang.cpp").include(&slang_inc).warnings(false).compile("heaven_slang");
         println!("cargo:rustc-link-lib=dl");
@@ -93,8 +97,8 @@ fn main() {
         "windows" => "nvsdk_ngx_s.lib",
         _ => return,
     };
-    watch_path(&mut watched, &dlss.join("include"));
-    watch_path(&mut watched, &dlss.join("lib").join(library));
+    watch_path(&mut watched, &sdk_root, &dlss.join("include"));
+    watch_path(&mut watched, &sdk_root, &dlss.join("lib").join(library));
     if !dlss.join("lib").join(library).exists() {
         return;
     }
