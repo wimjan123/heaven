@@ -20,7 +20,7 @@ use heaven_game::{
     keys::Does,
     menu::{Can, Leaf, Menu},
     pad::{self, Pad},
-    saves::{self, Kept, Lies, Shelf, Slot, Wrong},
+    saves::{Kept, Lies, Shelf, Slot, Wrong},
     scene,
     settings::{self, Looks, Picture, Settings, Smooth},
     sound::{self, Order, Score, Speaker},
@@ -150,8 +150,8 @@ enum Goes {
 /// The table is with another thread, which opens something.
 struct Aside {
     work: JoinHandle<(Table, Result<Went>)>,
-    /// How long the game that opens was played already, and when it was new. None when the next scene comes by itself.
-    played: Option<(f64, u64)>,
+    /// How long the game that opens was played already. None when the next scene comes by itself.
+    played: Option<f64>,
     waits: Waits,
     /// Keys and buttons that went down or up meanwhile.
     keys: Vec<(String, bool)>,
@@ -408,13 +408,13 @@ impl Playing {
         let second = self.clock.second();
         let (played, says) = match &goes {
             Goes::On(_) => (None, "Getting the next part ready"),
-            Goes::Opens(None) => (Some((0.0, saves::stamp())), "Getting a new game ready"),
-            Goes::Opens(Some(_)) => (Some((0.0, 0)), "Opening your game"),
+            Goes::Opens(None) => (Some(0.0), "Getting a new game ready"),
+            Goes::Opens(Some(_)) => (Some(0.0), "Opening your game"),
         };
         let first = self.table.game.about.first.clone();
         let (kept, played) = match goes {
             Goes::Opens(Some(slot)) => match self.table.game.menu.shelf.look(slot) {
-                Lies::Game(kept) => (Some(Ok(kept.clone())), Some((kept.played, kept.began))),
+                Lies::Game(kept) => (Some(Ok(kept.clone())), Some(kept.played)),
                 Lies::Wrong(wrong) => (Some(Err(anyhow::anyhow!(wrong.says()))), played),
                 Lies::Nothing => (Some(Err(anyhow::anyhow!("There is nothing here."))), played),
             },
@@ -460,9 +460,9 @@ impl Playing {
                 self.table.game.menu.goes_on();
                 self.speaker.change(self.table.score.clone());
             }
-            (Some((played, began)), Went::On) => {
+            (Some(played), Went::On) => {
                 self.speaker.change(self.table.score.clone());
-                self.table.game.menu.begins(played, began);
+                self.table.game.menu.begins(played);
             }
             // The page says why, and nothing changes.
             (Some(_), Went::Stays(why)) => {

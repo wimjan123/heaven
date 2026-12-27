@@ -15,7 +15,11 @@ use heaven_asset::Photo;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{settings, story::Story};
+use crate::{
+    facts::{HESITATED, TOOK},
+    settings,
+    story::Story,
+};
 
 /// How a game is written down now. Raise it when an older one has to be read in another way, and do that in [`read`].
 pub const VERSION: u64 = 1;
@@ -86,8 +90,6 @@ pub struct Kept {
     /// Seconds that he played, and the second since 1970 at which he kept it.
     pub played: f64,
     pub at: u64,
-    /// The [`stamp`] at which this game was new, which tells it from every other one. 0 when it was kept before this was.
-    pub began: u64,
     /// The name of the picture beside it.
     pub picture: String,
     /// The scene that was on with a strip of its own. Empty while he walked.
@@ -96,9 +98,18 @@ pub struct Kept {
 }
 
 impl Kept {
-    /// Whether the scene was over. Such a game only begins it again.
-    fn is_over(&self) -> bool {
-        self.saved.story.now.is_none()
+    /// Whether this one is the same story inside the scene that is over in `later`. That one would only begin the scene again.
+    fn is_inside(&self, later: &Self) -> bool {
+        let (story, after) = (&self.saved.story, &later.saved.story);
+        // What only counts within a scene is forgotten at its end.
+        let lasts = |tag: &&str| *tag != HESITATED && !tag.starts_with(TOOK);
+        story.now.is_some()
+            && after.now.is_none()
+            && self.scene == later.scene
+            && self.played <= later.played
+            && story.finished.is_subset(&after.finished)
+            && after.finished.difference(&story.finished).all(|it| *it == later.scene)
+            && story.facts.iter().filter(lasts).all(|tag| after.facts.iter().any(|it| it == tag))
     }
 }
 
@@ -177,10 +188,11 @@ fn turn(folder: &Path) -> Slot {
     Slot::autos().min_by_key(old).unwrap_or(Slot::Auto(1))
 }
 
-/// Whether something in the folder brings him back into the scene that is over in this game.
-fn has_better(folder: &Path, than: &Kept) -> bool {
-    let better = |it: &Kept| (it.began, &it.scene) == (than.began, &than.scene) && !it.is_over();
-    than.is_over() && Slot::autos().chain((1..=SLOTS).map(Slot::Own)).any(|slot| matches!(look(folder, slot), Lies::Game(kept) if better(&kept)))
+/// The game that somebody played last, when it can be opened. The one that kept itself counts first when two are as old.
+fn newest(folder: &Path) -> Option<Kept> {
+    let own = (1..=SLOTS).rev().map(Slot::Own);
+    let games = own.chain(Slot::autos()).filter_map(|it| if let Lies::Game(kept) = look(folder, it) { Some(kept) } else { None });
+    games.max_by(|a, b| a.at.cmp(&b.at).then(a.played.total_cmp(&b.played)))
 }
 
 /// Everything that is kept on this computer.
@@ -210,9 +222,7 @@ impl Shelf {
 
     /// The game that somebody played last, when it can be opened. The one that kept itself counts first when two are as old.
     pub fn newest(&self) -> Option<Kept> {
-        let own = (1..=SLOTS).rev().map(Slot::Own);
-        let games = own.chain(Slot::autos()).filter_map(|it| if let Lies::Game(kept) = self.look(it) { Some(kept) } else { None });
-        games.max_by(|a, b| a.at.cmp(&b.at).then(a.played.total_cmp(&b.played)))
+        newest(&self.folder)
     }
 
     /// The picture of a game, or none when it is gone or damaged.
@@ -228,11 +238,12 @@ impl Shelf {
 
     /// Writes a game down. The picture goes first under a name of its own, and only then the file that names it. So at every
     /// moment there is a whole game with its own picture.
-    /// Without a slot it is one of those that the game keeps by itself, and then none from after the end takes the place of a better one.
+    /// Without a slot it is one of those that the game keeps by itself, and then one from after the end is not
+    /// written while the next start opens the same story inside that scene.
     fn write(folder: &Path, slot: Option<Slot>, mut kept: Kept, picture: Option<Photo>) -> Result<()> {
         fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;
         let _alone = alone(folder);
-        if slot.is_none() && has_better(folder, &kept) {
+        if slot.is_none() && newest(folder).is_some_and(|it| it.is_inside(&kept)) {
             return Ok(());
         }
         let name = slot.unwrap_or_else(|| turn(folder)).name();

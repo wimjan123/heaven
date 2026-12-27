@@ -494,7 +494,6 @@ impl Table {
             place: spaced(self.scene()),
             played: self.game.menu.played,
             at: saves::now(),
-            began: self.game.menu.began,
             scene: self.scene().into(),
             saved: self.game.save(),
             ..Kept::default()

@@ -226,8 +226,6 @@ pub struct Menu {
     pub played: f64,
     pub since: f64,
     loose: f64,
-    /// When this game was new, as in [`Kept::began`].
-    pub began: u64,
     disk: Disk,
     /// The program just began with the game that he played last, and this says which one. None once he plays.
     comes: Option<(String, String)>,
@@ -360,7 +358,6 @@ impl Menu {
             played: 0.0,
             since: 0.0,
             loose: 0.0,
-            began: saves::stamp(),
             disk: Disk::Opened,
             comes: None,
             stopped: None,
@@ -443,11 +440,11 @@ impl Menu {
         }
     }
 
-    /// He plays another game from here on, which has [`Kept::played`] and [`Kept::began`].
-    pub fn begins(&mut self, played: f64, began: u64) {
+    /// He plays another game from here on, which has [`Kept::played`].
+    pub fn begins(&mut self, played: f64) {
         // What still goes wrong is about the game that he leaves.
         self.listens();
-        (self.played, self.began, self.since, self.loose) = (played, began, 0.0, 0.0);
+        (self.played, self.since, self.loose) = (played, 0.0, 0.0);
         (self.disk, self.stopped) = (Disk::Opened, None);
         self.shut();
     }
@@ -577,7 +574,7 @@ impl Menu {
 
     /// He comes back to this game, which waits behind the first page until he goes on.
     pub fn welcomes(&mut self, kept: &Kept) {
-        self.begins(kept.played, kept.began);
+        self.begins(kept.played);
         self.show(Leaf::Pause);
         self.comes = Some((kept.place.clone(), about(kept).replace("   ", ". ")));
     }
