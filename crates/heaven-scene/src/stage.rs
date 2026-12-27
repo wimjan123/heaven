@@ -27,6 +27,7 @@ use crate::{
     owned::Uses,
     place::{PANEL, Place},
     plan::{Moment, OUTFIT, Plan, Who, reach::Built},
+    cushions::Cushions,
     prints::{Brought, Gives, Prints},
     shelter::Shelter,
     snow::{Snow, shape},
@@ -206,6 +207,8 @@ pub struct Stage {
     prints: Vec<Prints>,
     /// The same ground for runners.
     snow: Vec<Snow>,
+    /// What gives way under whoever sits on it.
+    cushions: Cushions,
 }
 
 /// Where everybody and everything of a scene is, for a player who walks in it.
@@ -373,6 +376,10 @@ impl Stage {
             prints.push(trod);
             snow.push(Snow::new(&root.join("BuildData"), &gives, ground)?);
         }
+        let built: Vec<_> = plan.cast().map(|who| Built::of(who, &people).ok()).collect();
+        let built: Vec<_> = built.iter().map(Option::as_ref).collect();
+        let mut cushions = Cushions::open(&root.join("BuildData"), &plan, &built, |mesh| crate::ground::triangles(&store, mesh))?;
+        cushions.find(|thing| props[thing].thing.is_some().then(|| number(thing)), |names| place.numbers(names));
         Ok(Self {
             plan,
             place,
@@ -410,6 +417,7 @@ impl Stage {
             shines,
             prints,
             snow,
+            cushions,
         })
     }
 
@@ -575,6 +583,7 @@ impl Stage {
             way.extend(self.plan.beat_at(second).filter(|it| !way.contains(it)));
             frame.soft.extend(prints.lay(&way, self.plan.behind(second), second, frame.camera.eye));
         }
+        frame.soft.extend(self.cushions.lay(second, &self.moment));
     }
 
     /// Whoever stands in soft ground sinks, with what she holds. What the staging moves by itself goes along as far as a hand is at it, and no
@@ -839,6 +848,7 @@ impl Stage {
             // What gives way can have other numbers now.
             if place.refresh(gpu, renderer, library)? {
                 self.prints.iter_mut().filter(|it| it.place == *name).for_each(|it| it.find(|names| place.numbers(names)));
+                self.cushions.find(|thing| self.props[thing].thing.is_some().then(|| number(thing)), |names| place.numbers(names));
             }
         }
         Ok(())
