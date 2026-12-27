@@ -280,6 +280,7 @@ class MotionPreviewTests(unittest.TestCase):
             self.assertTrue(craw.startswith(b"\x89PNG\r\n\x1a\n"))
             self.assertGreater(len(craw), 4000)
 
+    @unittest.skipUnless(mp.HAS_PIL, "Pillow not installed")
     def test_missing_ffmpeg_still_writes_sheet_and_fails_clearly(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
