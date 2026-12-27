@@ -5,7 +5,8 @@ use std::{path::Path, sync::Mutex};
 use glam::{Mat4, Vec2, Vec3, vec2};
 use heaven_gpu::Gpu;
 use heaven_render::{
-    Base, Canvas, FontId, Fonts, Frame, ImageId, Ink, MeshId, Plane, Quality, Readbacks, Rect, RenderConfig, Renderer, Scene, Settle, Stroke, Unlit,
+    Base, Canvas, FontId, Fonts, Frame, ImageId, Ink, MeshId, Plane, Quality, ReadbackFormat, Readbacks, Rect, RenderConfig, Renderer, Scene, Settle, Stroke,
+    Unlit,
 };
 
 const SIZE: [u32; 2] = [256, 144];
@@ -337,6 +338,62 @@ fn video_planes_are_filled_a_hundred_times_in_place() {
         );
         renderer.drop_image(y);
         assert!(renderer.update_texture(y, &luma).is_err());
+    });
+}
+
+#[test]
+fn nv12_readback_matches_bt709_and_recycles_without_allocating() {
+    const SIZE: [u32; 2] = [64, 36];
+    run(SIZE, Settle::Patience(1), |gpu, renderer, _| {
+        assert!(Readbacks::new_nv12(gpu, [62, 36], 2).is_err());
+        assert!(Readbacks::new_nv12(gpu, [64, 35], 2).is_err());
+        renderer.readbacks = Readbacks::new_nv12(gpu, SIZE, 3).unwrap();
+        assert_eq!(renderer.readbacks.format(), ReadbackFormat::Nv12);
+
+        // Expected BT.709 limited-range (Y, U, V) for display RGB primaries and neutrals.
+        let cases: [([f32; 4], [u8; 3]); 5] = [
+            ([0.0, 0.0, 0.0, 1.0], [16, 128, 128]),
+            ([1.0, 1.0, 1.0, 1.0], [235, 128, 128]),
+            ([1.0, 0.0, 0.0, 1.0], [63, 102, 240]),
+            ([0.0, 1.0, 0.0, 1.0], [173, 42, 26]),
+            ([0.0, 0.0, 1.0, 1.0], [32, 240, 118]),
+        ];
+        let y_len = (SIZE[0] * SIZE[1]) as usize;
+        let total = y_len * 3 / 2;
+
+        // Warm up once so lazy shader compilation is excluded from the steady-state allocation check.
+        let warm = Frame { base: Base::Clear([0.0, 0.0, 0.0, 1.0]), readbacks: vec![None], ..Default::default() };
+        renderer.draw(gpu, &warm).unwrap();
+        let buf = renderer.readbacks.take_wait(gpu).unwrap().expect("warm frame");
+        renderer.readbacks.recycle(buf);
+        let before = gpu.holding();
+
+        for round in 0..4 {
+            for (color, [ey, eu, ev]) in cases {
+                if renderer.readbacks.available() == 0 {
+                    let done = renderer.readbacks.take_wait(gpu).unwrap().expect("in-flight slot");
+                    renderer.readbacks.recycle(done);
+                }
+                let frame = Frame { base: Base::Clear(color), readbacks: vec![None], ..Default::default() };
+                renderer.draw(gpu, &frame).unwrap();
+                let done = renderer.readbacks.take_wait(gpu).unwrap().expect("completed NV12");
+                assert_eq!(done.format, ReadbackFormat::Nv12);
+                assert_eq!(done.size, SIZE);
+                assert_eq!(done.pixels().len(), total);
+                let (y_plane, uv_plane) = done.pixels().split_at(y_len);
+                assert!(y_plane.iter().all(|&v| v.abs_diff(ey) <= 1), "round {round} color {color:?} Y expected {ey}, got {}", y_plane[0]);
+                assert!(
+                    uv_plane.chunks_exact(2).all(|uv| uv[0].abs_diff(eu) <= 1 && uv[1].abs_diff(ev) <= 1),
+                    "round {round} color {color:?} UV expected ({eu},{ev}), got ({},{})",
+                    uv_plane[0],
+                    uv_plane[1]
+                );
+                renderer.readbacks.recycle(done);
+            }
+        }
+        assert_eq!(renderer.readbacks.available(), 3);
+        assert_eq!(renderer.readbacks.pending(), 0);
+        assert_eq!(gpu.holding(), before);
     });
 }
 

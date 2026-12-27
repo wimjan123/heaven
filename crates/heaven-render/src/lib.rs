@@ -59,7 +59,7 @@ pub use heaven_gpu::{Blend, Timing, dlss::Quality};
 pub use looks::Looks;
 pub use outside::Outside;
 pub use parcel::{HairParcel, Packer, ShapeParcel, TextureParcel};
-pub use readback::{Readback, Readbacks};
+pub use readback::{Readback, ReadbackBuffer, ReadbackFormat, Readbacks};
 pub use ripples::Ripples;
 use shape::{Shape, Truck};
 pub use smoke::{Ball, Billow, NODES, Smoke};
@@ -438,8 +438,10 @@ pub struct Renderer {
     idle: [u32; 2],
     words: Writer,
     unlit: unlit::Scenes,
-    /// Empty until a consumer installs a ring with [`Readbacks::new`].
+    /// Empty until a consumer installs a ring with [`Readbacks::new`] or [`Readbacks::new_nv12`].
     pub readbacks: Readbacks,
+    /// Display RGBA8 to BT.709 NV12 pass, compiled lazily on first NV12 readback.
+    nv12: Option<Arc<Compute>>,
     /// The last trace is in out until something is about to draw over it.
     pristine: bool,
     saved: Option<Image>,
@@ -772,6 +774,7 @@ impl Renderer {
             words,
             unlit: Default::default(),
             readbacks: Default::default(),
+            nv12: None,
             pristine: false,
             saved: None,
             foreign: false,
@@ -1106,6 +1109,9 @@ impl Renderer {
         self.beds.prepare_passes(gpu, &mut self.shaders)?;
         self.skies.pack(gpu, &mut self.shaders)?;
         self.billows.pack(gpu, &mut self.shaders)?;
+        if self.nv12.is_none() {
+            self.nv12 = Some(self.shaders.compute(gpu, "nv12.slang", "nv12", &[])?);
+        }
         self.shaders.pack(to)
     }
 
@@ -1199,6 +1205,9 @@ impl Renderer {
             own(&self.folder)?;
         }
         self.readbacks.check(&self.words, &self.out, &frame.readbacks)?;
+        if self.readbacks.format() == ReadbackFormat::Nv12 && !frame.readbacks.is_empty() && self.nv12.is_none() {
+            self.nv12 = Some(self.shaders.compute(gpu, "nv12.slang", "nv12", &[])?);
+        }
         if self.behind.as_ref().is_some_and(|it| it.done.is_none() && it.size != self.size) {
             self.behind = Some(Behind::new(gpu, self.size)?);
         }
@@ -1300,7 +1309,7 @@ impl Renderer {
             self.words.draw(cmd, &self.out, &frame.words, frame.blending)?;
             cmd.mark("words");
         }
-        self.readbacks.record(cmd, &self.words, &self.out, &frame.readbacks);
+        self.readbacks.record(cmd, &self.words, &self.out, self.nv12.as_deref(), &frame.readbacks);
         Ok(())
     }
 

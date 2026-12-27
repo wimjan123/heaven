@@ -16,6 +16,7 @@ heaven-scene.workspace = true
 anyhow.workspace = true
 glam.workspace = true
 png = "0.18"
+serde.workspace = true
 serde_json.workspace = true
 winit = "0.30"
 # Controllers and nothing else of it. It comes with its source, which CMake builds, so nobody has to install anything.

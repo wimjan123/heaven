@@ -76,8 +76,13 @@ impl Open<'_> {
 
 impl Session {
     /// On a card that is open already, such as the one of a window.
-    pub fn new(host: &Host, mut gpu: Gpu, shot: &Shot) -> Result<Self> {
-        let renderer = Renderer::with_config(&mut gpu, host.render(shot.size, shot.settle)?)?;
+    pub fn new(host: &Host, gpu: Gpu, shot: &Shot) -> Result<Self> {
+        Self::new_with_sharpest(host, gpu, shot, 4096)
+    }
+
+    pub fn new_with_sharpest(host: &Host, mut gpu: Gpu, shot: &Shot, sharpest: u32) -> Result<Self> {
+        let mut renderer = Renderer::with_config(&mut gpu, host.render(shot.size, shot.settle)?)?;
+        renderer.sharpest = sharpest;
         Ok(Self {
             library: Library::new(&host.home, &host.root, &host.rules())?,
             renderer: Some(renderer),
@@ -152,6 +157,11 @@ impl Session {
         let stage = &mut self.stages.get_mut(scene).context("just opened")?.0.it;
         stage.refresh(&mut self.gpu, renderer, &mut self.library)?;
         Ok(Open { gpu: &mut self.gpu, renderer, stage, library: &mut self.library, weather: self.weather.as_mut() })
+    }
+
+    /// Clears interactive play overrides on every cached stage before switching back to staged film capture.
+    pub fn reset_play_states(&mut self) {
+        self.stages.values_mut().for_each(|(stage, _)| stage.it.reset_play_state());
     }
 
     /// Lets go of every scene but this one, so that a long game fits on the card.

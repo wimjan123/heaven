@@ -220,6 +220,21 @@ pub struct Around {
 }
 
 impl Stage {
+    /// Clears interactive playback overrides (`Table::draw`) so a cached stage returns to pure staged playback.
+    pub fn reset_play_state(&mut self) {
+        self.last = None;
+        self.played = None;
+        self.passed = None;
+        self.melts = None;
+        self.alone = false;
+        self.doors.clear();
+        self.moves.clear();
+        self.mounts.clear();
+        self.carry = None;
+        self.whole = false;
+        self.lens = None;
+    }
+
     /// `root` is the checkout: BuildData beside Saved/Scenes with the plan.
     pub fn open(gpu: &mut Gpu, renderer: &mut Renderer, library: &mut Library, root: &Path, scene: &str) -> Result<Self> {
         let path = root.join(format!("Saved/Scenes/{scene}/plan.json"));

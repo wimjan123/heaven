@@ -67,7 +67,12 @@ struct Wanted {
 
 pub fn run(host: &Host, mut words: Words) -> Result<()> {
     let film = words.option("--film").map(std::path::absolute).transpose()?;
-    let shot = Shot::read(&mut words, film.is_some())?;
+    let (shot, film_options) = if film.is_some() {
+        let (shot, opts) = Shot::read_film(&mut words)?;
+        (shot, Some(opts))
+    } else {
+        (Shot::read(&mut words, false)?, None)
+    };
     let (from, until) = (words.number("--from")?.unwrap_or(0.0), words.number("--until")?);
     let (every, think, fps) = (words.number("--shot-every")?, words.number("--think")?, words.number("--fps")?.unwrap_or(30.0));
     let speed = words.number("--speed")?.unwrap_or(1.0);
@@ -91,8 +96,9 @@ pub fn run(host: &Host, mut words: Words) -> Result<()> {
     let comes = named.is_none() && from == 0.0 && until.is_none();
     let scene = named.map_or_else(|| About::open(&host.root).map(|it| it.first), Ok)?;
     words.done()?;
-    if let Some(path) = film {
-        return film::route(host, shot, &scene, sits, &path, fps, from, until);
+    if let (Some(path), Some(opts)) = (film, film_options) {
+        anyhow::ensure!(opts.jobs == 1, "--jobs is only supported on `film`, not `play --film`");
+        return film::route(host, shot, opts, &scene, sits, &path, fps, from, until);
     }
     let events = EventLoop::new()?;
     let mut player = Player {

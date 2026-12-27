@@ -114,7 +114,17 @@ const AFTER: f64 = 0.4;
 
 impl Table {
     pub fn new(host: &Host, gpu: Gpu, shot: Shot, scene: &str, sits: StandIn) -> Result<Self> {
-        let session = Session::new(host, gpu, &shot)?;
+        Self::new_with_sharpest(host, gpu, shot, scene, sits, 4096)
+    }
+
+    pub fn new_with_sharpest(host: &Host, gpu: Gpu, shot: Shot, scene: &str, sits: StandIn, sharpest: u32) -> Result<Self> {
+        let session = Session::new_with_sharpest(host, gpu, &shot, sharpest)?;
+        Self::from_session(session, host, shot, scene, sits)
+    }
+
+    /// Reuses an already-open [`Session`] so batch runs keep shaders, cast and loaded places warm on the card.
+    pub fn from_session(mut session: Session, host: &Host, shot: Shot, scene: &str, sits: StandIn) -> Result<Self> {
+        session.ready(&shot)?;
         let game = Game::new(Files::new(&host.root, &host.home), &settings::home(), host.fonts()?, scene, Story::default())?;
         let mut made = Self {
             session,
@@ -137,6 +147,11 @@ impl Table {
         let hands = made.hands()?;
         made.begins(score, ride, hands)?;
         Ok(made)
+    }
+
+    pub fn into_session(mut self) -> Session {
+        self.session.reset_play_states();
+        self.session
     }
 
     /// Opens everything of a scene that can go wrong, and leaves the one that is on as it is.

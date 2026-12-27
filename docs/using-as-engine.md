@@ -243,6 +243,8 @@ renderer.draw(&mut gpu, &frame)?;
 
 A request returns the finished canvas (`Some(id)`) or screen (`None`), including strokes, in request order across frames. Pixels are borrowed RGBA8 rows from the top. Consume them before polling or drawing again. Polling returns `None` immediately if the oldest request is still in flight. Empty request lists record no copies. A batch that exceeds the free slots or their size fails before drawing. Drain and replace the ring to change capacity after a resize. The older `keep_next` and `kept` photo API still excludes strokes.
 
+For zero-copy video capture, install `Readbacks::new_nv12(&gpu, renderer.size(), 4)?` (width divisible by 4, even height). This targets the display output (`None`, `R8G8B8A8_UNORM`); canvases are sRGB and rejected by `check`. The card runs `shaders/nv12.slang` inside the frame submission to write BT.709 limited-range NV12 directly into the readback buffer (2.67x smaller than RGBA8 and no CPU colour conversion). Take owned `ReadbackBuffer`s with `take(&gpu)` or `take_wait(&gpu)`, hand them to an encoder thread without copying, and return them with `recycle(buf)`.
+
 ## Add game-specific look shaders
 
 Place custom `ILook` Slang files under `<your_extra_shaders>/looks/<name>.slang`:
@@ -394,7 +396,7 @@ let host = Host {
 	rides: Some(vehicles::open),              // None without anything to drive
 	weathers: Some(weather::open),            // None without weather
 };
-heaven_play::run(&host, words)?;              // play, try, shot, film or place
+heaven_play::run(&host, words)?;              // play, try, rehearse, sync, shot, film, films or place
 ```
 
 * A scene is a text and a staging under `BuildData/Story/<Scene>`, and a plan under `Saved/Scenes/<Scene>/plan.json`. The game brings the tool that makes the plan.
@@ -405,4 +407,15 @@ heaven_play::run(&host, words)?;              // play, try, shot, film or place
 * When the next scene does not open, the one that is over stays on, and a page says why, with "Try again" and "Quit". When the game cannot save itself, the player reads why over the picture and on the pause screen, and once more before he quits. `heaven.log` has both. When not even the scene that was over opens again, the program ends with both reasons and saves nothing. A game that was kept after the end of a scene begins that scene again, with everything that the player learnt in it.
 * `BuildData/Soft.json` says per place which of its meshes give way: `ground` out of `assets/grounds.json`, `on` with the names of the meshes, `sinks` and `deepest` in metres. Whoever stands, kneels or lies there goes to the drawn ground, sinks in and leaves a print. A runner is what is long and narrow, lies under a foot and glides: `runners` is how far it is pressed in, and `BuildData/Runners.json` says by shape which part of it lies on the snow.
 * `heaven_play::Weathers` adds to a picture that is ready but for its captions: haze, things in the air, a glass before the eyes. It hears whether the eyes are under the open sky.
-* `play --film` plays a whole way through scenes with somebody who stands in for the player, so a change can be looked at without a window.
+* `play --film`, `film` and `films` capture H.264 MP4s with AAC sound directly through a 4-slot GPU NV12 `Readbacks` ring and a background FFmpeg writer thread (NVENC when available, with libx264 fallback). Every game delegating to `heaven_play::run` inherits these defaults automatically:
+  * **Default review capture (`film`, `play --film`, `films`):** `1280x720`, `30 fps`, `Quality::Balanced`, `--sharpest 1024` (caps texture mips to cut VRAM per process so 4 to 6 concurrent renders fit on a 10 GB card), `--warmup 12`, and NVENC `-preset p2`. Keep `--fps` at 24 or 30; review capture runs several times faster than realtime without lowering frame rate.
+  * **Archival capture (`--final`):** `1920x1080`, `30 fps`, `Quality::Whole`, `--sharpest 4096`, `--warmup 40`, and NVENC `-preset p4 -tune hq`. Any flag (`--size`, `--quality`, `--sharpest`, `--warmup`, `--fps`) overrides the preset.
+  * **Parallel segments (`film <Scene> <from> <until> --jobs N`):** splits a long stretch into `N` frame-exact parallel workers while mixing audio on the CPU, then concatenates losslessly with `ffmpeg -c:v copy`. Each segment starts with `--warmup` frames of temporal history, so minor hair, cloth or weather seams can appear at segment joins.
+  * **Warm multi-clip batches (`films`):** opens one `Session` (one Vulkan device, compiled shaders, DLSS context and loaded assets) and renders multiple directed or stand-in route clips back to back with zero cold-start overhead between clips of the same scene:
+
+```bash
+<game> films Hall:10:25:Saved/a.mp4 Hall:40:55:Saved/b.mp4 route:Hall:30:Saved/walk.mp4
+<game> films --spec jobs.json
+```
+
+`--spec` (or `--spec -` for stdin) reads a JSON array of objects `{ "kind": "film" | "route", "scene": "...", "from": 0, "until": 30, "out": "Saved/out.mp4", "fps": 30, "route": "1,2" }`.
