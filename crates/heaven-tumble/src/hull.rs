@@ -178,8 +178,15 @@ impl About {
         if let Some(h) = heart {
             ensure!(h.is_finite(), "centre of mass must be finite");
         }
-        for (_, lay) in solids {
+        for (hull, lay) in solids {
             ensure!(lay.at.is_finite() && lay.turn.is_finite() && lay.turn.is_normalized(), "hull transform must be finite and normalized");
+            match hull {
+                Hull::Box(half) => ensure!(half.is_finite() && half.min_element() > 0.0, "box half-extents must be positive and finite"),
+                Hull::Round(r, h) => ensure!(r.is_finite() && h.is_finite() && *r > 0.0 && *h > 0.0, "cylinder dimensions must be positive and finite"),
+                Hull::Pill(r, h) => ensure!(r.is_finite() && h.is_finite() && *r > 0.0 && *h >= 0.0, "capsule dimensions must be valid and finite"),
+                Hull::Ball(r) => ensure!(r.is_finite() && *r > 0.0, "ball radius must be positive and finite"),
+                Hull::Tight(pts) => ensure!(!pts.is_empty() && pts.iter().all(|p| p.is_finite()), "convex hull points must be non-empty and finite"),
+            }
         }
         let built = Self::together(solids, weight, feel, Vec3::ZERO)?;
         let heart = heart.unwrap_or(built.middle);

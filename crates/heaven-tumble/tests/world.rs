@@ -155,28 +155,42 @@ fn kinematic_capsule_reports_world_point_and_moving_capsule_pushes_prop() {
     // Clear of the thigh.
     assert!(check_capsules(&plank, &Lay::new(vec3(3.4, 1.8, 0.65), Quat::IDENTITY), std::slice::from_ref(&thigh)).is_none());
 
-    // Moving kinematic capsule sweeps horizontally into a resting crate even when another capsule appears/reorders.
+    // Moving kinematic capsule sweeps horizontally into a resting crate even when another capsule appears or reorders with same count.
     let crate_spec = BodySpec {
         about: crate_about(vec3(0.08, 0.08, 0.08), 0.5, Material::Plastic),
         from: Lay::new(vec3(1.5, 0.0, 0.081), Quat::IDENTITY),
         speed: Vec3::ZERO,
         spin: Vec3::ZERO,
     };
-    let res = simulate(&[crate_spec], &solids, 0.4, 60.0, &|t| {
+    let res = simulate(std::slice::from_ref(&crate_spec), &solids, 0.4, 60.0, &|t| {
         let x = 1.2 + 1.2 * t;
         let moving = Capsule { name: "moving_shin".into(), a: vec3(x, -0.2, 0.08), b: vec3(x, 0.2, 0.08), radius: 0.06 };
         let extra = Capsule { name: "far_post".into(), a: vec3(-3.0, -3.0, 0.0), b: vec3(-3.0, -3.0, 1.0), radius: 0.05 };
-        if t > 0.15 { vec![extra, moving] } else { vec![moving] }
+        if t < 0.1 {
+            vec![moving]
+        } else if t < 0.25 {
+            vec![extra, moving]
+        } else {
+            vec![moving, extra]
+        }
     })
     .unwrap();
     let end_x = res.lays[0].last().unwrap().at.x;
     assert!(end_x > 1.65, "moving capsule should push crate along +X despite reordering, ended at {end_x}");
 
-    // Non-normalized hull quaternion is rejected cleanly.
+    // Duplicate capsule names are rejected.
+    let dup = simulate(&[crate_spec], &solids, 0.1, 30.0, &|_| {
+        let cap = Capsule { name: "dup".into(), a: vec3(0.0, 0.0, 0.0), b: vec3(0.0, 0.0, 1.0), radius: 0.05 };
+        vec![cap.clone(), cap]
+    });
+    assert!(dup.is_err());
+
+    // Non-normalized hull quaternion and negative hull dimensions are rejected cleanly.
     assert!(
         About::from_hulls(&[(&Hull::Box(vec3(0.1, 0.1, 0.1)), Lay::new(Vec3::ZERO, Quat::from_xyzw(0.0, 0.0, 0.0, 2.0)))], 1.0, Material::Wood.feel(), None)
             .is_err()
     );
+    assert!(About::from_hulls(&[(&Hull::Ball(-1.0), Lay::default())], 1.0, Material::Wood.feel(), None).is_err());
 }
 
 #[test]
@@ -238,6 +252,22 @@ fn measure_decor_respects_margin_and_winding_and_invalid_inputs_error() {
     assert!(About::from_points(&pts, 1.0, [0.5, 1.5, 1.0], None).is_err());
     let bad_spec = BodySpec { about: about.clone(), from: Lay::new(vec3(f32::NAN, 0.0, 0.0), Quat::IDENTITY), speed: Vec3::ZERO, spin: Vec3::ZERO };
     assert!(simulate(&[bad_spec], &reversed, 0.2, 30.0, &|_| Vec::new()).is_err());
+
+    // Fine-grained 1 mm terrain field preserves all valid triangles and answers downward rays.
+    let fine = Solids::field(glam::vec2(0.0, 0.0), glam::vec2(0.1005, 0.1005), 0.001, &|_| 0.0);
+    assert_eq!(fine.len(), 20_402);
+    let hit = fine.ray_hit(vec3(0.05, 0.05, 0.2), vec3(0.05, 0.05, -0.2)).expect("downward ray must hit fine field");
+    assert!((hit.0 - 0.5).abs() < 1e-4 && hit.1.z > 0.99);
+
+    // Simulation shorter than the 150 ms settling hold never reports settled.
+    let resting = BodySpec {
+        about: crate_about(vec3(0.1, 0.1, 0.1), 1.0, Material::Wood),
+        from: Lay::new(vec3(0.0, 0.0, 0.901), Quat::IDENTITY),
+        speed: Vec3::ZERO,
+        spin: Vec3::ZERO,
+    };
+    let short_res = simulate(&[resting], &reversed, 0.149, 60.0, &|_| Vec::new()).unwrap();
+    assert!(!short_res.settled[0], "149 ms simulation must not satisfy 150 ms settling hold");
 
     // Deterministic repeatability with offset centre of mass.
     let offset = About::from_hulls(&[(&Hull::Box(vec3(0.1, 0.1, 0.1)), Lay::default())], 2.0, Material::Wood.feel(), Some(vec3(0.06, 0.0, 0.0))).unwrap();

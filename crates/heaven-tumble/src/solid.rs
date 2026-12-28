@@ -127,7 +127,7 @@ impl Solids {
     pub fn from_triangles(triangles: impl IntoIterator<Item = Triangle>) -> Self {
         let triangles: Vec<Triangle> = triangles
             .into_iter()
-            .filter(|[a, b, c]| a.is_finite() && b.is_finite() && c.is_finite() && (*b - *a).cross(*c - *a).length_squared() > 1e-12)
+            .filter(|[a, b, c]| a.is_finite() && b.is_finite() && c.is_finite() && (*b - *a).cross(*c - *a).length_squared() > 1e-20)
             .collect();
         let boxes: Vec<_> = triangles.iter().map(|[a, b, c]| (a.min(*b).min(*c), a.max(*b).max(*c))).collect();
         let tree = Tree::new(&boxes);

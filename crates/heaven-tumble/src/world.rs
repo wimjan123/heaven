@@ -251,7 +251,7 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
 
         let mut supported = vec![false; specs.len()];
         for sub in 0..STEPS {
-            let next_t = ((look * STEPS + sub + 1) as f32) * about.dt;
+            let next_t = (((look * STEPS + sub + 1) as f32) * about.dt).min(duration);
             sync_obstacles(next_t, &mut obs_handles, &mut bodies, &mut colliders, &mut islands, &mut joints, &mut limbs, &mut soft)?;
             pipeline.step(
                 Vector::new(0.0, 0.0, -GRAVITY),
@@ -315,7 +315,7 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
     }
 
     let need_calm = (SETTLE_HOLD / LOOK).ceil() as usize;
-    let settled = calm_looks.into_iter().map(|c| c >= need_calm).collect();
+    let settled = calm_looks.into_iter().map(|c| duration >= SETTLE_HOLD && c >= need_calm).collect();
 
     Ok(WorldResult { fps, lays, settled })
 }
