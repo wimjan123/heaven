@@ -7,8 +7,11 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use glam::{Affine3A, Mat3A, Quat, Vec3};
-use heaven_anim::mount::{Holds, Mount, hold, standing};
+use glam::{Affine3A, Mat3A, Quat, Vec2, Vec3};
+use heaven_anim::{
+    mount::{Holds, Mount, hold, standing},
+    own::{Beat, Goes},
+};
 use heaven_asset::{
     live::{self, Live},
     trail,
@@ -25,6 +28,7 @@ use crate::{
     cushions::Cushions,
     ground::Ground,
     location::Location,
+    own::{Held, Walks, busy},
     owned::Uses,
     place::{PANEL, Place},
     plan::{Moment, OUTFIT, Plan, Who, reach::Built},
@@ -186,6 +190,10 @@ pub struct Stage {
     pub mounts: Vec<(String, Mount)>,
     /// What is in his hands. Then he has a body here as well, without a head.
     pub carry: Option<Carry>,
+    /// The body that he walks in, for a game that asked for one with [`Stage::embodies`].
+    walks: Option<Walks>,
+    /// Somebody asked for that, also when it could not be made.
+    embodied: bool,
     /// Somebody watches the one whose eyes the camera is from outside, so there she has a head.
     pub whole: bool,
     /// Where the picture is seen from, when that is on its way between the staged camera and his own eyes. Whoever it comes from behind has a head.
@@ -234,6 +242,7 @@ impl Stage {
         self.moves.clear();
         self.mounts.clear();
         self.carry = None;
+        self.walks.iter_mut().for_each(Walks::cut);
         self.whole = false;
         self.lens = None;
     }
@@ -404,6 +413,8 @@ impl Stage {
             moves: Vec::new(),
             mounts: Vec::new(),
             carry: None,
+            walks: None,
+            embodied: false,
             whole: false,
             lens: None,
             built: Vec::new(),
@@ -465,8 +476,10 @@ impl Stage {
             }
         }
         self.sink(second);
+        self.strides();
         self.mount();
         self.carries();
+        self.melt();
         self.rest();
         let way = self.played.clone().unwrap_or_else(|| self.plan.beat_at(second).map(|beat| self.plan.way(beat)).unwrap_or_default());
         let climate = self.climate(&way, second);
@@ -526,7 +539,11 @@ impl Stage {
             let Some(body) = body.as_mut().filter(|_| {
                 person.present
                     && !person.body.is_empty()
-                    && !(self.alone && who.viewer && self.carry.is_none() && !self.mounts.iter().any(|it| it.0 == who.name))
+                    && !(self.alone
+                        && who.viewer
+                        && self.carry.is_none()
+                        && !self.walks.as_ref().is_some_and(Walks::is_on)
+                        && !self.mounts.iter().any(|it| it.0 == who.name))
             }) else {
                 continue;
             };
@@ -626,6 +643,65 @@ impl Stage {
         self.moment.things.iter_mut().zip(along).for_each(|(it, along)| it.place.at.z -= along);
     }
 
+    /// From now on the one whose eyes the camera is has a body while he walks himself. `data` is the folder BuildData. It takes a moment the
+    /// first time, because all his recordings have to fit him.
+    pub fn embodies(&mut self, data: &Path) {
+        if std::mem::replace(&mut self.embodied, true) {
+            return;
+        }
+        let Some((index, who)) = self.plan.cast().enumerate().find(|(_, it)| it.viewer) else { return };
+        self.built.resize_with(self.plan.cast().len(), || None);
+        build(&mut self.built[index], who, &self.people);
+        self.walks = self.built[index].as_ref().map(|built| Walks::open(who, data, &self.people, &built.human));
+    }
+
+    /// Where he is in the next picture, or none when he does not walk himself. `ground` gives the height of what a foot stands on there. Say it
+    /// for every picture after `passed` and `mounts`. Gives how his steps go.
+    pub fn walks(&mut self, to: Option<&Goes>, ground: &dyn Fn(Vec2) -> f32) -> Option<Beat> {
+        let walks = self.walks.as_mut()?;
+        let (index, who) = self.plan.cast().enumerate().find(|(_, it)| it.viewer)?;
+        let rides = self.mounts.iter().any(|it| it.0 == who.name && it.1.much >= 1.0);
+        walks.step(to.filter(|_| !rides), ground, self.bodies[index].as_ref().map_or(0.0, Body::lift), self.passed);
+        walks.beat()
+    }
+
+    /// Whether the staging has his hands, his body, or nothing of him in this picture.
+    fn held(&self, who: &str) -> Held {
+        Held {
+            directed: !self.alone,
+            glide: self.plan.glide(),
+            staged: self.carry.as_ref().is_some_and(|it| it.staged.is_some()),
+            rides: self.mounts.iter().any(|it| it.0 == who),
+        }
+    }
+
+    /// Lays how he walks over how the staging has him. Whatever has its hands on him comes after this.
+    fn strides(&mut self) {
+        let Some(walks) = self.walks.as_ref().filter(|it| self.alone && it.is_on()) else { return };
+        let Some((index, who)) = self.plan.cast().enumerate().find(|(_, it)| it.viewer) else { return };
+        let held = self.held(&who.name);
+        let person = &mut self.moment.people[index];
+        // Staged hands belong to the staged body, and only his legs go on below that.
+        if let Some(built) = self.built[index].as_ref().filter(|_| !held.staged || held.rides) {
+            if walks.lay(built, person) {
+                (person.present, person.head) = (true, self.whole);
+            }
+        }
+    }
+
+    /// From a body that somebody else has to his own, and back.
+    fn melt(&mut self) {
+        let Some((index, who)) = self.plan.cast().enumerate().find(|(_, it)| it.viewer) else { return };
+        let held = self.held(&who.name);
+        let (Some(walks), Some(Some(built))) = (&mut self.walks, self.built.get(index)) else { return };
+        if self.alone && self.carry.is_none() && !held.rides && !walks.is_on() {
+            // Nobody sees anything of him, so there is nothing to come from.
+            return walks.cut();
+        }
+        let things = self.moment.things.iter_mut().zip(&self.holds).filter(|(it, by)| it.visible && by.as_ref() == Some(&who.name)).map(|it| it.0);
+        walks.shows(held, built, &mut self.moment.people[index], things, self.passed);
+    }
+
     /// Puts everybody whom a vehicle carries on it.
     fn mount(&mut self) {
         self.built.resize_with(self.plan.cast().len(), || None);
@@ -694,16 +770,22 @@ impl Stage {
             for (lamp, _) in self.moment.lamps.iter_mut().zip(&self.shines).filter(|(_, by)| by.0.as_ref() == Some(&about.name)) {
                 lamp.place = lamp.place.within(&moved);
             }
+            // Hands at something that has its place keep the body that belongs to them.
+            if let Some(walks) = self.walks.as_ref().filter(|_| !stays) {
+                walks.steps_under(built, person);
+            }
             return;
         }
         let rides = self.mounts.iter().any(|it| it.0 == about.name);
-        if !rides {
+        let walks = !rides && self.walks.as_ref().is_some_and(Walks::is_on);
+        if !rides && !walks {
             let lift = self.bodies[index].as_ref().map_or(0.0, Body::lift);
             heaven_anim::mount::mount(human, &mut pose, &mut posed, &standing(human, carry.feet, carry.eyes, carry.looks), lift);
         }
-        hold(human, &mut pose, &mut posed, &carry.hands, carry.feet.turn, !rides);
+        // The arm of somebody who walks swings until it is at something.
+        hold(human, &mut pose, &mut posed, &carry.hands, carry.feet.turn, !rides && !walks);
         built.put(&pose, &before, &mut person.body);
-        person.busy = [1.0; 2];
+        person.busy = if walks { busy(&carry.hands) } else { [1.0; 2] };
     }
 
     /// Whether the one who looks has something on that goes with this state of a switch, as things stand now.

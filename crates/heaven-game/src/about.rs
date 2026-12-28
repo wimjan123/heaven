@@ -16,11 +16,13 @@ pub struct Walk {
     pub run: f32,
     /// Nearer than this nobody can stand to somebody else.
     pub room: f32,
+    /// He has a body below his own eyes, that walks with him.
+    pub body: bool,
 }
 
 impl Default for Walk {
     fn default() -> Self {
-        Self { speed: 1.4, run: 3.2, room: 0.48 }
+        Self { speed: 1.4, run: 3.2, room: 0.48, body: false }
     }
 }
 

@@ -21,5 +21,8 @@ cpal = "0.18"
 jiff = "1"
 png = "0.18"
 
+[dev-dependencies]
+heaven-anim.workspace = true
+
 [lints]
 workspace = true

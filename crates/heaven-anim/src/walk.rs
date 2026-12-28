@@ -9,6 +9,7 @@ mod look;
 mod low;
 mod melt;
 mod pass;
+mod plain;
 mod round;
 mod tread;
 
@@ -302,6 +303,8 @@ pub struct Walker {
     horizon: Horizon,
     /// How far each foot that stands pulled her hips down in the last picture.
     pulls: [f32; 2],
+    /// Where each ankle had to be in the last picture, also when a leg was too short for that.
+    ankles: Option<[Place; 2]>,
     pose: Pose,
     posed: Posed,
 }
@@ -364,6 +367,7 @@ impl Walker {
             look: Look::default(),
             horizon: Horizon::default(),
             pulls: [0.0; 2],
+            ankles: None,
         }
     }
 
@@ -405,6 +409,8 @@ impl Walker {
             home,
             ..Self::new(self.moves.clone())
         };
+        // Where she is now, or the next step would take her for somebody who was put elsewhere.
+        *self.pose.bone(self.moves.human.root) = Place::new(home, Quat::from_rotation_z(now.faces));
         self.hips = Spring::still(now.faces, 0.0);
         self.chest = Spring::still(now.faces, 0.0);
         for side in [LEFT, RIGHT] {
@@ -541,6 +547,16 @@ impl Walker {
         self.feet.map(|foot| foot.flight.is_none() && !self.leap.flies)
     }
 
+    /// The part of a round that is on, when she walks. The left foot lands at 0 and the right one at a half.
+    pub fn phase(&self) -> Option<f32> {
+        self.goes.then_some(self.phase)
+    }
+
+    /// Where both ankles belong for the feet that she planned, for whoever moves her hips after this. Off the ground it is where they are.
+    pub fn ankles(&self) -> [Place; 2] {
+        self.ankles.unwrap_or_else(|| self.moves.human.leg.map(|leg| *self.posed.bone(leg.end)))
+    }
+
     pub fn moves(&self) -> &Moves {
         &self.moves
     }
@@ -581,6 +597,7 @@ impl Walker {
         }
         self.horizon.update(now, future, ground, passed);
         if self.leaps(now, ground, dt) {
+            self.ankles = None;
             out.clone_from(&self.pose);
             return;
         }
@@ -1245,6 +1262,7 @@ impl Walker {
             }
             ankle
         });
+        self.ankles = Some(ankles);
         let mut soon = 0.0f32;
         let need = [LEFT, RIGHT].map(|side| {
             let (hip, long) = (posed.bone(human.leg[side].root).at, human.leg[side].longest(&posed));

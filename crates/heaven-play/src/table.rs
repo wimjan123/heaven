@@ -17,6 +17,7 @@ use heaven_game::{
     saves::{self, Kept},
     settings,
     sound::{Heard, Mixer, Order, Score, World},
+    walker,
 };
 use heaven_gpu::{Gpu, Mistake, Timing};
 use heaven_render::{Camera, Frame, MaterialId, Photo, ShapeId, Thing};
@@ -380,6 +381,16 @@ impl Table {
             let staged = stage.plan.beat_at(second).and_then(|it| game.staging.hands.get(&stage.plan.beats()[it].id).copied()).filter(|_| !lifts);
             (lifts || staged.is_some()).then(|| Carry { feet, eyes: camera.eye, looks: camera.turn * round, hands, staged })
         });
+        if game.about.walk.body {
+            stage.embodies(&self.host.root.join("BuildData"));
+            // Whoever gets on something is on his feet until that has all of him.
+            let rides = game.ride.as_ref().is_some_and(|it| it.view().is_some()) && stage.mounts.iter().all(|it| it.1.much >= 1.0);
+            let goes =
+                own.as_ref().zip(game.roam.as_mut()).filter(|(_, roam)| roam.walker.own_eyes && !rides).map(|((camera, _), roam)| roam.walker.goes(camera));
+            let ground = |at: Vec2| game.roam.as_ref().map_or(f32::NEG_INFINITY, |it| walker::ground(&it.ground.solids, it.walker.feet, at));
+            let beat = stage.walks(goes.as_ref(), &ground);
+            game.roam.iter_mut().for_each(|it| it.walker.treads(beat));
+        }
         stage.frame(second, &mut self.frame);
         self.around = stage.around();
         let (camera, changed) = own.unwrap_or_else(|| game.view(&stage.plan, self.frame.camera, &self.around, passed));

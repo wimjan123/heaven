@@ -379,6 +379,42 @@ dust(&mut frame, &puffs, color);
 * A game that goes on for hours calls `bed.press(contact)` for what is new and `bed.forget(second)` for what nobody goes back to. Without `limited`, every grain stays for ever.
 * The state only depends on the second, so pausing and going back give the same tracks.
 
+## A body for a player who walks
+
+Without this, a player who walks through his own eyes sees no body unless his hands do something. A game asks for one in `BuildData/Game.json`:
+
+```json
+{"player": "One", "first": "First", "walk": {"speed": 1.4, "run": 3.2, "room": 0.48, "body": true}}
+```
+
+`body` is `false` when it is left out, and then nothing about a picture changes. With it:
+
+* He sees his trunk, legs and feet when he looks down, with what he wears, and his whole shadow has a head. The one in the cast of the scene whose eyes the camera is needs a body there, as for hands that lift something.
+* The camera stays where it was. His body goes below it and never moves him. Only the nod of a step and its sound now come when a foot lands that one can see.
+* Each foot stands on the ground that stops him (`heaven_game::walker::ground`), also on a stair and on something that moves.
+* Hands of `Handles::hands` come out of the swing of his arms by their `much`, and go back into it. Staged hands keep the staged body, and his legs walk on below it unless they are at something that has its place. A `Ride` that `mounts` him has him as before, and while its `much` is below 1 he comes from how he stood.
+* Between a directed shot and his own eyes his body takes as long as the `glide` of the plan and at most 0.45 seconds. With a `glide` of 0, and after every cut, it is there at once.
+
+**Recordings.** How he goes comes from `BuildData/Motion/moves.json`, the file that `heaven_clip::moves` reads, fitted to him when his first scene opens. For a crouch, a jump and a climb with recordings of their own, name him under `own` in that file and have the clips of `Motion/leaps.json`:
+
+```json
+{"own": {"One": {"walk": "/Game/Clips/A_Walk", "hands": [0.3, 0.6]}}}
+```
+
+The name is that of his character, so `One` for `/Game/Cast/BP_One`. Without `own` he bends his knees and his back as far as his eyes go down, and his legs hang in the air. When `moves.json` or one of its clips does not open, the log says so and he walks with a plain gait that fits any body (`Moves::plain`). A pack lists that under what it lost.
+
+**A game with a loop of its own** does the same with `heaven_anim::own::Own`, or with a `Stage`:
+
+```rust
+stage.embodies(&root.join("BuildData")); // once is enough, and again costs nothing
+// In every picture, after `passed` and `mounts` and before `frame`. None while something else has him.
+let goes = walker.goes(&camera);
+let beat = stage.walks(Some(&goes), &|at| heaven_game::walker::ground(&solids, walker.feet, at));
+walker.treads(beat);
+```
+
+It follows what stops him and not what is drawn, so on ground that gives way his soles stay on the hard ground below or above that. Give `walks` another height where a game knows better.
+
 ## 11. A whole game: scenes, text and a window
 
 `heaven-play` puts everything together. A game fills in a `Host` and hands over the words of its command line:

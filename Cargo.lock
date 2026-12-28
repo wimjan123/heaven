@@ -857,6 +857,7 @@ dependencies = [
  "bytemuck",
  "cpal",
  "glam 0.34.4",
+ "heaven-anim",
  "heaven-asset",
  "heaven-scene",
  "jiff",

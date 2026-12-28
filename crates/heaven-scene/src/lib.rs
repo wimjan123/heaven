@@ -17,6 +17,7 @@ pub mod hours;
 mod library;
 mod location;
 pub mod mood;
+mod own;
 mod owned;
 mod pieces;
 pub mod place;
@@ -41,6 +42,11 @@ pub use ground::Ground;
 pub use heaven_anim::{
     Place as Stands,
     mount::{Fist, Holds, Mount},
+};
+/// The player who walks himself, for the body that goes with him.
+pub use heaven_anim::{
+    own::{Beat, Goes},
+    walk::{Air, Haul},
 };
 pub use heaven_asset::wrinkles;
 /// Where files lie, for whoever only reads them.
