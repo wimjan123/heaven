@@ -429,3 +429,23 @@ fn a_cut_in_the_middle_of_a_walk_keeps_how_far_she_looks() {
     let it = walker.anticipation();
     assert!(it.yaw_lead == 0.0 && it.lean.dot(LEFTWARD) > 0.02, "{it:?}");
 }
+
+#[test]
+fn feet_that_somebody_takes_over_stay_where_they_are_wherever_that_is() {
+    for from in [Vec2::ZERO, Vec2::new(12.0, -7.0)] {
+        let mut walker = walker(HorizonConfig::default());
+        let human = walker.moves().human.clone();
+        let mut pose = human.skeleton.rest();
+        *pose.bone(human.root) = Place::new(from.extend(0.0), Quat::from_rotation_z(0.2));
+        let before = human.place(&pose);
+        // A little beside them, as whoever comes out of a scene.
+        let here = now(from + Vec2::new(0.03, 0.03), Vec2::ZERO, 0.3);
+        walker.take_over(&pose, &here, &flat);
+        let mut out = Pose::default();
+        walker.step(&here, &flat, DT, &mut out);
+        for side in [0, 1] {
+            let far = human.sole(walker.posed(), side)[1].distance(human.sole(&before, side)[1]);
+            assert!(far < 0.01, "foot {side} went {far} m at {from}");
+        }
+    }
+}

@@ -6,7 +6,7 @@ use anyhow::Result;
 use glam::{EulerRot, Quat, Vec2, Vec3, Vec3Swizzles, vec2, vec3};
 use heaven_asset::Camera;
 use heaven_scene::{
-    Lies,
+    Air, Beat, Goes, Haul, Lies,
     atlas::ahead,
     solid::{Body, Solids},
 };
@@ -235,6 +235,10 @@ pub struct Walker {
     from: f32,
     /// Pairs of steps. The left foot lands at every whole one, the right one halfway.
     pub paces: f64,
+    /// How the feet go that one sees below him. Without a body he counts by the ground that he covers.
+    beat: Option<Beat>,
+    /// How what he stands on took him along since somebody last asked.
+    took: Option<glam::Affine3A>,
     eyes: Soft,
     /// The height of whoever films him from behind, and the ground he jumped from.
     films: Soft,
@@ -286,6 +290,8 @@ impl Walker {
             stood: None,
             from: lies.at.z,
             paces: 0.3,
+            beat: None,
+            took: None,
             eyes: Soft::default(),
             films: Soft::default(),
             jumps_from: lies.at.z,
@@ -320,11 +326,13 @@ impl Walker {
         self.leap.put(lies.at);
         (self.wants_low, self.low, self.lowered) = (false, false, 0.0);
         (self.seat, self.sits) = (None, 0.0);
+        (self.beat, self.took) = (None, None);
     }
 
     /// The world lies elsewhere from now on. He goes on as he walked, and nobody sees it.
     pub fn shift(&mut self, by: &Lies) {
         let high = by.at.z;
+        self.takes(glam::Affine3A::from_translation(by.at) * glam::Affine3A::from_rotation_z(by.yaw));
         self.feet = by.point(self.feet);
         self.speed = Lies::new(Vec3::ZERO, by.yaw).point(self.speed);
         (self.yaw, self.looked, self.body) = (around(self.yaw + by.yaw), around(self.looked + by.yaw), around(self.body + by.yaw));
@@ -609,8 +617,49 @@ impl Walker {
             let turn = course(change.transform_vector3(Vec3::Y));
             (self.yaw, self.body) = (around(self.yaw + turn), around(self.body + turn));
             self.rode = Some(change);
+            self.takes(change);
         }
         self.under = Some(now);
+    }
+
+    fn takes(&mut self, change: glam::Affine3A) {
+        self.took = Some(self.took.map_or(change, |before| change * before));
+    }
+
+    /// Where he is for the body below this view, whose turn is that of a camera. Ask it once for every picture.
+    pub fn goes(&mut self, eye: &Camera) -> Goes {
+        // A body at rest faces the other way than a view does.
+        let round = std::f32::consts::PI;
+        let leap = &self.leap;
+        let hauls = leap.climbs.map(|it| Haul {
+            edge: it.edge.at,
+            faces: around(course(it.edge.way.extend(0.0)) + round),
+            high: it.edge.high,
+            from: it.from,
+            comes: it.carries(),
+            to: it.edge.to,
+            share: it.since / it.long,
+        });
+        let lands = leap.lands.map(|it| it.0);
+        let air = Air { winds: leap.winds.is_some(), flies: leap.flies, jumped: leap.jumped, high: self.feet.z, up: self.speed.z, lands, hit: leap.hit, hauls };
+        Goes {
+            feet: self.feet,
+            speed: self.speed.xy(),
+            faces: around(self.yaw + round),
+            eyes: eye.eye,
+            looks: eye.turn * Quat::from_rotation_z(round),
+            low: self.low,
+            air,
+            rode: self.took.take(),
+        }
+    }
+
+    /// He counts his steps by the feet that one sees from now on, so that they sound when they land and his eyes nod with them.
+    pub fn treads(&mut self, beat: Option<Beat>) {
+        if let Some(begins) = beat.filter(|it| it.begins) {
+            self.paces = self.paces.floor() + f64::from(begins.phase);
+        }
+        self.beat = beat;
     }
 
     /// Where this point is after what he stands on took it along in the last step.
@@ -825,7 +874,14 @@ impl Walker {
             return false;
         }
         let was = self.paces;
-        self.paces += f64::from(pace * seconds / if self.low { LOW_PAIR } else { PAIRS[usize::from(pace > RUNS)] });
+        self.paces += match self.beat {
+            Some(beat) => {
+                // Never back, or a step would sound twice.
+                let late = (f64::from(beat.phase) - self.paces + 0.5).rem_euclid(1.0) - 0.5;
+                f64::from(beat.rate * seconds) * (1.0 + (4.0 * late).clamp(-0.5, 0.5))
+            }
+            None => f64::from(pace * seconds / if self.low { LOW_PAIR } else { PAIRS[usize::from(pace > RUNS)] }),
+        };
         (was * 2.0).floor() != (self.paces * 2.0).floor()
     }
 
@@ -1066,4 +1122,160 @@ pub fn ground(solids: &Solids, feet: Vec3, to: Vec2) -> f32 {
         here = at.with_z(floor.map_or(here.z, |it| it.high));
     }
     if stands { here.z } else { f32::NEG_INFINITY }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use glam::Affine3A;
+    use heaven_anim::{LEFT, Posed, RIGHT, mannequin, own::Own, walk::Moves};
+    use heaven_scene::solid::Shape;
+
+    use super::*;
+
+    const DT: f32 = 1.0 / 60.0;
+
+    /// A floor, eight treads ahead of him from a metre and a half on, the landing behind them and a plate that moves.
+    fn place() -> (Solids, usize) {
+        let mut boxes = vec![(vec3(0.0, 0.0, -0.1), vec3(20.0, 20.0, 0.2))];
+        boxes.extend((1..=8).map(|it| (vec3(0.0, 1.35 + 0.3 * it as f32, 0.085 * it as f32), vec3(2.0, 0.3, 0.17 * it as f32))));
+        boxes.push((vec3(0.0, 5.9, 0.68), vec3(2.0, 4.0, 1.36)));
+        boxes.push((vec3(-5.0, 0.0, 0.05), vec3(2.0, 2.0, 0.1)));
+        let sizes: Vec<Vec3> = boxes.iter().map(|it| it.1).collect();
+        let mut solids = Solids::new(Arc::new(move |name: &str| Some(Shape::block(Vec3::ZERO, sizes[name.parse::<usize>().ok()?]))));
+        let last = boxes.len() - 1;
+        let mut plate = 0;
+        for (index, (at, size)) in boxes.into_iter().enumerate() {
+            plate = solids.stand(&index.to_string(), Affine3A::from_translation(at), (-size / 2.0, size / 2.0), index == last);
+        }
+        solids.ready();
+        solids.fetch(Vec3::ZERO, 30.0);
+        (solids, plate)
+    }
+
+    fn walker(at: Vec3) -> Walker {
+        #[derive(serde::Deserialize)]
+        struct File {
+            body: leap::Numbers,
+        }
+        let leap = serde_json::from_str::<File>(include_str!("../tests/leaps.json")).unwrap().body;
+        let mut made = Walker::new(Gait { name: "One".into(), speed: 1.4, run_speed: 3.2, own_eyes: true, room: 0.48, leap }, Lies::new(at, 0.0));
+        made.on = Some(0);
+        made
+    }
+
+    struct Seen {
+        eye: Camera,
+        feet: Vec3,
+        steps: bool,
+        posed: Option<Posed>,
+        stands: [bool; 2],
+    }
+
+    /// One picture as a game makes it.
+    fn picture(walker: &mut Walker, own: Option<&mut Own>, solids: &Solids, way: Vec2) -> Seen {
+        let steps = walker.step(solids, &[], &Steer { way, ..Steer::default() }, DT);
+        let eye = walker.view(solids, &[], DT);
+        let (mut posed, mut stands) = (None, [false; 2]);
+        if let Some(own) = own {
+            let to = walker.goes(&eye);
+            own.step(&to, &|at| ground(solids, walker.feet, at), 0.0, Some(DT));
+            walker.treads(own.beat());
+            (posed, stands) = (own.pose().map(|it| own.human().place(it)), own.stands());
+        }
+        Seen { eye, feet: walker.feet, steps, posed, stands }
+    }
+
+    fn body() -> Own {
+        Own::new(Arc::new(Moves::plain(mannequin::human())))
+    }
+
+    #[test]
+    fn a_body_goes_up_a_real_stair_with_him_and_leaves_his_view_alone() {
+        let (solids, _) = place();
+        let human = mannequin::human();
+        let walk = |mut own: Option<Own>| {
+            let mut walker = walker(Vec3::ZERO);
+            walker.pitch = -0.9;
+            let way = |index: usize| if (30..330).contains(&index) { Vec2::Y } else { Vec2::ZERO };
+            (0..400).map(|index| picture(&mut walker, own.as_mut(), &solids, way(index))).collect::<Vec<_>>()
+        };
+        let (with, without) = (walk(Some(body())), walk(None));
+        assert!(with.last().unwrap().feet.z > 1.3, "he is up: {}", with.last().unwrap().feet);
+        for (index, (a, b)) in with.iter().zip(&without).enumerate() {
+            assert_eq!(a.feet, b.feet, "{index}: a body never moves him");
+            // He nods with other steps, and by no more than a nod.
+            assert!(a.eye.eye.distance(b.eye.eye) < 2.5 * (NODS + SWAYS), "{index}: {} and {}", a.eye.eye, b.eye.eye);
+            assert!(a.eye.turn.angle_between(b.eye.turn) < 0.02, "{index}");
+        }
+        let (mut landed, mut heard, mut treads) = (0, 0, std::collections::BTreeSet::new());
+        for (index, pair) in with.windows(2).enumerate() {
+            heard += usize::from(pair[1].steps);
+            let [was, now] = [&pair[0], &pair[1]].map(|it| it.posed.as_ref().unwrap());
+            for side in [LEFT, RIGHT] {
+                if !pair[1].stands[side] {
+                    continue;
+                }
+                let sole = human.sole(now, side)[1];
+                let high = ground(&solids, pair[1].feet, sole.xy());
+                assert!(sole.z > high - 0.01, "{index}: foot {side} is at {} in a tread of {high}", sole.z);
+                if pair[0].stands[side] {
+                    let ball = |it: &Posed| it.bone(human.ball[side]).at;
+                    let slid =
+                        human.sole(was, side).iter().zip(human.sole(now, side)).map(|(a, b)| a.distance(b)).fold(ball(was).distance(ball(now)), f32::min);
+                    assert!(slid < 0.012, "{index}: foot {side} slides {slid} m");
+                } else {
+                    landed += 1;
+                    treads.insert((sole.z / 0.17).round() as i32);
+                }
+            }
+        }
+        assert!(treads.len() >= 7, "his feet were on {treads:?}");
+        assert!(landed >= 8 && heard.abs_diff(landed) <= 3, "{heard} steps sound and {landed} feet land");
+    }
+
+    #[test]
+    fn he_jumps_and_his_feet_leave_the_ground_with_him() {
+        let (solids, _) = place();
+        let human = mannequin::human();
+        let (mut walker, mut own) = (walker(vec3(0.0, -5.0, 0.0)), body());
+        (0..20).for_each(|_| drop(picture(&mut walker, Some(&mut own), &solids, Vec2::ZERO)));
+        walker.jump();
+        let all: Vec<_> = (0..90).map(|_| picture(&mut walker, Some(&mut own), &solids, Vec2::ZERO)).collect();
+        let top = all.iter().max_by(|a, b| a.feet.z.total_cmp(&b.feet.z)).unwrap();
+        let sole = |it: &Seen| human.sole(it.posed.as_ref().unwrap(), LEFT)[1].z;
+        assert!(top.feet.z > 0.4 && sole(top) > top.feet.z - 0.05, "{} over {}", sole(top), top.feet.z);
+        assert!(all.last().unwrap().stands == [true; 2] && sole(all.last().unwrap()).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_plate_that_moves_takes_his_feet_along() {
+        let (mut solids, plate) = place();
+        let human = mannequin::human();
+        let (mut walker, mut own) = (walker(vec3(-5.0, 0.0, 0.1)), body());
+        (0..60).for_each(|_| drop(picture(&mut walker, Some(&mut own), &solids, Vec2::ZERO)));
+        let first = picture(&mut walker, Some(&mut own), &solids, Vec2::ZERO);
+        let home = solids.place(plate);
+        for index in 1..=60 {
+            let by = Affine3A::from_translation(vec3(0.0, -0.02, 0.005) * index as f32);
+            solids.shift(plate, by * home);
+            let now = picture(&mut walker, Some(&mut own), &solids, Vec2::ZERO);
+            for side in [LEFT, RIGHT] {
+                let [was, is] = [&first, &now].map(|it| human.sole(it.posed.as_ref().unwrap(), side)[1]);
+                assert!(by.transform_point3(was).distance(is) < 0.012, "{index}: foot {side} is at {is} and not at {}", by.transform_point3(was));
+            }
+        }
+    }
+
+    #[test]
+    fn nobody_has_a_body_whose_game_does_not_ask_for_one() {
+        let read = |text: &str| serde_json::from_str::<About>(text).unwrap().walk;
+        assert!(!read(r#"{"player": "One", "first": "First"}"#).body);
+        assert!(!read(r#"{"player": "One", "first": "First", "walk": {"speed": 1.2}}"#).body);
+        assert!(read(r#"{"player": "One", "first": "First", "walk": {"body": true}}"#).body);
+        let mut walker = walker(Vec3::ZERO);
+        walker.treads(None);
+        assert!(walker.beat.is_none());
+    }
 }

@@ -53,6 +53,11 @@ impl Melt {
 
     /// Lays what is left of the pose before over a new one. Both have their root in the world.
     pub fn pass(&mut self, human: &Human, dt: f32, pose: &mut Pose) {
+        self.pass_with(human, dt, pose, smooth);
+    }
+
+    /// The upper body can follow its own timing while the feet still take one step after the other.
+    pub(crate) fn pass_with(&mut self, human: &Human, dt: f32, pose: &mut Pose, ease: fn(f32) -> f32) {
         if self.seconds > 0.0 {
             if self.from.is_none() {
                 let before =
@@ -80,7 +85,7 @@ impl Melt {
                 self.seconds = 0.0;
                 self.from = None;
             } else if let Some(from) = &self.from {
-                lay(human, from, share, pose);
+                lay(human, from, share, ease(share), pose);
             }
         }
         self.shown = Some(pose.clone());
@@ -91,11 +96,11 @@ fn short(turn: Quat) -> Quat {
     if turn.w < 0.0 { -turn } else { turn }
 }
 
-fn lay(human: &Human, from: &From, share: f32, pose: &mut Pose) {
+fn lay(human: &Human, from: &From, share: f32, body: f32, pose: &mut Pose) {
     let mut posed = Posed::default();
     pose.place(&human.skeleton, &mut posed);
     let feet = [LEFT, RIGHT].map(|side| *posed.bone(human.leg[side].end));
-    let left = 1.0 - smooth(share);
+    let left = 1.0 - body;
     for (bone, off) in from.offsets.iter().enumerate() {
         let own = pose.bone(bone as u16);
         own.turn = (Quat::IDENTITY.slerp(off.turn, left) * own.turn).normalize();

@@ -17,6 +17,7 @@ use heaven_game::{
     saves::{self, Kept},
     settings,
     sound::{Heard, Mixer, Order, Score, World},
+    walker,
 };
 use heaven_gpu::{Gpu, Mistake, Timing};
 use heaven_render::{Camera, Frame, MaterialId, Photo, ShapeId, Thing};
@@ -319,7 +320,10 @@ impl Table {
     /// Lets time pass until this second of the clock. True when something happened that the sound has to know.
     pub fn until(&mut self, now: f64) -> Result<bool> {
         let name = self.scene().to_owned();
-        let plan = &self.session.stage(&name)?.stage.plan;
+        let stage = self.session.stage(&name)?.stage;
+        let walk = self.game.about.walk;
+        self.game.traces.drawn_feet = walk.body && stage.embodies(walk.recordings.then(|| self.host.root.join("BuildData")).as_deref());
+        let plan = &stage.plan;
         let before = self.game.happened.len();
         if self.sits.otherwise.is_some() || !self.sits.answers.is_empty() {
             let wants = self.sits.heads_for(&self.game.play, plan);
@@ -386,6 +390,20 @@ impl Table {
             let staged = stage.plan.beat_at(second).and_then(|it| game.staging.hands.get(&stage.plan.beats()[it].id).copied()).filter(|_| !lifts);
             (lifts || staged.is_some()).then(|| Carry { feet, eyes: camera.eye, looks: camera.turn * round, hands, staged })
         });
+        if game.traces.drawn_feet {
+            // Whoever gets on something is on his feet until that has all of him.
+            let rides = game.ride.as_ref().is_some_and(|it| it.view().is_some()) && stage.mounts.iter().all(|it| it.1.much >= 1.0);
+            let goes =
+                own.as_ref().zip(game.roam.as_mut()).filter(|(_, roam)| roam.walker.own_eyes && !rides).map(|((camera, _), roam)| roam.walker.goes(camera));
+            let ground = |at: Vec2| game.roam.as_ref().map_or(f32::NEG_INFINITY, |it| walker::ground(&it.ground.solids, it.walker.feet, at));
+            let beat = stage.walks(goes.as_ref(), &ground);
+            if let Some(roam) = &mut game.roam {
+                roam.walker.treads(beat);
+                if stage.tracks.as_ref().is_some_and(|it| it.place == roam.ground.name) {
+                    stage.footprints(&roam.ground.solids);
+                }
+            }
+        }
         stage.eyes = own.as_ref().map(|it| it.0.eye);
         stage.frame(second, &mut self.frame);
         game.traces.tracks = stage.tracks.take();

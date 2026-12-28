@@ -151,6 +151,8 @@ impl World {
 /// The same while somebody plays, with the ground of the place where he is.
 #[derive(Default)]
 pub struct Traces {
+    /// The picture supplies the actual soles after posing the legs. Otherwise the game uses the walker's steps.
+    pub drawn_feet: bool,
     /// What the weather does to soft ground now. Nothing, until a game says otherwise.
     pub weather: Settles,
     world: World,
