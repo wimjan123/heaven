@@ -23,15 +23,20 @@ const RED: Ink = [1.0, 0.0, 0.0, 1.0];
 const GREEN: Ink = [0.0, 1.0, 0.0, 1.0];
 const BLUE: Ink = [0.0, 0.0, 1.0, 1.0];
 
-static TURN: Mutex<()> = Mutex::new(());
+type SharedDesk = (Gpu, Renderer, FontId, FontId, Fonts);
+
+static DESK: Mutex<Option<SharedDesk>> = Mutex::new(None);
+
+enum DeskState {
+    Shared(MutexGuard<'static, Option<SharedDesk>>),
+    Owned { owned: Box<(Gpu, Option<Renderer>)>, _turn: MutexGuard<'static, Option<SharedDesk>> },
+}
 
 struct Desk {
-    gpu: Gpu,
-    renderer: Option<Renderer>,
+    state: DeskState,
     book: FontId,
     bold: FontId,
     fonts: Fonts,
-    _turn: MutexGuard<'static, ()>,
 }
 
 impl Desk {
@@ -39,33 +44,71 @@ impl Desk {
         if std::env::var_os("HEAVEN_NO_CARD").is_some() {
             return None;
         }
-        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut gpu = Gpu::new(None).unwrap();
-        let mut fonts = Fonts::empty();
-        let book = fonts.add(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/..", "/heaven-asset/tests/fixtures/book.ttf")).to_vec()).unwrap();
-        let bold = fonts.add(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/..", "/heaven-asset/tests/fixtures/bold.ttf")).to_vec()).unwrap();
-        let mut config = RenderConfig::new([256, 144], Settle::Patience(1)).with_fonts(fonts.clone());
+        let mut guard = DESK.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(extra) = extra {
-            config = config.with_extra_shaders(extra);
+            let mut gpu = Gpu::new(None).unwrap();
+            let mut fonts = Fonts::empty();
+            let book = fonts.add(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/..", "/heaven-asset/tests/fixtures/book.ttf")).to_vec()).unwrap();
+            let bold = fonts.add(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/..", "/heaven-asset/tests/fixtures/bold.ttf")).to_vec()).unwrap();
+            let config = RenderConfig::new([256, 144], Settle::Patience(1)).with_fonts(fonts.clone()).with_extra_shaders(extra);
+            let renderer = Renderer::with_config(&mut gpu, config).unwrap();
+            return Some(Self { book, bold, fonts, state: DeskState::Owned { owned: Box::new((gpu, Some(renderer))), _turn: guard } });
         }
-        let renderer = Renderer::with_config(&mut gpu, config).unwrap();
-        Some(Self { gpu, renderer: Some(renderer), book, bold, fonts, _turn: turn })
+        match guard.as_mut() {
+            Some((gpu, renderer, _, _, fonts)) => {
+                if renderer.size() != [256, 144] {
+                    renderer.resize(gpu, [256, 144]).unwrap();
+                }
+                renderer.reset(gpu, Settle::Patience(1)).unwrap();
+                renderer.wear_fonts(fonts.clone());
+            }
+            None => {
+                let mut gpu = Gpu::new(None).unwrap();
+                let mut fonts = Fonts::empty();
+                let book = fonts.add(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/..", "/heaven-asset/tests/fixtures/book.ttf")).to_vec()).unwrap();
+                let bold = fonts.add(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/..", "/heaven-asset/tests/fixtures/bold.ttf")).to_vec()).unwrap();
+                let config = RenderConfig::new([256, 144], Settle::Patience(1)).with_fonts(fonts.clone());
+                let renderer = Renderer::with_config(&mut gpu, config).unwrap();
+                *guard = Some((gpu, renderer, book, bold, fonts));
+            }
+        }
+        let (_, _, book, bold, fonts) = guard.as_ref().unwrap();
+        let (book, bold, fonts) = (*book, *bold, fonts.clone());
+        Some(Self { state: DeskState::Shared(guard), book, bold, fonts })
+    }
+
+    fn parts(&mut self) -> (&mut Gpu, &mut Renderer) {
+        match &mut self.state {
+            DeskState::Shared(guard) => {
+                let (gpu, renderer, _, _, _) = guard.as_mut().unwrap();
+                (gpu, renderer)
+            }
+            DeskState::Owned { owned, .. } => {
+                let (gpu, renderer) = &mut **owned;
+                (gpu, renderer.as_mut().unwrap())
+            }
+        }
+    }
+
+    fn gpu(&mut self) -> &mut Gpu {
+        self.parts().0
     }
 
     fn renderer(&mut self) -> &mut Renderer {
-        self.renderer.as_mut().unwrap()
+        self.parts().1
     }
 
     fn image(&mut self, size: [u32; 2], pixels: &[u8]) -> ImageId {
-        self.renderer.as_mut().unwrap().image(&self.gpu, &Picture::new(size, pixels).unwrap()).unwrap()
+        let (gpu, renderer) = self.parts();
+        renderer.image(gpu, &Picture::new(size, pixels).unwrap()).unwrap()
     }
 
     /// What a canvas of this size shows.
     fn canvas(&mut self, size: [u32; 2], strokes: &[Stroke]) -> Shown {
-        let renderer = self.renderer.as_mut().unwrap();
-        let id = renderer.canvas(&self.gpu, size).unwrap();
-        renderer.draw_canvas(&mut self.gpu, id, strokes).unwrap();
-        let pixels = renderer.read_image(&mut self.gpu, id).unwrap();
+        let (gpu, renderer) = self.parts();
+        let id = renderer.canvas(gpu, size).unwrap();
+        renderer.draw_canvas(gpu, id, strokes).unwrap();
+        let pixels = renderer.read_image(gpu, id).unwrap();
         renderer.drop_image(id);
         Shown { size, pixels }
     }
@@ -73,18 +116,33 @@ impl Desk {
     /// The same over a black picture.
     fn screen(&mut self, strokes: Vec<Stroke>, blending: Blending) -> Shown {
         let frame = Frame { camera: Camera::looking(Vec3::new(0.0, -3.0, 1.0), Vec3::ZERO, 0.4), words: strokes, blending, ..Default::default() };
-        let renderer = self.renderer.as_mut().unwrap();
-        renderer.draw(&mut self.gpu, &frame).unwrap();
-        Shown { size: renderer.size(), pixels: renderer.read(&mut self.gpu).unwrap() }
+        let (gpu, renderer) = self.parts();
+        renderer.draw(gpu, &frame).unwrap();
+        Shown { size: renderer.size(), pixels: renderer.read(gpu).unwrap() }
     }
 }
 
 impl Drop for Desk {
     fn drop(&mut self) {
-        let wrong = self.gpu.mistake();
-        self.renderer.take().unwrap().close(&self.gpu);
-        if !std::thread::panicking() {
-            wrong.unwrap();
+        match &mut self.state {
+            DeskState::Shared(guard) => {
+                if let Some((gpu, _renderer, _, _, _)) = guard.as_mut() {
+                    let wrong = gpu.mistake();
+                    if !std::thread::panicking() {
+                        wrong.unwrap();
+                    }
+                }
+            }
+            DeskState::Owned { owned, .. } => {
+                let (gpu, renderer) = &mut **owned;
+                let wrong = gpu.mistake();
+                if let Some(renderer) = renderer.take() {
+                    renderer.close(gpu);
+                }
+                if !std::thread::panicking() {
+                    wrong.unwrap();
+                }
+            }
         }
     }
 }
@@ -225,7 +283,7 @@ fn many_pictures_at_once_and_none_that_was_taken_away() {
     desk.canvas([16, 16], &[card(rect(0.0, 0.0, 16.0, 16.0), Fill::image(disc))]).is(8, 8, [0; 4], 0);
 
     // More of them than there are numbers for textures, one after the other.
-    let before = desk.gpu.holding();
+    let before = desk.gpu().holding();
     for _ in 0..36 {
         let some: Vec<_> = (0..256).map(|_| desk.image([4, 4], &[90; 64])).collect();
         desk.canvas([4, 4], &[card(rect(0.0, 0.0, 4.0, 4.0), Fill::image(some[255]))]).is(2, 2, [53, 53, 53, 90], 1);
@@ -233,30 +291,30 @@ fn many_pictures_at_once_and_none_that_was_taken_away() {
     }
     desk.canvas([4, 4], &[]);
     desk.canvas([4, 4], &[]);
-    desk.gpu.idle();
-    let after = desk.gpu.holding();
+    desk.gpu().idle();
+    let after = desk.gpu().holding();
     assert!(after.0 <= before.0 + 4 && after.1 <= before.1 + 4, "the card held {before:?} and now {after:?}");
 }
 
 #[test]
 fn dropping_a_queued_picture_cancels_the_upload_and_releases_its_name() {
     let Some(mut desk) = Desk::new(None) else { return };
-    desk.gpu.idle();
-    let before = desk.gpu.holding();
+    desk.gpu().idle();
+    let before = desk.gpu().holding();
     for _ in 0..64 {
         let id = desk.image([4, 4], &[255; 64]);
         desk.renderer().name_image("pending", id).unwrap();
         desk.renderer().drop_image(id);
         assert!(!desk.renderer().has_texture("pending"));
     }
-    desk.gpu.idle();
-    assert_eq!(desk.gpu.holding(), before);
+    desk.gpu().idle();
+    assert_eq!(desk.gpu().holding(), before);
 }
 
 #[test]
 fn canvases_run_once_in_order_even_on_a_cut() {
     let Some(mut desk) = Desk::new(None) else { return };
-    let (gpu, renderer) = (&mut desk.gpu, desk.renderer.as_mut().unwrap());
+    let (gpu, renderer) = desk.parts();
     assert!(renderer.canvas(gpu, [0, 8]).is_err());
     let a = renderer.canvas(gpu, [64, 64]).unwrap();
     let b = renderer.canvas(gpu, [8, 8]).unwrap();
@@ -394,20 +452,21 @@ fn moving_text_by_a_fraction_filters_the_same_glyphs() {
 #[test]
 fn atlas_pages_are_reused_only_after_the_previous_canvas_has_read_them() {
     let Some(mut desk) = Desk::new(None) else { return };
-    let (gpu, renderer) = (&mut desk.gpu, desk.renderer.as_mut().unwrap());
+    let (book, bold, mut fonts) = (desk.book, desk.bold, desk.fonts.clone());
+    let (gpu, renderer) = desk.parts();
     let size = [128, 128];
     let mut jobs = Vec::new();
     for index in 0..2 {
         // Each W is wider and taller than half a page. Eight unique sizes pin more than the six cached pages.
-        let mut strokes = vec![write("R", desk.book, 100.0, vec2(10.0, 100.0), WHITE)];
+        let mut strokes = vec![write("R", book, 100.0, vec2(10.0, 100.0), WHITE)];
         for i in 0..8 {
-            strokes.push(write("W", desk.bold, (1600 + index * 100 + i * 10) as f32, vec2(200.0, 200.0), RED));
+            strokes.push(write("W", bold, (1600 + index * 100 + i * 10) as f32, vec2(200.0, 200.0), RED));
         }
         jobs.push(Canvas { image: renderer.canvas(gpu, size).unwrap(), strokes });
     }
     let frame = Frame { camera: Camera::looking(Vec3::new(0.0, -3.0, 1.0), Vec3::ZERO, 0.4), canvases: jobs, ..Default::default() };
     renderer.draw(gpu, &frame).unwrap();
-    let wanted = painted(&mut desk.fonts, "R", desk.book, 100.0, [10, 100], size);
+    let wanted = painted(&mut fonts, "R", book, 100.0, [10, 100], size);
     for job in &frame.canvases {
         let rgba = renderer.read_image(gpu, job.image).unwrap();
         assert!(rgba.chunks_exact(4).zip(&wanted).all(|(pixel, alpha)| pixel[3].abs_diff(*alpha) <= 1));
@@ -477,8 +536,12 @@ fn a_pass_of_somebody_else_is_a_stroke_like_any_other() {
     std::fs::write(folder.0.join("stripes.slang"), STRIPES).unwrap();
     let Some(mut desk) = Desk::new(Some(&folder.0)) else { return };
     let green = desk.image([1, 1], &[0, 255, 0, 255]);
-    let pass = desk.renderer.as_mut().unwrap().pass(&desk.gpu, "stripes.slang").unwrap();
-    assert_eq!(desk.renderer.as_mut().unwrap().pass(&desk.gpu, "stripes.slang").unwrap(), pass);
+    let pass = {
+        let (gpu, renderer) = desk.parts();
+        let pass = renderer.pass(gpu, "stripes.slang").unwrap();
+        assert_eq!(renderer.pass(gpu, "stripes.slang").unwrap(), pass);
+        pass
+    };
     let data: Arc<[u8]> = bytemuck::cast_slice(&[1.0f32, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0]).into();
     let own = |rect| Stroke::Own { rect, pass, data: data.clone(), images: [None, Some(green), None, None] };
     let empty = [(0.0, 10.0), (10.0, 0.0), (-0.25, 10.0), (10.0, -0.25)].map(|(w, h)| own(rect(3.5, 3.5, w, h)));
@@ -500,12 +563,17 @@ fn a_pass_of_somebody_else_is_a_stroke_like_any_other() {
 
     // Somebody changes the file while it runs.
     std::fs::write(folder.0.join("stripes.slang"), STRIPES.replace("< 0.5 ?", "> 0.5 ?")).unwrap();
-    let renderer = desk.renderer.as_mut().unwrap();
-    assert!(renderer.refresh(&desk.gpu).unwrap());
+    {
+        let (gpu, renderer) = desk.parts();
+        assert!(renderer.refresh(gpu).unwrap());
+    }
     check(&desk.canvas([80, 40], &all), blue, red);
     desk.renderer().drop_image(green);
     desk.canvas([80, 40], &all).is(50, 30, blue, 0);
-    assert!(desk.renderer.as_mut().unwrap().pass(&desk.gpu, "nothing.slang").is_err());
+    {
+        let (gpu, renderer) = desk.parts();
+        assert!(renderer.pass(gpu, "nothing.slang").is_err());
+    }
 }
 
 /// A square of two metres that stands up, with a whole picture on it.
@@ -526,7 +594,8 @@ fn the_next_moving_board_is_identical_with_and_without_a_pause() {
     use heaven_render::Base;
     let sequence = |pause| {
         let mut desk = Desk::new(None)?;
-        let (gpu, renderer) = (&mut desk.gpu, desk.renderer.as_mut().unwrap());
+        let book = desk.book;
+        let (gpu, renderer) = desk.parts();
         let paint = renderer.material(pack::Material {
             kind: "plain".into(),
             values: BTreeMap::from([("color".into(), vec![1.0, 0.1, 0.05]), ("glow_low".into(), vec![1.0]), ("glow_high".into(), vec![1.0])]),
@@ -540,7 +609,7 @@ fn the_next_moving_board_is_identical_with_and_without_a_pause() {
         if pause {
             let mut keep = Frame { base: Base::Keep, ..Default::default() };
             for i in 0..5 {
-                keep.words = vec![write("R", desk.book, 50.0, vec2(20.0 + i as f32 * 36.0, 72.0), WHITE)];
+                keep.words = vec![write("R", book, 50.0, vec2(20.0 + i as f32 * 36.0, 72.0), WHITE)];
                 renderer.draw(gpu, &keep).unwrap();
             }
             keep.words.clear();
@@ -559,7 +628,7 @@ fn the_next_moving_board_is_identical_with_and_without_a_pause() {
 #[test]
 fn a_canvas_hangs_on_a_wall_and_changes_there() {
     let Some(mut desk) = Desk::new(None) else { return };
-    let (gpu, renderer) = (&mut desk.gpu, desk.renderer.as_mut().unwrap());
+    let (gpu, renderer) = desk.parts();
     let canvas = renderer.canvas(gpu, [512, 512]).unwrap();
     renderer.name_image("on the wall", canvas).unwrap();
     let paint = renderer.material(pack::Material {
@@ -598,7 +667,7 @@ fn two_hundred_marks_take_less_than_a_millisecond() {
     let Some(mut desk) = Desk::new(None) else { return };
     let (book, bold) = (desk.book, desk.bold);
     let photo = desk.image([512, 512], &[120, 90, 60, 255].repeat(512 * 512));
-    let (gpu, renderer) = (&mut desk.gpu, desk.renderer.as_mut().unwrap());
+    let (gpu, renderer) = desk.parts();
     renderer.resize(gpu, [1920, 1080]).unwrap();
     let mut strokes = Vec::new();
     for it in 0..40 {

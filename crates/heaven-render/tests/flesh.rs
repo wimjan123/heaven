@@ -69,14 +69,12 @@ fn bones(bent: f32) -> [Affine3A; 2] {
     [Affine3A::IDENTITY, Affine3A::from_translation(middle) * Affine3A::from_rotation_y(bent) * Affine3A::from_translation(-middle)]
 }
 
-static TURN: Mutex<()> = Mutex::new(());
+static STUDIO: Mutex<Option<(Gpu, Renderer)>> = Mutex::new(None);
 
 struct Room {
-    gpu: Gpu,
-    renderer: Option<Renderer>,
+    guard: MutexGuard<'static, Option<(Gpu, Renderer)>>,
     skin: ShapeId,
     cores: Vec<Vec3>,
-    _turn: Option<MutexGuard<'static, ()>>,
 }
 
 impl Room {
@@ -84,15 +82,23 @@ impl Room {
         if std::env::var_os("HEAVEN_NO_CARD").is_some() {
             return None;
         }
-        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-        Some(Self::open(settle, Some(turn)))
+        let mut guard = STUDIO.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_mut() {
+            Some((gpu, renderer)) => renderer.reset(gpu, settle).unwrap(),
+            None => {
+                let mut gpu = Gpu::new(None).unwrap();
+                let renderer = Renderer::new(&mut gpu, &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders"), SIZE, settle).unwrap();
+                *guard = Some((gpu, renderer));
+            }
+        }
+        let (gpu, renderer) = guard.as_mut().unwrap();
+        let (skin, cores) = Self::add(gpu, renderer, RADIUS);
+        Some(Self { guard, skin, cores })
     }
 
-    fn open(settle: Settle, turn: Option<MutexGuard<'static, ()>>) -> Self {
-        let mut gpu = Gpu::new(None).unwrap();
-        let mut renderer = Renderer::new(&mut gpu, &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders"), SIZE, settle).unwrap();
-        let (skin, cores) = Self::add(&mut gpu, &mut renderer, RADIUS);
-        Self { gpu, renderer: Some(renderer), skin, cores, _turn: turn }
+    fn parts(&mut self) -> (&mut Gpu, &mut Renderer) {
+        let (gpu, renderer) = self.guard.as_mut().unwrap();
+        (gpu, renderer)
     }
 
     fn add(gpu: &mut Gpu, renderer: &mut Renderer, far: f32) -> (ShapeId, Vec<Vec3>) {
@@ -132,9 +138,9 @@ impl Room {
     }
 
     fn draw(&mut self, frame: &Frame) -> Vec<Vec3> {
-        let renderer = self.renderer.as_mut().unwrap();
-        renderer.draw(&mut self.gpu, frame).unwrap();
-        renderer.read_points(&mut self.gpu, 7).unwrap()
+        let (gpu, renderer) = self.parts();
+        renderer.draw(gpu, frame).unwrap();
+        renderer.read_points(gpu, 7).unwrap()
     }
 
     /// Where the skin and its cores are with nothing around.
@@ -152,8 +158,11 @@ impl Room {
 
 impl Drop for Room {
     fn drop(&mut self) {
-        if let Some(renderer) = self.renderer.take() {
-            renderer.close(&self.gpu);
+        if let Some((gpu, _)) = self.guard.as_ref() {
+            let wrong = gpu.mistake();
+            if !std::thread::panicking() {
+                wrong.unwrap();
+            }
         }
     }
 }
@@ -315,20 +324,19 @@ fn a_picture_without_contact_stays_the_same_to_the_bit() {
     if std::env::var_os("HEAVEN_NO_CARD").is_some() {
         return;
     }
-    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let take = |edit: &dyn Fn(&mut Frame)| {
-        let mut room = Room::open(Settle::Patience(4), None);
+        let mut room = Room::new(Settle::Patience(4)).unwrap();
         let mut frame = room.frame(0.5, vec![]);
         edit(&mut frame);
         let skin = room.draw(&frame);
-        (skin, room.renderer.as_ref().unwrap().read_light(&mut room.gpu).unwrap())
+        let (gpu, renderer) = room.parts();
+        (skin, renderer.read_light(gpu).unwrap())
     };
     let nobody = take(&|frame| frame.flesh.clear());
     assert!(take(&|_| ()) == nobody, "a list of nothing");
     let apart =
         |frame: &mut Frame| frame.flesh[0].firm = vec![at(Hull::Box(Vec3::splat(0.01)), Vec3::new(0.03, 0.0, -0.05)), at(Hull::Ball(0.01), Vec3::Y * 0.04)];
     assert!(take(&apart) == nobody, "something that does not touch her");
-    drop(turn);
 }
 
 #[test]
@@ -342,7 +350,10 @@ fn motion_is_from_where_the_skin_was_drawn_to_where_it_is() {
     for (picture, in_by) in [0.001, 0.0022, 0.0022, 0.0022].into_iter().enumerate() {
         (frame.flesh[0].firm, frame.seconds) = (wall(in_by), (picture + 1) as f32 / 60.0);
         let skin = room.draw(&frame);
-        let (motion, size) = room.renderer.as_ref().unwrap().read_motion(&mut room.gpu).unwrap();
+        let (motion, size) = {
+            let (gpu, renderer) = room.parts();
+            renderer.read_motion(gpu).unwrap()
+        };
         let camera = frame.camera;
         let pixel = |at: Vec3| {
             let there = camera.turn.inverse() * (at - camera.eye);
@@ -369,17 +380,24 @@ fn motion_is_from_where_the_skin_was_drawn_to_where_it_is() {
 #[test]
 fn what_is_worn_stays_outside_the_skin_below_it() {
     let Some(mut room) = Room::new(Settle::Patience(1)) else { return };
-    let renderer = room.renderer.as_mut().unwrap();
-    let (sleeve, _) = Room::add(&mut room.gpu, renderer, RADIUS + 0.0008);
+    let skin_id = room.skin;
     let count = room.cores.len();
-    // Three and a half millimetres in.
-    renderer.tuck(&room.gpu, room.skin, &vec![64; count]).unwrap();
+    let sleeve = {
+        let (gpu, renderer) = room.parts();
+        let (sleeve, _) = Room::add(gpu, renderer, RADIUS + 0.0008);
+        // Three and a half millimetres in.
+        renderer.tuck(gpu, skin_id, &vec![64; count]).unwrap();
+        sleeve
+    };
     for (name, bent, firm) in cases() {
         let mut frame = room.frame(bent, firm.clone());
         frame.things.push(Thing { id: 8, shape: sleeve, ..frame.things[0].clone() });
         frame.flesh.push(Flesh { on: 8, firm: firm.clone() });
         let skin = room.draw(&frame);
-        let cloth = room.renderer.as_ref().unwrap().read_points(&mut room.gpu, 8).unwrap();
+        let cloth = {
+            let (gpu, renderer) = room.parts();
+            renderer.read_points(gpu, 8).unwrap()
+        };
         let through = |at: &Vec3| firm.iter().map(|it| -off(&it.hull, it.place.inverse().transform_point3(*at))).fold(f32::MIN, f32::max);
         assert!(cloth.iter().all(|it| through(it) < LEAST), "{name} goes through the sleeve");
         assert!(cloth.iter().chain(&skin).all(|it| it.is_finite()));
@@ -402,14 +420,16 @@ fn skin_that_is_tucked_past_its_bone_never_comes_out() {
     let Some(mut room) = Room::new(Settle::Patience(1)) else { return };
     let line = Some([Vec3::Z * -0.030, Vec3::new(LONG / 2.0, 0.0, -0.030)]);
     let next = Some([Vec3::new(LONG / 2.0, 0.0, -0.030), Vec3::new(LONG, 0.0, -0.030)]);
-    let renderer = room.renderer.as_mut().unwrap();
-    let paint = renderer.material(pack::Material { kind: "flesh".into(), ..Default::default() });
-    let [arm, sleeve] = [0.040, 0.042].map(|far| {
-        let blobs = finger(far);
-        let shape = renderer.shape(&mut room.gpu, "arm", &blobs, vec![paint]).unwrap();
-        renderer.flesh(&room.gpu, shape, &cores(&blobs, &[line, next]).unwrap()).unwrap();
-        shape
-    });
+    let [arm, sleeve] = {
+        let (gpu, renderer) = room.parts();
+        let paint = renderer.material(pack::Material { kind: "flesh".into(), ..Default::default() });
+        [0.040, 0.042].map(|far| {
+            let blobs = finger(far);
+            let shape = renderer.shape(gpu, "arm", &blobs, vec![paint]).unwrap();
+            renderer.flesh(gpu, shape, &cores(&blobs, &[line, next]).unwrap()).unwrap();
+            shape
+        })
+    };
     let rest: Vec<Vec3> = finger(0.040).get::<[f32; 3]>("points").unwrap().iter().map(|it| Vec3::from(*it)).collect();
     let below: Vec<usize> = (0..rest.len()).filter(|it| (0.01..0.05).contains(&rest[*it].x) && rest[*it].z < -0.038).collect();
     assert!(below.len() > 10);
@@ -419,14 +439,21 @@ fn skin_that_is_tucked_past_its_bone_never_comes_out() {
     // And one on the far side of the arm, which that skin has nothing to do with.
     let over = at(Hull::Box(Vec3::new(0.1, 0.1, 0.0005)), Vec3::new(0.03, 0.0, 0.037));
     for tuck in [64u8, 128, 182, 220, 255] {
-        room.renderer.as_mut().unwrap().tuck(&room.gpu, arm, &vec![tuck; rest.len()]).unwrap();
+        {
+            let (gpu, renderer) = room.parts();
+            renderer.tuck(gpu, arm, &vec![tuck; rest.len()]).unwrap();
+        }
         let mut draw = |firm: Vec<Firm>| {
             let mut frame = room.frame(0.0, firm.clone());
             frame.things[0].shape = arm;
             frame.things.push(Thing { id: 8, shape: sleeve, ..frame.things[0].clone() });
             frame.flesh.push(Flesh { on: 8, firm });
             let skin = room.draw(&frame);
-            (skin, room.renderer.as_ref().unwrap().read_points(&mut room.gpu, 8).unwrap())
+            let cloth = {
+                let (gpu, renderer) = room.parts();
+                renderer.read_points(gpu, 8).unwrap()
+            };
+            (skin, cloth)
         };
         let (bare, _) = draw(vec![]);
         let (skin, cloth) = draw(vec![board.clone()]);
@@ -491,13 +518,16 @@ fn kept(skin: f32, gap: f32) -> Blobs {
 fn cloth_that_is_kept_off_the_skin_stays_before_a_wall() {
     let Some(mut room) = Room::new(Settle::Patience(1)) else { return };
     let blobs = kept(0.030, 0.005);
-    let renderer = room.renderer.as_mut().unwrap();
-    let paint = renderer.material(pack::Material { kind: "flesh".into(), ..Default::default() });
-    let shape = renderer.shape(&mut room.gpu, "kept", &blobs, vec![paint]).unwrap();
+    let shape = {
+        let (gpu, renderer) = room.parts();
+        let paint = renderer.material(pack::Material { kind: "flesh".into(), ..Default::default() });
+        renderer.shape(gpu, "kept", &blobs, vec![paint]).unwrap()
+    };
     let inside = cores(&blobs, &[Some([Vec3::ZERO, Vec3::X * 0.12])]).unwrap();
     for with_cores in [false, true] {
         if with_cores {
-            room.renderer.as_mut().unwrap().flesh(&room.gpu, shape, &inside).unwrap();
+            let (gpu, renderer) = room.parts();
+            renderer.flesh(gpu, shape, &inside).unwrap();
         }
         let count = inside.len() / 2;
         let wall = at(Hull::Box(Vec3::new(0.03, 0.1, 0.0005)), Vec3::new(0.06, 0.0, -0.0285));
@@ -529,8 +559,8 @@ fn something_firm_that_is_stretched_or_flat_is_refused() {
     ];
     for place in places {
         let frame = room.frame(0.0, vec![Firm { hull: hull(), place }]);
-        let renderer = room.renderer.as_mut().unwrap();
-        let why = renderer.draw(&mut room.gpu, &frame).map(|_| ()).expect_err("it stretches").to_string();
+        let (gpu, renderer) = room.parts();
+        let why = renderer.draw(gpu, &frame).map(|_| ()).expect_err("it stretches").to_string();
         assert!(why.contains("stretch"), "{why}");
     }
     // Turned and moved is fine, and so is a picture after all of that.
@@ -573,7 +603,10 @@ fn what_it_costs() {
         let mut all = Vec::new();
         for k in 0..80 {
             frame.cut = k == 0;
-            let (_, timings) = room.renderer.as_mut().unwrap().draw(&mut room.gpu, &frame).unwrap();
+            let (_, timings) = {
+                let (gpu, renderer) = room.parts();
+                renderer.draw(gpu, &frame).unwrap()
+            };
             if k > 20 {
                 all.push(timings.iter().filter(|it| it.name == "bend").map(|it| it.ms).sum::<f32>());
             }

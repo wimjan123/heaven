@@ -26,17 +26,10 @@ Standalone Rust and Slang engine shared across multiple games. Keep this reposit
 Run before committing or opening a PR:
 
 ```bash
-python3 tools/check.py --clippy
-cargo test --workspace --lib
-cargo test -p heaven-asset -p heaven-bake -p heaven-anim -p heaven-clip -p heaven-tumble -p heaven-bench
+tools/verify
 ```
 
-When a Vulkan 1.3 ray-query GPU is available, also run:
-
-```bash
-cargo test -p heaven-gpu --tests -- --test-threads=1
-cargo test -p heaven-render --tests -- --test-threads=1
-```
+`tools/verify` runs `tools/check.py --clippy`, all workspace CPU unit and integration tests (via `cargo-nextest` when installed), and automatically runs the Vulkan GPU suites (`heaven-gpu`, `heaven-render`, `heaven-bench::picture`) whenever `crates/heaven-gpu/`, `crates/heaven-render/`, `shaders/`, or `Cargo.*` changed. Pass `tools/verify --full` to force the GPU suites, or `tools/verify --cpu` on machines without a Vulkan 1.3 ray-query GPU.
 
 ## Merge rule
 

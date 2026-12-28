@@ -37,6 +37,16 @@ pub(super) struct Scenes {
     pushes: Vec<Push>,
 }
 
+impl Scenes {
+    pub fn clear(&mut self) {
+        self.meshes.clear();
+        self.next = 0;
+        self.truck = Truck::default();
+        self.scratch = None;
+        self.pushes.clear();
+    }
+}
+
 impl Renderer {
     /// A vertex and fragment pair for an unlit draw. See `shaders/unlit.slang`.
     pub fn shader(&mut self, gpu: &Gpu, file: &str) -> Result<ShaderId> {
