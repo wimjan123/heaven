@@ -94,6 +94,7 @@ case "$cmd" in
             exit 0
         fi
         find "$stage" -maxdepth 3 -name '.cargo*-lock' -delete 2>/dev/null || true
+        rm -f "$stage/.heaven-warm-target" "$stage/.stamp"
         printf 'heaven-warm-target\n' > "$stage/.heaven-warm-target"
         printf '%s\n' "$want" > "$stage/.stamp"
         if [[ -e "$warm" ]]; then
