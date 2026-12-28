@@ -1,6 +1,8 @@
 //! Multi-prop 3D rigid-body world with kinematic character capsules, ballistic toss solver,
 //! stability testing and hard-decor / body clearance checks.
 
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{Result, ensure};
 use glam::{Quat, Vec3};
 use rapier3d::{
@@ -180,9 +182,9 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
         })
         .collect();
 
-    let mut obs_handles: Vec<(RigidBodyHandle, ColliderHandle)> = Vec::new();
-    let init_obstacles = |t: f32,
-                          obs_handles: &mut Vec<(RigidBodyHandle, ColliderHandle)>,
+    let mut obs_handles: HashMap<String, (RigidBodyHandle, ColliderHandle)> = HashMap::new();
+    let sync_obstacles = |t: f32,
+                          obs_handles: &mut HashMap<String, (RigidBodyHandle, ColliderHandle)>,
                           bodies: &mut RigidBodySet,
                           colliders: &mut ColliderSet,
                           islands: &mut IslandManager,
@@ -191,35 +193,39 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
                           soft: &mut SoftBodySet|
      -> Result<()> {
         let caps = obstacles_at(t);
+        let mut seen = HashSet::with_capacity(caps.len());
         for cap in &caps {
             ensure!(cap.is_valid(), "obstacle '{}' has invalid capsule geometry", cap.name);
+            ensure!(seen.insert(cap.name.clone()), "duplicate obstacle name '{}'", cap.name);
         }
-        if caps.len() != obs_handles.len() {
-            for (rb, _) in obs_handles.drain(..) {
-                bodies.remove(rb, islands, colliders, joints, limbs, soft, true);
+        obs_handles.retain(|name, (rb, _)| {
+            if seen.contains(name) {
+                true
+            } else {
+                bodies.remove(*rb, islands, colliders, joints, limbs, soft, true);
+                false
             }
-            for cap in &caps {
-                let (lay, _) = cap.pose_and_half();
-                let rb = bodies.insert(RigidBodyBuilder::kinematic_position_based().pose(pose(&lay)));
-                let col = colliders.insert_with_parent(ColliderBuilder::new(cap.shape()).friction(0.5).restitution(0.0), rb, bodies);
-                obs_handles.push((rb, col));
-            }
-        } else {
-            for (cap, (rb, col)) in caps.iter().zip(obs_handles.iter()) {
-                let (lay, _) = cap.pose_and_half();
-                if let Some(body) = bodies.get_mut(*rb) {
+        });
+        for cap in &caps {
+            let (lay, _) = cap.pose_and_half();
+            if let Some(&(rb, col)) = obs_handles.get(&cap.name) {
+                if let Some(body) = bodies.get_mut(rb) {
                     body.set_next_kinematic_position(pose(&lay));
                 }
-                if let Some(collider) = colliders.get_mut(*col) {
+                if let Some(collider) = colliders.get_mut(col) {
                     collider.set_shape(cap.shape());
                 }
+            } else {
+                let rb = bodies.insert(RigidBodyBuilder::kinematic_position_based().pose(pose(&lay)));
+                let col = colliders.insert_with_parent(ColliderBuilder::new(cap.shape()).friction(0.5).restitution(0.0), rb, bodies);
+                obs_handles.insert(cap.name.clone(), (rb, col));
             }
         }
         Ok(())
     };
 
     // Place kinematic obstacles at t = 0 so the very first substep computes exact velocity to dt.
-    init_obstacles(0.0, &mut obs_handles, &mut bodies, &mut colliders, &mut islands, &mut joints, &mut limbs, &mut soft)?;
+    sync_obstacles(0.0, &mut obs_handles, &mut bodies, &mut colliders, &mut islands, &mut joints, &mut limbs, &mut soft)?;
 
     let total_looks = (duration / LOOK).ceil() as usize;
     let total_frames = (duration * fps).ceil() as usize;
@@ -246,7 +252,7 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
         let mut supported = vec![false; specs.len()];
         for sub in 0..STEPS {
             let next_t = ((look * STEPS + sub + 1) as f32) * about.dt;
-            init_obstacles(next_t, &mut obs_handles, &mut bodies, &mut colliders, &mut islands, &mut joints, &mut limbs, &mut soft)?;
+            sync_obstacles(next_t, &mut obs_handles, &mut bodies, &mut colliders, &mut islands, &mut joints, &mut limbs, &mut soft)?;
             pipeline.step(
                 Vector::new(0.0, 0.0, -GRAVITY),
                 &about,
@@ -266,7 +272,14 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
             for (idx, (rb_handle, col_handle)) in handles.iter().enumerate() {
                 let body = bodies.get(*rb_handle).filter(|b| b.is_enabled());
                 ensure!(body.is_some(), "body {idx} was disabled at {:.3}s", next_t);
-                if narrow.contact_pairs_with(*col_handle).any(|p| p.has_any_active_contact()) {
+                let has_upward_support = narrow.contact_pairs_with(*col_handle).any(|pair| {
+                    let first = pair.collider1 == *col_handle;
+                    pair.manifolds().iter().any(|m| {
+                        let normal = if first { -back(m.data.normal) } else { back(m.data.normal) };
+                        normal.z > 0.25 && m.points.iter().any(|p| p.dist <= 0.005)
+                    })
+                });
+                if has_upward_support {
                     supported[idx] = true;
                 }
             }
@@ -301,7 +314,7 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
         }
     }
 
-    let need_calm = ((SETTLE_HOLD / LOOK).ceil() as usize).min(total_looks.max(1));
+    let need_calm = (SETTLE_HOLD / LOOK).ceil() as usize;
     let settled = calm_looks.into_iter().map(|c| c >= need_calm).collect();
 
     Ok(WorldResult { fps, lays, settled })

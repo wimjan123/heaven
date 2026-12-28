@@ -179,7 +179,7 @@ impl About {
             ensure!(h.is_finite(), "centre of mass must be finite");
         }
         for (_, lay) in solids {
-            ensure!(lay.at.is_finite() && lay.turn.is_finite() && lay.turn.length_squared() > 1e-6, "hull transform must be finite");
+            ensure!(lay.at.is_finite() && lay.turn.is_finite() && lay.turn.is_normalized(), "hull transform must be finite and normalized");
         }
         let built = Self::together(solids, weight, feel, Vec3::ZERO)?;
         let heart = heart.unwrap_or(built.middle);

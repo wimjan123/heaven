@@ -155,7 +155,7 @@ fn kinematic_capsule_reports_world_point_and_moving_capsule_pushes_prop() {
     // Clear of the thigh.
     assert!(check_capsules(&plank, &Lay::new(vec3(3.4, 1.8, 0.65), Quat::IDENTITY), std::slice::from_ref(&thigh)).is_none());
 
-    // Moving kinematic capsule sweeps horizontally into a resting crate and pushes it sideways.
+    // Moving kinematic capsule sweeps horizontally into a resting crate even when another capsule appears/reorders.
     let crate_spec = BodySpec {
         about: crate_about(vec3(0.08, 0.08, 0.08), 0.5, Material::Plastic),
         from: Lay::new(vec3(1.5, 0.0, 0.081), Quat::IDENTITY),
@@ -164,11 +164,19 @@ fn kinematic_capsule_reports_world_point_and_moving_capsule_pushes_prop() {
     };
     let res = simulate(&[crate_spec], &solids, 0.4, 60.0, &|t| {
         let x = 1.2 + 1.2 * t;
-        vec![Capsule { name: "moving_shin".into(), a: vec3(x, -0.2, 0.08), b: vec3(x, 0.2, 0.08), radius: 0.06 }]
+        let moving = Capsule { name: "moving_shin".into(), a: vec3(x, -0.2, 0.08), b: vec3(x, 0.2, 0.08), radius: 0.06 };
+        let extra = Capsule { name: "far_post".into(), a: vec3(-3.0, -3.0, 0.0), b: vec3(-3.0, -3.0, 1.0), radius: 0.05 };
+        if t > 0.15 { vec![extra, moving] } else { vec![moving] }
     })
     .unwrap();
     let end_x = res.lays[0].last().unwrap().at.x;
-    assert!(end_x > 1.65, "moving capsule should push crate along +X, ended at {end_x}");
+    assert!(end_x > 1.65, "moving capsule should push crate along +X despite reordering, ended at {end_x}");
+
+    // Non-normalized hull quaternion is rejected cleanly.
+    assert!(
+        About::from_hulls(&[(&Hull::Box(vec3(0.1, 0.1, 0.1)), Lay::new(Vec3::ZERO, Quat::from_xyzw(0.0, 0.0, 0.0, 2.0)))], 1.0, Material::Wood.feel(), None)
+            .is_err()
+    );
 }
 
 #[test]
