@@ -911,6 +911,7 @@ impl Renderer {
             network.reset(gpu);
         }
         if let Some(trace) = &mut self.tracing {
+            trace.wishes.clear();
             trace.cells = Cells::new(gpu, MIN_CELLS)?;
             trace.cells_used = 0;
             trace.crowded = 0;

@@ -36,12 +36,15 @@ wants_gpu() {
         cpu) return 1 ;;
     esac
     local base changed
-    base="$(git merge-base origin/master HEAD 2>/dev/null || echo HEAD~1)"
+    base="$(git merge-base origin/master HEAD 2>/dev/null || true)"
+    if [[ -z "$base" ]]; then
+        return 0
+    fi
     changed="$({ git diff --name-only "$base" 2>/dev/null || true; git status --porcelain | awk '{print $2}'; } | sort -u)"
     if [[ -z "$changed" ]]; then
         return 0
     fi
-    grep -qE '^(crates/heaven-(gpu|render)/|crates/heaven-bench/tests/picture\.rs$|shaders/|Cargo\.(toml|lock)$)' <<< "$changed"
+    grep -qE '^(crates/heaven-(gpu|render)/|crates/heaven-scene/src/library\.rs$|crates/heaven-bench/tests/picture\.rs$|shaders/|Cargo\.(toml|lock)$)' <<< "$changed"
 }
 
 run_gpu=0
@@ -53,22 +56,30 @@ if [[ "$mode" != "gpu" ]]; then
     python3 tools/check.py --clippy
     echo "==> CPU unit and integration tests"
     if command -v cargo-nextest >/dev/null 2>&1; then
-        HEAVEN_NO_CARD=1 cargo nextest run --workspace --no-fail-fast -E 'not ((package(heaven-gpu) | package(heaven-render)) & kind(test))'
+        if [[ "$run_gpu" == "1" ]]; then
+            HEAVEN_NO_CARD=1 cargo nextest run --workspace --no-fail-fast -E 'not (package(heaven-gpu) | package(heaven-render))'
+        else
+            HEAVEN_NO_CARD=1 cargo nextest run --workspace --no-fail-fast -E 'not ((package(heaven-gpu) | package(heaven-render)) & kind(test))'
+        fi
     else
-        HEAVEN_NO_CARD=1 cargo test --workspace --lib
+        if [[ "$run_gpu" == "1" ]]; then
+            HEAVEN_NO_CARD=1 cargo test --workspace --lib --exclude heaven-gpu --exclude heaven-render
+        else
+            HEAVEN_NO_CARD=1 cargo test --workspace --lib
+        fi
         HEAVEN_NO_CARD=1 cargo test --workspace --tests --exclude heaven-gpu --exclude heaven-render
     fi
 fi
 
 if [[ "$run_gpu" == "1" ]]; then
-    echo "==> GPU integration tests (in-process per binary with shared Gpu/Renderer)"
+    echo "==> GPU unit and integration tests (in-process per binary with shared Gpu/Renderer)"
     # Build once under the unified --workspace feature set so Cargo never recompiles between crates,
     # then run each GPU test binary in-process (--test-threads=1) so static GPU/Renderer state stays warm.
     python3 - <<'PY'
 import json, subprocess, sys
 
 build = subprocess.run(
-    ["cargo", "test", "--workspace", "--tests", "--no-run", "--message-format=json"],
+    ["cargo", "test", "--workspace", "--lib", "--tests", "--no-run", "--message-format=json"],
     stdout=subprocess.PIPE,
     text=True,
     check=True,
@@ -82,13 +93,19 @@ for line in build.stdout.splitlines():
         continue
     exe = msg.get("executable")
     target = msg.get("target", {})
-    if not exe or "test" not in target.get("kind", []):
+    kinds = set(target.get("kind", []))
+    if not exe or not msg.get("profile", {}).get("test"):
         continue
     pkg = msg.get("package_id", "")
     name = target.get("name", "")
-    if any(f"/{p}#" in pkg or f"/{p}@" in pkg or f" {p} " in pkg for p in ("heaven-gpu", "heaven-render")):
-        bins.append((name, exe))
-    elif ("/heaven-bench#" in pkg or "/heaven-bench@" in pkg or " heaven-bench " in pkg) and name == "picture":
+    def is_pkg(p):
+        return f"/{p}#" in pkg or f"/{p}@" in pkg or f" {p} " in pkg
+    if is_pkg("heaven-gpu") or is_pkg("heaven-render"):
+        kind_tag = "lib" if "lib" in kinds else "test"
+        bins.append((f"{name} ({kind_tag})", exe))
+    elif is_pkg("heaven-scene") and "lib" in kinds:
+        bins.append(("heaven-scene (lib)", exe))
+    elif is_pkg("heaven-bench") and "test" in kinds and name == "picture":
         bins.append((f"heaven-bench::{name}", exe))
 
 if not bins:

@@ -74,6 +74,13 @@ impl Wishes {
         (self.rounds[round].number, self.rounds[round].done) = (number, done);
     }
 
+    /// Discard any pending rounds after the card is idle.
+    pub fn clear(&mut self) {
+        for it in &mut self.rounds {
+            (it.number, it.done) = (0, 0);
+        }
+    }
+
     /// Tell `each` about every picture that is finished: its number, what it wants of textures, the blocks it saw, open sky, live cells, and
     /// how many clusters its longest list wanted.
     pub fn read(&mut self, gpu: &Gpu, mut each: impl FnMut(u64, &[u32], &[u32], u32, u32, u32)) {
