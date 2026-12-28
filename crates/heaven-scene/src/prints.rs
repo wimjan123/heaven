@@ -66,8 +66,9 @@ impl Gives {
         let kinds = kinds.into_iter().map(|it| serde_json::from_value(it).with_context(|| format!("{place} in {}", path.display())));
         let kinds: Vec<Self> = kinds.collect::<Result<_>>()?;
         for it in &kinds {
-            let (sane, on) = (it.deepest > 0.0 && (0.0..=it.deepest).contains(&it.runners), it.on.join(", "));
-            ensure!(sane, "a runner goes no deeper than the ground gives way, on {on} of {place} in {}", path.display());
+            let on = it.on.join(", ");
+            ensure!(it.deepest > 0.0, "`deepest` has to be more than 0, on {on} of {place} in {}", path.display());
+            ensure!((0.0..=it.deepest).contains(&it.runners), "`runners` has to be from 0 to `deepest`, on {on} of {place} in {}", path.display());
         }
         Ok(kinds)
     }

@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     prints::{CELL, FAR, Gives, LEAST, SOLES, UNDER, material},
-    snow::{Point, Runner, Under, rests, shape, shapes},
+    snow::{Point, Points, Runner, Under, rests, shape, shapes},
     solid::Solids,
 };
 
@@ -39,7 +39,7 @@ const BLOCK: f32 = TILES as f32 * TILE as f32 * CELL;
 /// A mark changes the ground no further from its edge than this, with everything that slides there. In metres.
 const RIM: f32 = 0.35;
 /// The longest half of a runner. With [`RIM`] it never reaches past the next block.
-const LONG: f32 = 2.0;
+pub(crate) const LONG: f32 = 2.0;
 /// A mark under this depth is gone, in metres.
 const GONE: f32 = 0.002;
 /// Marks are pressed anew when one of them is this much shallower than it lies, and somebody looks whether that is so this often.
@@ -53,10 +53,10 @@ const OLD: usize = 2;
 const SHOWN: usize = 1024;
 /// A runner leaves its next mark after this share of its own length, so nobody sees where one ends.
 const APART: f32 = 0.7;
-/// A track begins when its runner is drawn no further than this over the ground, so nothing gives way under one that somebody is still putting
-/// down. It goes on until its runner is this far over where it would rest. In metres.
+/// A track begins when its runner is drawn no further than the first over the ground, so nothing gives way under one that somebody is still
+/// putting down. It goes on until its runner is drawn the second over it. In metres.
 const TOUCHES: f32 = 0.004;
-const OFF: f32 = 0.03;
+const OFF: f32 = 0.02;
 /// The most that a runner leans over in its print, in metres for each metre, and how far to both sides somebody looks how the ground slopes there.
 const LEANS: f32 = 0.3;
 const BESIDE: f32 = 0.04;
@@ -64,6 +64,9 @@ const BESIDE: f32 = 0.04;
 /// does not catch.
 const HELD: f32 = 1.2;
 const STILL: f32 = 0.004;
+/// It leaves another mark when it is this much deeper than its last one, and slower than this it came to rest and leaves its last.
+const DEEPER: f32 = 0.008;
+const COMES: f32 = 0.01;
 /// Faster than this nothing glides, in metres a second. It was put there.
 const PUT: f32 = 60.0;
 /// More marks than this one runner never leaves at once.
@@ -371,8 +374,22 @@ struct Track {
 /// Whose things a track is from: what he drives, and what the staging moves.
 const HIS: usize = 0;
 const STAGED: usize = 1;
-/// The track of each part of each thing, by its name.
-type Gliding = BTreeMap<(String, usize), Track>;
+/// The part of a thing, by the name of that and its number.
+type Part = (String, usize);
+
+/// The tip of a pole in the ground.
+struct Tip {
+    at: Vec3,
+    /// Where it was when it left its last mark.
+    marked: Option<Vec3>,
+}
+
+/// Everything that one of both has on the ground now.
+#[derive(Default)]
+struct Gliding {
+    runners: BTreeMap<Part, Track>,
+    tips: BTreeMap<Part, Tip>,
+}
 
 /// The ground of one place with everything that somebody left in it while he played.
 pub struct Tracks {
@@ -630,7 +647,7 @@ impl Tracks {
     /// from where it was to where it is then.
     pub(crate) fn staged<'a>(&mut self, solids: &Solids, things: impl Iterator<Item = (&'a str, &'a str, Affine3A)>, seconds: Option<f32>) {
         if seconds.is_none() {
-            self.gliding[STAGED].clear();
+            self.gliding[STAGED] = Gliding::default();
         }
         self.follows(STAGED, solids, things.map(|it| (it.0.to_owned(), it.1, it.2)), seconds.unwrap_or(0.0));
     }
@@ -641,48 +658,57 @@ impl Tracks {
         }
         self.finds(solids);
         let mut before = std::mem::take(&mut self.gliding[whose]);
-        let mut now = Gliding::new();
+        let mut now = Gliding::default();
         for (name, mesh, place) in things {
-            let Some(under) = self.shapes.get(shape(mesh)).cloned().filter(|_| place.is_finite()) else { continue };
-            let count = if let Under::Points { points } = &under { points.len() } else { 1 };
-            for piece in 0..count {
-                let key = (name.clone(), piece);
-                let track = before.remove(&key);
-                let track = match &under {
-                    Under::Runner(runner) => self.glide(solids, runner, place, track, seconds),
-                    Under::Points { points } => self.sticks(solids, &points[piece], place, track, seconds),
-                };
-                now.extend(track.map(|it| (key, it)));
+            match self.shapes.get(shape(mesh)).cloned().filter(|_| place.is_finite()) {
+                Some(Under::Runner(runner)) => {
+                    let track = before.runners.remove(&(name.clone(), 0));
+                    now.runners.extend(self.glide(solids, &runner, place, track, seconds).map(|it| ((name, 0), it)));
+                }
+                Some(Under::Points(Points { points })) => {
+                    for (piece, point) in points.iter().enumerate() {
+                        let part = (name.clone(), piece);
+                        let tip = before.tips.remove(&part);
+                        now.tips.extend(self.sticks(solids, point, place, tip, seconds).map(|it| (part, it)));
+                    }
+                }
+                None => {}
             }
         }
-        before.into_values().for_each(|it| self.ends(solids, &it));
+        before.runners.into_values().for_each(|it| self.ends(solids, &it));
         self.gliding[whose] = now;
     }
 
     /// Something thin and round goes in as deep as it is, where it is held still.
-    fn sticks(&mut self, solids: &Solids, point: &Point, place: Affine3A, track: Option<Track>, seconds: f32) -> Option<Track> {
+    fn sticks(&mut self, solids: &Solids, point: &Point, place: Affine3A, before: Option<Tip>, seconds: f32) -> Option<Tip> {
         let at = place.transform_point3(point.at);
         solids.fetch(at, 2.0);
-        let (high, kind) = self.under(solids, at).filter(|it| it.0 - at.z >= LEAST)?;
-        let now = Pose { at: at.with_z(high), yaw: 0.0, lean: 0.0 };
-        let half = vec2(point.half, 0.0);
-        if track.is_some_and(|it| it.last.at.distance(now.at) <= HELD * seconds.max(0.0) + STILL) {
-            self.press(solids, now, half, LEAST, |_, high| high - at.z);
+        let (high, _) = self.under(solids, at).filter(|it| it.0 - at.z >= LEAST)?;
+        let Some(Tip { at: last, mut marked }) = before else { return Some(Tip { at, marked: None }) };
+        let (went, seconds) = (last.distance(at), seconds.max(0.0));
+        if went <= HELD * seconds + STILL {
+            let deeper = if went <= COMES * seconds + 1e-4 { STEP } else { DEEPER };
+            if marked.is_none_or(|it| it.xy().distance(at.xy()) > point.half / 2.0 || it.z - at.z > deeper) {
+                self.press(solids, Pose { at: at.with_z(high), yaw: 0.0, lean: 0.0 }, vec2(point.half, 0.0), LEAST, |_, high| high - at.z);
+                marked = Some(at);
+            }
         }
-        Some(Track { marked: now, last: now, half, kind })
+        Some(Tip { at, marked })
     }
 
     fn glide(&mut self, solids: &Solids, runner: &Runner, place: Affine3A, track: Option<Track>, seconds: f32) -> Option<Track> {
         let (scale, turn, at) = place.to_scale_rotation_translation();
         let (which, kinds) = (&self.which.first()?.1, &self.kinds);
         let deep = |piece: usize| which.get(piece).copied().flatten().map(|it| kinds[it].gives.runners);
-        let lies = rests(solids, &deep, runner, Stands { at, turn, scale }).filter(|it| it.1 < OFF);
+        let lies = rests(solids, &deep, runner, Stands { at, turn, scale });
         // Its kind is that of the ground under its middle. Over a bare spot there is none, and the track goes on behind it.
         let found = lies.and_then(|(lies, over)| {
             let mut pose = Pose::of(&lies, runner);
             let kind = self.under(solids, pose.at)?.1;
             pose.lean = self.leans(solids, &lies, &pose);
-            (track.is_some() || over <= kinds[kind].gives.runners + TOUCHES).then_some((pose, kind))
+            // Where it rests it is pressed in, so it is drawn that much less over the ground.
+            let over = over - kinds[kind].gives.runners;
+            (over <= TOUCHES || track.is_some() && over < OFF).then_some((pose, kind))
         });
         let Some((now, kind)) = found else {
             track.iter().for_each(|it| self.ends(solids, it));
@@ -726,16 +752,16 @@ impl Tracks {
         self.press(solids, pose, half, GONE, |it, _| it.runners);
     }
 
-    /// A track ends where its runner lay last. A hole has no end.
+    /// A track ends where its runner lay last.
     fn ends(&mut self, solids: &Solids, track: &Track) {
-        if track.half.y > 0.0 && track.marked.marks(&track.last, track.half) > 0.02 {
+        if track.marked.marks(&track.last, track.half) > 0.02 {
             self.leaves(solids, track.last, track.half);
         }
     }
 
     /// Whatever he glides on is somewhere else from now on, however near that is, so nothing leads there from where it was.
     pub fn lifts(&mut self) {
-        self.gliding[HIS].clear();
+        self.gliding[HIS] = Gliding::default();
     }
 
     /// What the weather did by now. Marks get as shallow as that makes them, and are gone in the end.
@@ -911,7 +937,7 @@ mod tests {
         let pole = Point { at: vec3(0.0, 0.0, -0.02), half: 0.036 };
         tracks.shapes = BTreeMap::from([
             ("Runner".into(), Under::Runner(Runner { from: -0.6, until: 0.7, half: 0.04 })),
-            ("Pole".into(), Under::Points { points: vec![pole] }),
+            ("Pole".into(), Under::Points(Points { points: vec![pole] })),
         ]);
         let flat = |mesh: &str| {
             let (low, high) = match shape(mesh) {
@@ -1112,19 +1138,32 @@ mod tests {
         (0..20).for_each(|_| goes(0.03));
         (0..=20).for_each(|it| goes(0.03 - it as f32 * 0.004));
         (0..20).for_each(|_| goes(-0.05));
-        assert!(tracks.len() < 30, "{} marks", tracks.len());
+        assert!((2..=12).contains(&tracks.len()), "{} marks", tracks.len());
         assert!((high(&mut tracks, 0.0, 0.0) + 0.07).abs() < 0.012, "{}", high(&mut tracks, 0.0, 0.0));
     }
 
     #[test]
     fn nothing_gives_way_under_a_runner_before_it_is_down() {
-        let (mut tracks, solids) = field(POWDER);
-        // Somebody lays it down from the side, and lifts it again.
-        rides(&mut tracks, &solids, (0..=10).map(|it| at(0.5 - it as f32 * 0.05, 0.0, 0.3 - it as f32 * 0.025, 0.0)));
-        assert!(tracks.is_empty(), "it is still 5 cm over the ground");
-        rides(&mut tracks, &solids, (0..=10).map(|it| at(0.0, 0.0, 0.05 - it as f32 * 0.005, 0.0)));
-        assert_eq!(tracks.len(), 1);
-        rides(&mut tracks, &solids, (0..=10).map(|it| at(0.0, 0.0, it as f32 * 0.03, 0.0)));
+        for (runners, over) in [(0.004, 0.051), (0.03, 0.038), (0.05, 0.025)] {
+            let gives = format!(r#"[{{"ground": "powder_snow", "on": ["Snow"], "sinks": 0.05, "deepest": 0.12, "runners": {runners}}}]"#);
+            let (mut tracks, solids) = field(&gives);
+            let at = |x: f32, z: f32| at(x, 0.0, z, 0.0);
+            // Somebody lays it down from the side, and holds it a little over the ground for a while.
+            rides(&mut tracks, &solids, (0..=10).map(|it| at(0.5 - it as f32 * 0.05, 0.3 - it as f32 * (0.3 - over) / 10.0)));
+            rides(&mut tracks, &solids, (0..10).map(|_| at(0.0, over)));
+            assert!(tracks.is_empty(), "it is still in the air over {runners}");
+            rides(&mut tracks, &solids, (0..=10).map(|it| at(0.0, over * (1.0 - it as f32 / 10.0))));
+            assert_eq!(tracks.len(), 1, "{runners}");
+            // One that hovers as far over the ground while it glides does not lose its track, and one that lifts does.
+            rides(&mut tracks, &solids, (1..=10).map(|it| at(it as f32 * 0.05, over)));
+            let glided = tracks.len();
+            assert!(glided > 5, "{glided} marks over {runners}");
+            rides(&mut tracks, &solids, (11..=20).map(|it| at(it as f32 * 0.05, 0.1)));
+            assert!(tracks.len() <= glided + 1, "{runners}");
+        }
+        // Pressed in deep, it is still in the ground when it is a little higher than where it would rest.
+        let (mut tracks, solids) = field(r#"[{"ground": "powder_snow", "on": ["Snow"], "sinks": 0.05, "deepest": 0.12, "runners": 0.05}]"#);
+        rides(&mut tracks, &solids, [at(0.0, 0.0, 0.01, 0.0)].into_iter());
         assert_eq!(tracks.len(), 1);
     }
 
@@ -1176,6 +1215,7 @@ mod tests {
         for (y, lean) in [(-4.0, 0.0), (4.0, 0.15)] {
             rides(&mut tracks, &hill, [at(1.0, y, slope(1.0), 0.0) * Affine3A::from_rotation_y(lean - 0.2_f32.atan())].into_iter());
         }
+        assert_eq!(tracks.len(), 2);
         assert!(tracks.marks().0.iter().map(|it| it.lean).zip([0, 150]).all(|(it, right)| (it - right).abs() < 12), "{:?}", tracks.marks());
     }
 

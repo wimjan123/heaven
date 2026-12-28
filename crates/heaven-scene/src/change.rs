@@ -475,7 +475,11 @@ impl Load {
         let mut worn = Vec::new();
         for piece in fresh.pieces {
             let part = piece.part;
-            let hard = piece.hangs.as_ref().and_then(|(bone, place)| Some(reaches(*fresh.skeleton.get(bone)? * *place, &piece.about))).unwrap_or(0.0);
+            let hard = piece
+                .hangs
+                .as_ref()
+                .and_then(|(bone, place)| Some(reaches(*fresh.skeleton.get(bone)? * *place, [piece.about.min, piece.about.max].map(Vec3::from))))
+                .unwrap_or(0.0);
             worn.push(Worn {
                 shape: *library.shapes.get(&piece.key).with_context(|| format!("{} left the card meanwhile", part.asset))?,
                 materials: piece.names.iter().map(|name| library.material_of(renderer, name)).collect(),
@@ -537,9 +541,8 @@ impl Load {
     }
 }
 
-/// Metres that something goes down under the origin when it stands here.
-fn reaches(place: Affine3A, mesh: &pack::Mesh) -> f32 {
-    let [low, high] = [mesh.min, mesh.max].map(Vec3::from);
+/// Metres that something goes down under the origin when it stands here. It is as large as this on its own axes.
+fn reaches(place: Affine3A, [low, high]: [Vec3; 2]) -> f32 {
     (0..8).map(|it| -place.transform_point3(Vec3::select(glam::BVec3::new(it & 1 > 0, it & 2 > 0, it & 4 > 0), high, low)).z).fold(f32::NEG_INFINITY, f32::max)
 }
 

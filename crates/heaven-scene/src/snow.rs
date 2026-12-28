@@ -10,7 +10,7 @@ use heaven_anim::Place as Stands;
 use heaven_asset::trail;
 use serde::Deserialize;
 
-use crate::{Ground, prints::Gives, solid::Solids};
+use crate::{Ground, prints::Gives, solid::Solids, tracks::LONG};
 
 /// The part of a shape that lies on the snow, on its own axes: +Y is ahead, and its base lies at Z 0.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -29,12 +29,19 @@ pub(crate) struct Point {
     pub half: f32,
 }
 
+/// All of them that a shape has.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Points {
+    pub points: Vec<Point>,
+}
+
 /// What a shape has on the snow.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Under {
     Runner(Runner),
-    Points { points: Vec<Point> },
+    Points(Points),
 }
 
 impl Runner {
@@ -51,9 +58,11 @@ pub(crate) fn shapes(data: &Path) -> Result<BTreeMap<String, Under>> {
     }
     let shapes: BTreeMap<String, Under> = serde_json::from_slice(&trail::read(&path)?).with_context(|| path.display().to_string())?;
     for (shape, under) in &shapes {
+        // A mark knows its size in whole millimetres, and no more than this.
+        let half = |it: f32| (0.001..=LONG).contains(&it);
         let sane = match under {
-            Under::Runner(it) => it.half > 0.0 && it.until > it.from,
-            Under::Points { points } => points.iter().all(|it| it.half > 0.0 && it.at.is_finite()),
+            Under::Runner(it) => half(it.half) && it.until - it.from >= 0.002 && it.from.is_finite() && it.until.is_finite(),
+            Under::Points(Points { points }) => !points.is_empty() && points.iter().all(|it| half(it.half) && it.at.is_finite()),
         };
         ensure!(sane, "{shape} in {} has nothing that can lie on the ground", path.display());
     }
@@ -122,6 +131,13 @@ impl Snow {
         })
     }
 
+    /// The runner that a point is right over, and the nearest one when that goes for two beside each other. Each has its mesh, and where it was
+    /// before something laid it on the snow and after.
+    pub(crate) fn carrier<'a>(&self, runners: &'a [(&str, Stands, Stands)], at: Vec3, beside: f32) -> Option<&'a (&'a str, Stands, Stands)> {
+        let off = |place: &Stands| Stands::new(at, Quat::IDENTITY).against(place).at.x.abs();
+        runners.iter().filter(|it| self.carries(it.0, &it.1, at, beside)).min_by(|a, b| off(&a.1).total_cmp(&off(&b.1)))
+    }
+
     /// Where a runner lies when it rests on this snow. None when it does not lie there at all, such as a runner in a hand.
     pub fn lay(&self, mesh: &str, place: Stands) -> Option<Stands> {
         let deep = |piece: usize| self.snow[piece].as_ref().map(|it| it.runners);
@@ -171,7 +187,7 @@ pub(crate) fn rests(solids: &Solids, deep: &dyn Fn(usize) -> Option<f32>, runner
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use glam::Affine3A;
@@ -179,7 +195,7 @@ mod tests {
     use super::*;
 
     /// Snow with a height for each spot, and a branch that hangs over it.
-    fn snow(high: impl Fn(f32, f32) -> f32 + Send + Sync + 'static) -> Snow {
+    pub(crate) fn snow(high: impl Fn(f32, f32) -> f32 + Send + Sync + 'static) -> Snow {
         let step = 0.05;
         let bed = move |mesh: &str| -> Option<Vec<[Vec3; 3]>> {
             if mesh.ends_with("Branch") {
@@ -246,6 +262,15 @@ mod tests {
     }
 
     #[test]
+    fn what_is_fixed_on_one_of_two_runners_goes_with_that_one() {
+        let snow = snow(|_, _| 0.0);
+        let lies = |x: f32, z: f32| Stands::new(vec3(x, 0.0, z), Quat::IDENTITY);
+        let both = [(RUNNER, lies(-0.045, 0.02), lies(-0.045, 0.0)), (RUNNER, lies(0.045, 0.02), lies(0.045, 0.01))];
+        let on = |at: Vec3| snow.carrier(&both, at, 0.06).map(|it| it.2.at.z);
+        assert_eq!([on(vec3(-0.045, -0.1, 0.05)), on(vec3(0.045, -0.1, 0.05)), on(vec3(0.045, 1.2, 0.05))], [Some(0.0), Some(0.01), None]);
+    }
+
+    #[test]
     fn a_mistake_in_the_data_is_told_and_not_drawn() {
         let folder = std::env::temp_dir().join(format!("heaven-shapes-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
@@ -255,8 +280,15 @@ mod tests {
             shapes(&folder)
         };
         let good = r#"{"Runner": {"from": -0.6, "until": 0.7, "half": 0.04}, "Pole": {"points": [{"at": [0, 1, 0], "half": 0.03}]}}"#;
-        assert_eq!(read(good).unwrap()["Pole"], Under::Points { points: vec![Point { at: Vec3::Y, half: 0.03 }] });
-        for bad in [r#"{"Runner": {"from": 0.7, "until": 0.7, "half": 0.04}}"#, r#"{"Pole": {"points": [{"at": [0, 1, 0], "half": 0}]}}"#, r#"{"Pole": {}}"#] {
+        assert_eq!(read(good).unwrap()["Pole"], Under::Points(Points { points: vec![Point { at: Vec3::Y, half: 0.03 }] }));
+        for bad in [
+            r#"{"Runner": {"from": 0.7, "until": 0.7, "half": 0.04}}"#,
+            r#"{"Runner": {"from": 0, "until": 0.7, "half": 9}}"#,
+            r#"{"Pole": {"points": [{"at": [0, 1, 0], "half": 0.0004}]}}"#,
+            r#"{"Pole": {"points": [{"at": [0, 1, 0], "half": 0.03}], "half": 1}}"#,
+            r#"{"Pole": {"points": []}}"#,
+            r#"{"Pole": {}}"#,
+        ] {
             assert!(read(bad).is_err(), "{bad}");
         }
         let soft = |runners: f32| format!(r#"{{"Hill": {{"ground": "packed_snow", "on": ["Snow"], "sinks": 0.01, "deepest": 0.02, "runners": {runners}}}}}"#);
