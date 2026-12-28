@@ -59,5 +59,6 @@ pub use heaven_clip::People;
 pub use library::{Grown, Library, Person, Worn, own};
 pub use mood::{Mood, Moods};
 pub use owned::Uses;
+pub use prints::Gives;
 pub use shelter::Shelter;
 pub use stage::{Around, Carry, Stage};

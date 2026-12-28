@@ -168,6 +168,57 @@ impl About {
         Self::together(&solids, prop.weight(), prop.feel(), prop.middle())
     }
 
+    /// Builds a rigid body from explicit hulls, weight, `[grip, bounce, settles]` and optional centre of mass.
+    pub fn from_hulls(solids: &[(&Hull, Lay)], weight: f32, feel: [f32; 3], heart: Option<Vec3>) -> Result<Self> {
+        ensure!(weight > 0.0 && weight.is_finite(), "weight must be positive");
+        let built = Self::together(solids, weight, feel, Vec3::ZERO)?;
+        let heart = heart.unwrap_or(built.middle);
+        Ok(Self { heart, ..built })
+    }
+
+    /// Derives a rigid body automatically from raw mesh vertices, falling back to a box when the mesh is flat.
+    pub fn from_points(points: &[Vec3], weight: f32, feel: [f32; 3], heart: Option<Vec3>) -> Result<Self> {
+        ensure!(weight > 0.0 && weight.is_finite(), "weight must be positive");
+        let valid: Vec<Vec3> = points.iter().copied().filter(|it| it.is_finite()).collect();
+        ensure!(!valid.is_empty(), "mesh needs finite vertices");
+        let (low, high) = valid.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), it| (lo.min(*it), hi.max(*it)));
+        let middle = (low + high) * 0.5;
+        let half = ((high - low) * 0.5).max(Vec3::splat(LEAST));
+        let (hull, lay) = if Hull::corners(&valid).is_some() {
+            (Hull::Tight(valid), Lay::new(Vec3::ZERO, Quat::IDENTITY))
+        } else {
+            (Hull::Box(half), Lay::new(middle, Quat::IDENTITY))
+        };
+        let built = Self::together(&[(&hull, lay)], weight, feel, middle)?;
+        let heart = heart.unwrap_or(built.middle);
+        Ok(Self { heart, ..built })
+    }
+
+    /// World-space sample points covering the outer boundary of every sub-shape.
+    pub fn vertices(&self, lay: &Lay) -> Vec<Vec3> {
+        let mut out = Vec::new();
+        for form in &self.forms {
+            match form {
+                Form::Corners(points, _) => out.extend(points.iter().map(|it| lay.point(*it))),
+                Form::Pill(a, b, radius) => {
+                    let (wa, wb) = (lay.point(*a), lay.point(*b));
+                    for dir in [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z] {
+                        out.push(wa + dir * *radius);
+                        if wa != wb {
+                            out.push(wb + dir * *radius);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Lowest Z coordinate of the body in world space.
+    pub fn lowest_z(&self, lay: &Lay) -> f32 {
+        self.vertices(lay).into_iter().map(|it| it.z).fold(f32::INFINITY, f32::min)
+    }
+
     /// Several shapes as one, with its weight in one place.
     pub(crate) fn together(solids: &[(&Hull, Lay)], weight: f32, [grip, bounce, settles]: [f32; 3], heart: Vec3) -> Result<Self> {
         let (mut parts, mut forms) = (Vec::new(), Vec::new());

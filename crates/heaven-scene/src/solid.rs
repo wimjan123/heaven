@@ -481,6 +481,11 @@ impl Solids {
         });
     }
 
+    /// Every triangle near a box, of every piece that is not skipped.
+    pub fn triangles_in(&self, low: Vec3, high: Vec3, skip: &dyn Fn(usize) -> bool, each: impl FnMut(usize, Triangle)) {
+        self.triangles(low, high, skip, each);
+    }
+
     /// Every triangle near a box, of what never moves.
     pub fn still(&self, low: Vec3, high: Vec3, mut each: impl FnMut(Triangle)) {
         self.near(low, high, &|index| self.pieces[index].moves || self.pieces[index].unseen, |index| {

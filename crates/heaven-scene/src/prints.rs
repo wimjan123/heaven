@@ -27,15 +27,15 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub struct Gives {
     /// One of the grounds in assets/grounds.json.
-    ground: String,
+    pub ground: String,
     /// The pieces of the place that give way, by the names of their meshes. A `*` at the end stands for anything, for drifts with a number.
     pub on: Vec<String>,
     /// The surface stays at its place in the world even if exported as movable to let its shape change.
     #[serde(default)]
     pub(crate) fixed: bool,
     /// Metres that somebody sinks who stands on it, and the most that it gives way under anything.
-    pub(crate) sinks: f32,
-    pub(crate) deepest: f32,
+    pub sinks: f32,
+    pub deepest: f32,
     /// Metres that a runner is pressed in under its highest point.
     #[serde(default)]
     pub runners: f32,

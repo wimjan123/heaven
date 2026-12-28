@@ -9,15 +9,23 @@
 mod cells;
 mod fall;
 mod hull;
+mod material;
 mod press;
 mod run;
+mod soft;
 mod solid;
+mod world;
 
 use glam::{Quat, Vec3};
 
 pub use fall::{Assist, Drop, Fall, Rest, TooFar, fall};
 pub use hull::About;
-pub use solid::Solids;
+pub use material::Material;
+pub use soft::{Penetrator, PlantFault, PlantVerdict, SoftGround, allowed_soft_depth, check_plant};
+pub use solid::{Solids, Triangle};
+pub use world::{
+    BodyHit, BodySpec, Capsule, StabilityVerdict, Support, SurfaceMeasure, WorldResult, check_capsules, check_stability, measure_decor, simulate, solve_toss,
+};
 
 /// Where something is and how it is turned.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
