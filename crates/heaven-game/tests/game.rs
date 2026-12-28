@@ -1374,3 +1374,291 @@ fn he_sees_the_notice_over_the_picture_and_the_page_draws_with_its_two_rows() {
     game.menu.stops("Harbour has no plan");
     assert!(game.menu.notice().is_none() && strokes(&mut game) > before);
 }
+
+/// The box and a yard beside it, both with snow, and a hall with a door and a crate that somebody can move. The second scene is in the hall, and
+/// the third one is back in the box.
+fn winter(name: &str) -> (Folder, Game, Plan) {
+    use heaven_asset::{blob::Writer, raw};
+    let (folder, first, _) = game(name).unwrap();
+    let home = folder.0.join("home");
+    folder.write("BuildData/Runners.json", r#"{"Runner": {"from": -0.6, "until": 0.7, "half": 0.04}}"#);
+    let snow = |on: &str| json!({"ground": "powder_snow", "on": [on], "sinks": 0.05, "deepest": 0.12, "runners": 0.03});
+    folder.write("BuildData/Soft.json", json!({"Box": snow("box#0"), "Hall": snow("Floor")}).to_string());
+    folder.write("BuildData/Places/Hall.json", json!({"spots": {"start": {"at": [0, 0, 0]}}}).to_string());
+    folder.write("BuildData/Hall/layout.json", json!({"placements": [["Floor", 0, 0, 0], ["Leaf", 2, 0, 0], ["Crate", -3, 0, 0]]}).to_string());
+    folder.write("BuildData/Hall/montage.json", "{}");
+    folder.write("BuildData/Hall/export.json", json!({"movable": {"Leaf": {"swing": 90, "prompt": "door"}, "Crate": {}}}).to_string());
+    for (mesh, size) in [("Floor", [20.0f32, 20.0, 0.0]), ("Leaf", [1.0, 0.05, 2.0]), ("Crate", [0.5, 0.5, 0.5])] {
+        let low = if mesh == "Floor" { [-20.0, -20.0, 0.0] } else { [0.0; 3] };
+        let mut writer = Writer::default();
+        let corners = [[low[0], low[1], low[2]], [size[0], low[1], low[2]], [size[0], size[1], size[2]], [low[0], size[1], size[2]]];
+        writer.put("points", "f32x3", &corners).put("indices", "u32x3", &[[0u32, 1, 2], [0, 2, 3]]);
+        let about = raw::Skin { axes: "engine".into(), bounds: [low, size], ..Default::default() };
+        writer.save(&home.join(format!("raw/Game/Hall/Meshes/{mesh}.heav")), "mesh", &about).unwrap();
+    }
+    folder.write("BuildData/Story/Second/Second.yarn", AFTER.replace("place: Box", "place: Hall"));
+    folder.write(
+        "BuildData/Story/Second/montage.json",
+        r#"{"starts": {"after": "First"}, "player": {"at": "start"}, "cues": {"she_waits": {"take": 1, "loop": 2}}}"#,
+    );
+    folder.write("BuildData/Story/Third/Third.yarn", AFTER.replace("title: Second", "title: Third").replace("second_a", "third_a"));
+    folder.write("BuildData/Story/Third/montage.json", r#"{"player": {"at": "start"}, "cues": {"she_waits": {"take": 1, "loop": 2}}}"#);
+    let beats = [("opens", "Cue", 60, None, -1), ("first_a", "Choice", 3, Some(30), 0), ("she_comes", "Cue", 2, None, 1), ("first_c", "Line", 2, None, 2)];
+    let plan = folder.plan("First", &beats, json!([]));
+    let game = Game::new(first.files.clone(), &home, Fonts::empty(), "First", Story::default()).unwrap();
+    assert!(game.stuck.is_none(), "{:?}", game.stuck);
+    (folder, game, plan)
+}
+
+/// Where each mark in a place is, in metres, with half its length: nothing for a foot.
+fn marks(game: &Game, place: &str) -> Vec<(Vec3, f32)> {
+    let kept = game.save().world;
+    let text = kept.places.get(place).map_or(String::new(), |it| it.marks.clone().into());
+    let row = |it: &str| {
+        let all: Vec<f32> = it.split(' ').map(|it| it.parse().unwrap()).collect();
+        (Vec3::new(all[2], all[3], all[4]) / 1000.0, all[7] / 1000.0)
+    };
+    text.split(';').filter(|it| !it.is_empty()).map(row).collect()
+}
+
+/// Goes ahead for so many seconds from where he stands, and then stands still.
+fn walks(game: &mut Game, plan: &Plan, now: &mut f64, seconds: f64) {
+    game.roam.as_mut().unwrap().held.ahead = true;
+    go(game, plan, now, seconds);
+    game.roam.as_mut().unwrap().held.ahead = false;
+    go(game, plan, now, 1.0);
+}
+
+/// As a game that lies on the disk.
+fn on_disk(game: &Game) -> heaven_game::saves::Saved {
+    let kept = heaven_game::saves::Kept { version: heaven_game::saves::VERSION, saved: game.save(), ..Default::default() };
+    heaven_game::saves::read(&serde_json::to_vec_pretty(&kept).unwrap()).unwrap().saved
+}
+
+/// As the program around the game opens a kept one.
+fn loads(game: &mut Game, name: &str, saved: &heaven_game::saves::Saved, now: f64) {
+    game.forgets();
+    game.enter(name, saved.story.clone(), now).unwrap();
+    game.stands_again(saved);
+}
+
+#[test]
+fn his_feet_leave_prints_left_and_right_and_none_while_he_waits() {
+    let (_folder, mut game, plan) = winter("prints");
+    let mut now = 0.0;
+    game.roam.as_mut().unwrap().put(Lies::new([0.0, -8.0, 0.0].into(), 0.0));
+    go(&mut game, &plan, &mut now, 0.5);
+    assert_eq!(marks(&game, "Box").len(), 2, "he stands there on both feet");
+    walks(&mut game, &plan, &mut now, 6.0);
+    let all = marks(&game, "Box");
+    let far = game.roam.as_ref().unwrap().walker.feet.y + 8.0;
+    assert!(all.len() > (far / 1.0) as usize && all.len() < (far / 0.5) as usize, "{} prints in {far} m", all.len());
+    let steps = &all[2..all.len() - 2];
+    assert!(steps.windows(2).all(|it| it[0].0.x * it[1].0.x < 0.0 && it[1].0.y > it[0].0.y), "one beside the other: {steps:?}");
+    // Neither standing still nor a page changes anything.
+    go(&mut game, &plan, &mut now, 2.0);
+    for _ in 0..50 {
+        game.until(&plan, now, &around(&plan, 0.0));
+    }
+    assert_eq!(marks(&game, "Box"), all);
+    // Put elsewhere he leaves two more, and none on the way.
+    game.roam.as_mut().unwrap().put(Lies::new([6.0, 0.0, 0.0].into(), 0.0));
+    go(&mut game, &plan, &mut now, 0.5);
+    let more = marks(&game, "Box").split_off(all.len());
+    assert!(more.len() == 2 && more.iter().all(|it| (it.0.x - 6.0).abs() < 0.1), "{more:?}");
+}
+
+#[test]
+fn a_place_without_soft_ground_and_a_game_without_marks_are_kept_as_before() {
+    let (_folder, mut game, plan) = game("firm").unwrap();
+    let mut now = 0.0;
+    go(&mut game, &plan, &mut now, 0.3);
+    walks(&mut game, &plan, &mut now, 0.6);
+    assert!(game.save().world.is_empty() && !serde_json::to_string(&game.save()).unwrap().contains("world"));
+}
+
+#[test]
+fn what_he_left_is_there_when_he_comes_back_from_another_place_and_in_a_kept_game() {
+    use glam::Affine3A;
+    let (folder, mut game, plan) = winter("lasting");
+    folder.plan("Second", &[("she_waits", "Cue", 60, Some(30), -1), ("he_lights", "Cue", 2, None, 0), ("second_a", "Line", 9, None, 1)], json!([]));
+    // The same in the hall.
+    let file = folder.0.join("Saved/Scenes/Second/plan.json");
+    let text = std::fs::read_to_string(&file).unwrap().replace(r#""place":"Box""#, r#""place":"Hall""#);
+    folder.write("Saved/Scenes/Second/plan.json", text);
+    let hall = Plan::open(&file, |_| anyhow::bail!("no clips")).unwrap();
+    let mut now = 0.0;
+    walks(&mut game, &plan, &mut now, 2.0);
+    let outside = marks(&game, "Box");
+    assert!(outside.len() > 3);
+    game.enter("Second", Story::default(), now).unwrap();
+    assert_eq!(game.roam.as_ref().map(|it| it.ground.name.as_str()), Some("Hall"), "{:?}", game.stuck);
+    assert_eq!(marks(&game, "Box"), outside, "the box is not on, and nothing of it is lost");
+    // He opens the door and puts the crate elsewhere.
+    let to = Affine3A::from_translation(Vec3::new(-3.0, 5.0, 0.0));
+    let roam = game.roam.as_mut().unwrap();
+    roam.uses(0);
+    assert!(roam.moves("Crate", to) && !roam.moves("Nothing", to) && !roam.moves("Crate", Affine3A::ZERO));
+    walks(&mut game, &hall, &mut now, 1.0);
+    let (inside, moved) = (marks(&game, "Hall"), game.moved("Hall"));
+    assert_eq!((moved.len(), moved.iter().find(|it| it.0 == "Crate").unwrap().1), (2, to));
+    assert!(!inside.is_empty());
+    let saved = on_disk(&game);
+
+    let is_there = |game: &Game, when: &str| {
+        assert_eq!((marks(game, "Box"), marks(game, "Hall")), (outside.clone(), inside.clone()), "{when}");
+        let now = game.moved("Hall");
+        assert!(now.len() == 2 && now.iter().zip(&moved).all(|(a, b)| a.0 == b.0 && a.1.abs_diff_eq(b.1, 1e-4)), "{when}: {now:?}");
+    };
+    // To the box and back again. Whoever draws the hall meanwhile has the door and the crate as well.
+    game.enter("Third", Story::default(), now).unwrap();
+    is_there(&game, "from the box");
+    game.enter("Second", Story::default(), now).unwrap();
+    is_there(&game, "back in the hall");
+    let roam = game.roam.as_ref().unwrap();
+    assert!(roam.door(0).1 && roam.ground.solids.place(roam.ground.loose[0].2) == to, "and nobody walks through where he left them");
+
+    // Another game has nothing of it, and the kept one all.
+    game.forgets();
+    game.enter("Second", Story::default(), now).unwrap();
+    assert!(game.save().world.is_empty() && game.moved("Hall").is_empty() && !game.roam.as_ref().unwrap().door(0).1, "a new game begins anew");
+    loads(&mut game, "Second", &saved, now);
+    is_there(&game, "loaded");
+    go(&mut game, &hall, &mut now, 1.0);
+    is_there(&game, "and he stands in his own prints");
+    // One from before any of this leaves nothing of the game that was on.
+    let old = heaven_game::saves::Saved { world: Default::default(), ..saved };
+    game.enter("Second", old.story.clone(), now).unwrap();
+    game.stands_again(&old);
+    assert!(game.save().world.is_empty() && game.moved("Hall").is_empty());
+}
+
+#[test]
+fn a_scene_that_does_not_open_takes_nothing_from_the_world() {
+    let (_folder, mut game, plan) = winter("rolls_back");
+    let mut now = 0.0;
+    walks(&mut game, &plan, &mut now, 2.0);
+    let kept = game.save();
+    assert!(!kept.world.is_empty());
+    for another in [false, true] {
+        game.sets_aside();
+        if another {
+            game.forgets();
+        }
+        game.enter("Second", Story::default(), now).unwrap();
+        game.roam.as_mut().unwrap().uses(0);
+        game.until(&plan, now, &around(&plan, 0.0));
+        game.comes_back(None, now);
+        assert_eq!(game.save(), kept, "for another game: {another}");
+        assert!(game.moved("Hall").is_empty());
+    }
+}
+
+/// Something on two runners that goes where somebody puts it.
+#[derive(Clone)]
+struct Glider(Arc<Mutex<(Lies, bool)>>);
+
+impl Ride for Glider {
+    fn begins(&mut self, _: &str, _: Option<&Value>, _: Spots) -> Result<()> {
+        Ok(())
+    }
+    fn tick(&mut self, _: &Held, _: Vec3, _: Vec3, _: f32, _: Spots) -> Vec<String> {
+        Vec::new()
+    }
+    fn prompt(&self, _: Vec3) -> Option<String> {
+        None
+    }
+    fn uses(&mut self) {}
+    fn view(&self) -> Option<heaven_asset::Camera> {
+        None
+    }
+    fn stands(&self) -> Option<Lies> {
+        Some(self.0.lock().unwrap().0)
+    }
+    fn drawn(&self) -> Drawn {
+        let lies = self.0.lock().unwrap().0;
+        let part = |mesh: &str, x: f32| Part {
+            mesh: format!("/Game/Gear/Meshes/{mesh}"),
+            material: None,
+            place: glam::Affine3A::from_rotation_translation(glam::Quat::from_rotation_z(lies.yaw), lies.point(Vec3::X * x)),
+        };
+        Drawn { meshes: vec![part("Seat", 0.0), part("Runner", -0.3), part("Runner", 0.3)], lamps: Vec::new() }
+    }
+    fn hums(&self) -> Vec<Hums> {
+        Vec::new()
+    }
+    fn was_put(&mut self) -> bool {
+        std::mem::take(&mut self.0.lock().unwrap().1)
+    }
+    fn save(&self) -> Value {
+        Value::Null
+    }
+    fn load(&mut self, _: &Value) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn what_he_drives_leaves_the_track_of_its_way_and_none_through_the_air() {
+    let (_folder, mut game, plan) = winter("glides");
+    let glider = Glider(Arc::new(Mutex::new((Lies::new(Vec3::new(0.0, -8.0, 0.0), 0.0), false))));
+    game.ride = Some(Box::new(glider.clone()));
+    let mut now = 0.0;
+    let mut to = |game: &mut Game, x: f32, y: f32, z: f32, put: bool| {
+        *glider.0.lock().unwrap() = (Lies::new(Vec3::new(x, y, z), 0.0), put);
+        now += 1.0 / 60.0;
+        game.until(&plan, now, &around(&plan, 0.0));
+    };
+    let covers = |game: &Game, x: f32, y: f32| marks(game, "Box").iter().any(|(at, half)| (at.x - x).abs() < 0.02 && (at.y - y).abs() <= *half);
+    // Ahead, over a jump between -4 and 0, and on.
+    for it in 0..=80 {
+        let y = -8.0 + it as f32 * 0.15;
+        to(&mut game, 0.0, y, if (-4.0..0.0).contains(&y) { 0.6 } else { 0.0 }, false);
+    }
+    (0..20).for_each(|_| to(&mut game, 0.0, 4.0, 0.0, false));
+    let all = marks(&game, "Box");
+    assert!(all.iter().all(|it| it.1 > 0.6 && (it.0.x.abs() - 0.3).abs() < 0.01), "two runners, and he leaves no steps beside them");
+    for x in [-0.3, 0.3] {
+        let along = |from: i32, until: i32| (from..until).map(|it| it as f32 * 0.1).collect::<Vec<_>>();
+        assert!(along(-80, -45).into_iter().chain(along(6, 46)).all(|y| covers(&game, x, y)), "without a gap: {all:?}");
+        assert!(along(-31, -7).into_iter().all(|y| !covers(&game, x, y)), "and nothing below the jump: {all:?}");
+    }
+    // Put half a metre aside, which it could have slid.
+    to(&mut game, 0.5, 4.0, 0.0, true);
+    let new = marks(&game, "Box").split_off(all.len());
+    assert!(new.len() == 2 && new.iter().all(|it| (it.0.x - 0.5).abs() > 0.29), "{new:?}");
+}
+
+#[test]
+fn only_a_weather_that_somebody_asks_for_fills_his_prints_also_where_he_is_not() {
+    let (_folder, mut game, plan) = winter("weather");
+    let mut now = 0.0;
+    walks(&mut game, &plan, &mut now, 1.0);
+    let before = marks(&game, "Box").len();
+    go(&mut game, &plan, &mut now, 30.0);
+    assert_eq!((marks(&game, "Box").len(), game.traces.fresh()), (before, 0.0), "dry for as long as nobody says anything");
+    // Three centimetres in half a minute, while he is in the hall.
+    game.enter("Second", Story::default(), now).unwrap();
+    game.traces.weather.snow = 0.03 * 120.0;
+    let pass = |game: &mut Game, now: &mut f64| {
+        for _ in 0..300 {
+            *now += 0.1;
+            game.traces.pass(0.1);
+        }
+    };
+    pass(&mut game, &mut now);
+    assert!((game.traces.fresh() - 0.03).abs() < 1e-3);
+    let saved = on_disk(&game);
+    game.enter("Third", Story::default(), now).unwrap();
+    pass(&mut game, &mut now);
+    game.until(&plan, now, &around(&plan, 0.0));
+    game.traces.weather = Default::default();
+    game.until(&plan, now + 0.1, &around(&plan, 0.0));
+    let left = marks(&game, "Box");
+    assert!(left.len() <= 2, "six centimetres fill a print of five, and only his feet of now are there: {left:?}");
+    // The kept one has the snow that lay then, and the weather itself is up to the game.
+    loads(&mut game, "Third", &saved, now);
+    assert!((game.traces.fresh() - 0.03).abs() < 1e-3 && game.traces.weather.is_dry());
+    game.forgets();
+    assert_eq!(game.traces.fresh(), 0.0);
+}

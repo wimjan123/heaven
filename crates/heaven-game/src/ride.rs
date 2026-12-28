@@ -87,6 +87,16 @@ pub trait Ride: Send {
     }
 
     fn drawn(&self) -> Drawn;
+    /// What of it may lie on the ground now, for the tracks that it leaves in soft ground: meshes with where they are, always in the same order. Of
+    /// these only the shapes in BuildData/Runners.json leave any, and only while they lie there. It is asked after every [`Ride::tick`], so
+    /// whoever draws a lot says here only what glides.
+    fn glides(&self) -> Vec<(String, Affine3A)> {
+        self.drawn().meshes.into_iter().map(|it| (it.mesh, it.place)).collect()
+    }
+    /// It was put somewhere else since anybody last asked, so no track leads there. A jump that nothing could slide needs no word.
+    fn was_put(&mut self) -> bool {
+        false
+    }
     fn hums(&self) -> Vec<Hums>;
     /// What sounded since somebody last asked.
     fn sounds(&mut self) -> Vec<Sounds> {

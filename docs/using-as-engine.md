@@ -406,6 +406,7 @@ heaven_play::run(&host, words)?;              // play, try, rehearse, sync, shot
 * A saved game goes on at its moment. When the scene was over, or its text has no such moment any more, the scene begins again, and of the save only the story so far and what `Handles::save` gave count. So a line or cue may get another name after a release.
 * When the next scene does not open, the one that is over stays on, and a page says why, with "Try again" and "Quit". When the game cannot save itself, the player reads why over the picture and on the pause screen, and once more before he quits. `heaven.log` has both. When not even the scene that was over opens again, the program ends with both reasons and saves nothing. A game that was kept after the end of a scene begins that scene again, with everything that the player learnt in it.
 * `BuildData/Soft.json` says per place which of its meshes give way: `ground` out of `assets/grounds.json`, `on` with the names of the meshes, `sinks` and `deepest` in metres. Whoever stands, kneels or lies there goes to the drawn ground, sinks in and leaves a print. A runner is what is long and narrow, lies under a foot and glides: `runners` is how far it is pressed in, and `BuildData/Runners.json` says by shape which part of it lies on the snow.
+* What the player leaves in that ground, and the doors and things that he moves, last. See [What the player leaves behind](#what-the-player-leaves-behind).
 * `BuildData/Cushions.json` says by mesh which cushions give way under whoever sits, leans or kneels on them: `up` is the way out of the filling on the axes of the mesh, `deepest` the most that it gives way, and `padded` how many metres of clothes lie between a body and the cover. Half of a hollow is gone in `springs` seconds. The last `keeps` metres of it take `fills` seconds for every half. The mesh needs triangles of at most 2.5 cm, or it gets patches over it. Such a cushion may move, turn and be somebody's prop.
 * `heaven_play::Weathers` adds to a picture that is ready but for its captions: haze, things in the air, a glass before the eyes. It hears whether the eyes are under the open sky.
 * `play --film`, `film` and `films` capture H.264 MP4s with AAC sound directly through a 4-slot GPU NV12 `Readbacks` ring and a background FFmpeg writer thread (NVENC when available, with libx264 fallback). Every game delegating to `heaven_play::run` inherits these defaults automatically:
@@ -420,3 +421,40 @@ heaven_play::run(&host, words)?;              // play, try, rehearse, sync, shot
 ```
 
 `--spec` (or `--spec -` for stdin) reads a JSON array of objects `{ "kind": "film" | "route", "scene": "...", "from": 0, "until": 30, "out": "Saved/out.mp4", "fps": 30, "route": "1,2" }`.
+
+### What the player leaves behind
+
+While somebody plays, his feet and the runners that he drives press into the ground of `BuildData/Soft.json`. `heaven_game::Traces` (`Game::traces`) keeps that for each place, with the doors and things that he moved. It goes along into linked scenes and maps, back again, and into a saved game. `Game::forgets` empties it for a new game. A game that calls `heaven_play::run` or uses `Table` gets all of this without a line of code.
+
+* **Steps** come from `Roam::feet`, which has a `Footfall { at, yaw }` for each sole that comes down. `Game::until` takes that list, so a body with legs of its own replaces it before then. For anybody else who walks live, call `game.traces.steps(&roam.ground.solids, &feet)`. Do not do that for people whom the staging moves, because those leave prints already.
+* **Runners** come from `Ride::glides`, which gives meshes with their places. By default it gives everything in `Ride::drawn`. Only shapes in `BuildData/Runners.json` leave a track, only while they lie on soft ground, and only where `runners` in `Soft.json` is more than 0. Always give them in the same order, because the first runner of a mesh goes on with the track of the first one before. A track ends when its runner lifts, and it does not cross a jump that nothing could slide. When a ride puts itself somewhere near by, `Ride::was_put` says so once, and no track leads there.
+* **Weather** does nothing until a game says so. `Weathers::settles` is asked for every picture:
+
+```rust
+use heaven_play::scene::{Climate, tracks::Settles};
+
+fn settles(&self, climate: Option<&Climate>) -> Option<Settles> {
+    let storm = climate.is_some_and(|it| it.weather == "storm");
+    Some(if storm { Settles { snow: 0.03, drift: 0.02, melt: 0.0 } } else { Settles::default() })
+}
+```
+
+* All three are metres for each hour that somebody plays. `snow` fills marks and lets new ones go deeper, up to `deepest`. `drift` only fills. `melt` makes marks shallower and takes fresh snow first. Snow and drift stay out from under a roof. The weather holds for all places at once. A saved game has what fell so far and not the weather itself. Without `Weathers`, set `game.traces.weather`, again after every new or loaded game.
+* **Things** move with `Tells::Moves { name, to }` out of `Handles::tick`, or with `Roam::moves(name, to)`. The name is that of the actor, and the thing has to be under `movable` in the `export.json` of its folder. Doors need nothing. While a scene moves the same thing, the scene has it. `Game::moved(place)` lists everything that stands elsewhere, for whoever draws that place.
+* **A place keeps the newest 6000 marks**, and all places together 16,000. A foot is one mark, and a runner leaves one for about every 0.7 of its length, and more in a turn. So two runners of 1.3 m have the last 2.7 km or so of a straight way. The places where he was the longest ago lose theirs first. 64 places and 256 things in each are kept.
+* **A saved game** has all of it under `saved.world`, and leaves that out when nothing is there. A game from before this opens without any of it, and one in which it is damaged opens without it as well.
+
+```json
+"world": {
+  "sky": { "fresh": 0.03, "filled": 0.05, "melted": 0.0, "second": 812.4 },
+  "places": {
+    "Hill": {
+      "visit": 3,
+      "marks": "0 1 90 -7980 0 0 0 0 500 0 12;0 1 -300 -6090 0 0 40 650 300 0 15",
+      "moved": [{ "name": "Gate", "from": [4, 0, 0], "to": [0, 1, 0, -1, 0, 0, 0, 0, 1, 4, 0, 0], "door": { "open": 1, "wants": true, "other": false, "pushed": false } }]
+    }
+  }
+}
+```
+
+A mark is eleven whole numbers: the kind of ground by its place in `Soft.json`, 1 under the open sky, X, Y and Z in millimetres, how far it is turned in thousandths of a radian, half its width and length in millimetres (0 for a foot), its depth and what had filled there by then in tenths of a millimetre, and the second at which it was made. So adding a kind of ground to a place goes at the end of its list, or marks in saved games change to another one.

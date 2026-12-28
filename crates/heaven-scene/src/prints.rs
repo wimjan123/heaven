@@ -18,6 +18,8 @@ use crate::{
     Ground,
     plan::{Moment, Plan, reach::Built},
     snow::shape,
+    solid::Solids,
+    tracks::{Laid, Over},
 };
 
 /// One kind of ground of a place that gives way.
@@ -29,8 +31,8 @@ pub struct Gives {
     /// The pieces of the place that give way, by the names of their meshes. A `*` at the end stands for anything, for drifts with a number.
     pub on: Vec<String>,
     /// Metres that somebody sinks who stands on it, and the most that it gives way under anything.
-    sinks: f32,
-    deepest: f32,
+    pub(crate) sinks: f32,
+    pub(crate) deepest: f32,
     /// Metres that a runner is pressed in under its highest point.
     #[serde(default)]
     pub runners: f32,
@@ -63,7 +65,7 @@ impl Gives {
 }
 
 /// Metres of one square.
-const CELL: f32 = 0.01;
+pub(crate) const CELL: f32 = 0.01;
 /// Every so many frames of the strip somebody looks where everybody is.
 const EVERY: usize = 2;
 /// Whoever has a part of the body this near to the ground is carried by it.
@@ -75,18 +77,26 @@ const TAKES: f32 = 0.3;
 /// Whoever has her hips this far over her feet lies or kneels on nothing.
 const UPRIGHT: f32 = 0.6;
 /// A print under this depth is none.
-const LEAST: f32 = 0.006;
+pub(crate) const LEAST: f32 = 0.006;
 /// Whatever went further than this between two looks did not slide there.
 const SLIDES: f32 = 0.8;
 /// Degrees at which the edge of a print crumbles. Somebody looks at it from close by, and an upright wall looks cut out.
 const CRUMBLES: f32 = 58.0;
 /// Metres over the highest print at which snow is no ground any more, such as the cap on a sign that a print lies under.
-const UNDER: f32 = 1.0;
+pub(crate) const UNDER: f32 = 1.0;
 /// From this far on nobody sees a print, and it costs nothing.
-const FAR: f32 = 40.0;
+pub(crate) const FAR: f32 = 40.0;
 /// The number of the first kind of ground of the first place in a picture. The others count on, and no place has more than so many kinds.
 const NUMBER: u64 = 1 << 20;
 const KINDS: u64 = 16;
+/// The parts of a sole that press: how far ahead of the ankle, and half their size.
+pub(crate) const SOLES: [(f32, Vec2); 3] = [(-0.035, vec2(0.040, 0.045)), (0.045, vec2(0.038, 0.060)), (0.150, vec2(0.050, 0.075))];
+
+/// What a ground is made of, as it gives way in a place.
+pub(crate) fn material(grounds: &Grounds, gives: &Gives) -> Result<heaven_asset::Ground> {
+    let kind = grounds.find(&gives.ground)?;
+    Ok(heaven_asset::Ground { loose: gives.deepest, crumbles: Some(CRUMBLES.max(kind.slope)), ..kind })
+}
 
 /// Something that a scene brings along and that people walk on while it is there, such as the fresh snow of a storm.
 pub struct Brought {
@@ -133,7 +143,7 @@ fn pads(human: &Human, lift: f32) -> Vec<Pad> {
         let still = human.still.bone(ankle);
         let ahead = (human.still.bone(ball).at - still.at).with_z(0.0).normalize_or(Vec3::Y);
         let up = still.turn.conjugate() * Vec3::Z;
-        for (along, half) in [(-0.035, vec2(0.040, 0.045)), (0.045, vec2(0.038, 0.060)), (0.150, vec2(0.050, 0.075))] {
+        for (along, half) in SOLES {
             let spot = (still.at + ahead * along).with_z(-lift);
             let off = Stands::new(spot, Quat::IDENTITY).against(still).at;
             out.push(Pad { bones: [ankle, ball], share: 0.0, sole: Some((off, up)), radius: 0.0, half });
@@ -173,13 +183,24 @@ impl Pad {
     }
 }
 
-/// How high the soft ground is and which kind it is, and none where something else lies on top of it.
-fn high(ground: &Ground, kinds: &[Gives], at: Vec3) -> Option<(f32, usize)> {
+/// How high the ground is at a foot, and which piece that is.
+pub(crate) fn high(solids: &Solids, at: Vec3) -> Option<(f32, usize)> {
     // Branches hang over the snow a little higher than this.
     let (up, down) = (0.3, 0.5);
-    let hit = ground.solids.ray(at + Vec3::Z * up, at - Vec3::Z * down, &|_| false)?;
-    let name = shape(ground.solids.name(hit.piece));
-    Some((at.z + up - hit.share * (up + down), kinds.iter().position(|it| it.has(name))?))
+    let hit = solids.ray(at + Vec3::Z * up, at - Vec3::Z * down, &|_| false)?;
+    Some((at.z + up - hit.share * (up + down), hit.piece))
+}
+
+/// How high the soft ground is and which kind it is, and none where something else lies on top of it.
+fn soft(ground: &Ground, kinds: &[Gives], at: Vec3) -> Option<(f32, usize)> {
+    let (high, piece) = high(&ground.solids, at)?;
+    let name = shape(ground.solids.name(piece));
+    Some((high, kinds.iter().position(|it| it.has(name))?))
+}
+
+/// What of it is there while the player walks by himself: nothing of what is `his`.
+fn without_his(contacts: &[(Option<usize>, Contact)], his: &[bool]) -> Vec<(Option<usize>, Contact)> {
+    contacts.iter().zip(his).filter(|it| !it.1).map(|it| *it.0).collect()
 }
 
 /// How far somebody is over the ground that carries her, out of what her soles and all other parts of her are over it. None for somebody
@@ -222,6 +243,9 @@ struct Kind {
     kind: heaven_asset::Ground,
     /// What presses, and in which beat of the strip.
     contacts: Vec<(Option<usize>, Contact)>,
+    /// Which of them the staging has the player leave while he walks by himself, and the others for as long as he does.
+    his: Vec<bool>,
+    others: Option<Vec<(Option<usize>, Contact)>>,
     /// The names of what gives way, for its numbers after the place changed on disk.
     names: Vec<String>,
     /// The numbers of what the scene brought along of it.
@@ -231,6 +255,8 @@ struct Kind {
     /// Nothing over this height is ground.
     below: f32,
     trod: Option<Trod>,
+    /// What he left himself, over all that.
+    over: Over,
 }
 
 /// The ground after the beats that somebody came through.
@@ -327,7 +353,7 @@ impl Prints {
                         let lies = pad.lies(&posed);
                         // Only what can reach the ground asks where that is, because a long scene asks it a million times.
                         let near = !rides && (pad.sole.is_some() || !upright);
-                        let under = near.then_some(lies.at).and_then(|at| high(ground, gives, at));
+                        let under = near.then_some(lies.at).and_then(|at| soft(ground, gives, at));
                         under.map_or((lies, f32::INFINITY, 0), |(high, kind)| (lies, lies.at.z - high, kind))
                     })
                     .collect();
@@ -351,12 +377,15 @@ impl Prints {
             })
             .collect();
         let mut contacts: Vec<Vec<(Option<usize>, Contact)>> = vec![Vec::new(); gives.len()];
+        let mut his: Vec<Vec<bool>> = vec![Vec::new(); gives.len()];
+        let viewer = plan.cast().position(|it| it.viewer);
         for (who, looks) in looks.iter().enumerate() {
             let mut last: Vec<Option<(Vec3, f32)>> = vec![None; parts[who].len()];
             let mut was: Option<(Option<usize>, &Look)> = None;
             for (index, look) in looks.iter().enumerate() {
                 let now = second(frames[index]);
                 let beat = plan.beat_at(now);
+                let walks = viewer == Some(who) && !plan.directs(now);
                 let Some(look) = look else {
                     (last, was) = (vec![None; parts[who].len()], None);
                     continue;
@@ -384,7 +413,7 @@ impl Prints {
                     last[number] = Some((at, deep));
                     // A sole lies as the foot does, seen from ground that may slope as well.
                     let normal = lies.up.map_or(Vec3::Z, |up| {
-                        let slope = |way: Vec3| high(ground, gives, at + way * 0.04).map_or(0.0, |(high, _)| (high - at.z) / 0.04);
+                        let slope = |way: Vec3| soft(ground, gives, at + way * 0.04).map_or(0.0, |(high, _)| (high - at.z) / 0.04);
                         let tilt = up.xy() / up.z + vec2(slope(Vec3::X), slope(Vec3::Y));
                         tilt.clamp_length_max(0.3).extend(1.0).normalize()
                     });
@@ -404,20 +433,20 @@ impl Prints {
                             source: (who * 64 + number) as u32,
                         };
                         contacts[*kind].push((beat, contact));
+                        his[*kind].push(walks);
                     }
                 }
             }
         }
         brought.iter().for_each(|it| ground.solids.hide(it.piece, true));
         let first = NUMBER + plan.places().iter().position(|it| it == place).unwrap_or_default() as u64 * KINDS;
-        let kind = |(number, (gives, contacts)): (u64, (&Gives, Vec<_>))| {
-            let kind = grounds.find(&gives.ground)?;
-            let kind = heaven_asset::Ground { loose: gives.deepest, crumbles: Some(CRUMBLES.max(kind.slope)), ..kind };
+        let kind = |(number, (gives, (contacts, his))): (u64, (&Gives, (Vec<_>, Vec<_>)))| {
+            let kind = material(&grounds, gives)?;
             let brought = brought.iter().filter(|it| gives.has(shape(ground.solids.name(it.piece)))).map(|it| crate::stage::number(it.thing)).collect();
             let below = highest(&contacts) + UNDER;
-            Ok(Kind { on: Vec::new(), kind, contacts, names: gives.on.clone(), brought, number, below, trod: None })
+            Ok(Kind { on: Vec::new(), kind, contacts, his, others: None, names: gives.on.clone(), brought, number, below, trod: None, over: Over::default() })
         };
-        let kinds = (first..).zip(gives.iter().zip(contacts)).map(kind).collect::<Result<_>>()?;
+        let kinds = (first..).zip(gives.iter().zip(contacts.into_iter().zip(his))).map(kind).collect::<Result<_>>()?;
         Ok(Self { place: place.into(), kinds, sinks, fps: plan.fps() / EVERY as f64 })
     }
 
@@ -435,24 +464,33 @@ impl Prints {
 
     /// The ground at a second of the strip for somebody who came through these beats, as far as `eye` can see a print. The beat of this second
     /// began at `since`, and as long as that goes on it can come back to any second of it. None on a bridge, see [`Plan::behind`]. One for each
-    /// kind of ground.
-    pub fn lay(&mut self, way: &[usize], since: Option<f64>, second: f64, eye: Vec3) -> impl Iterator<Item = Soft> {
-        self.kinds.iter_mut().map(move |it| it.lay(way, since, second, eye))
+    /// kind of ground. `own` is what he left himself on each of them. `walks` says that he does that by himself in this scene, and then
+    /// nobody sees the prints that the staging has of him there.
+    pub fn lay(&mut self, way: &[usize], since: Option<f64>, second: f64, eye: Vec3, own: &[Laid], walks: bool) -> impl Iterator<Item = Soft> {
+        self.kinds.iter_mut().enumerate().map(move |(number, it)| it.lay(way, since, second, eye, own.get(number), walks))
     }
 }
 
 impl Kind {
-    fn lay(&mut self, way: &[usize], since: Option<f64>, second: f64, eye: Vec3) -> Soft {
+    fn lay(&mut self, way: &[usize], since: Option<f64>, second: f64, eye: Vec3, own: Option<&Laid>, walks: bool) -> Soft {
+        if self.others.is_some() != walks {
+            self.trod = None;
+            self.others = walks.then(|| without_his(&self.contacts, &self.his));
+        }
+        let contacts = self.others.as_ref().unwrap_or(&self.contacts);
         let trod = match &mut self.trod {
             Some(trod) if trod.leads_to(way, second as f32) => trod,
-            trod => trod.insert(Trod::new(self.kind, &self.contacts, way)),
+            trod => trod.insert(Trod::new(self.kind, contacts, way)),
         };
-        trod.go_on(&self.contacts, way, since.map(|it| it as f32));
+        trod.go_on(contacts, way, since.map(|it| it as f32));
         let dents = trod.bed.at(second as f32).clone();
         let side = CELL * TILE as f32;
         let near = |first: glam::IVec2| (first.as_vec2() * CELL + side / 2.0).distance(eye.xy()) < FAR;
-        let tiles = dents.tiles.into_iter().filter(|it| near(it.first)).collect();
-        Soft { below: self.below, ..Soft::new(self.number, Arc::new(Dents { cell: CELL, tiles }), self.on.clone()) }
+        let staged = Dents { cell: CELL, tiles: dents.tiles.into_iter().filter(|it| near(it.first)).collect() };
+        // Two grounds in one spot would hide each other, so what he left goes into the same one.
+        let dents = self.over.lay(staged, own.map_or(&[], |it| &it.dents));
+        let below = own.map_or(self.below, |it| self.below.max(it.below));
+        Soft { below, ..Soft::new(self.number, Arc::new(dents), self.on.clone()) }
     }
 }
 
@@ -462,7 +500,6 @@ mod tests {
     use heaven_anim::mannequin;
 
     use super::*;
-    use crate::solid::Solids;
 
     #[test]
     fn whoever_stands_goes_to_the_ground_that_one_sees() {
@@ -532,7 +569,7 @@ mod tests {
         let mut foot = |frame: usize| {
             let second = frame as f64 / 30.0;
             bring(&mut ground, &[Brought { thing: 0, piece }], &plan, &plan.at(second), second);
-            high(&ground, &kinds, vec3(0.0, 0.0, 0.02)).map(|(high, kind)| ((high * 100.0).round(), kind))
+            soft(&ground, &kinds, vec3(0.0, 0.0, 0.02)).map(|(high, kind)| ((high * 100.0).round(), kind))
         };
         assert_eq!([0, 1, 2, 3, 0].map(&mut foot), [Some((0.0, 0)), Some((0.0, 0)), Some((4.0, 1)), Some((4.0, 1)), Some((0.0, 0))]);
     }
@@ -566,6 +603,49 @@ mod tests {
 
     fn powder() -> heaven_asset::Ground {
         Grounds::read(include_str!("../../../assets/grounds.json")).unwrap().find("powder_snow").unwrap()
+    }
+
+    #[test]
+    fn whoever_walks_by_himself_leaves_his_own_prints_and_not_the_staged_ones() {
+        let press = |x: f32, source: u32| {
+            let print = Print { half: vec2(0.045, 0.06), yaw: 0.0, oval: true };
+            let (at, slip) = (vec3(x, 0.3, -2.0), Vec3::NEG_Z * 0.05);
+            let contact = Contact { from: 0.0, seconds: 0.066, at, normal: Vec3::Z, impulse: Vec3::NEG_Z, print, slip, comes: Some(1.0), source: source * 64 };
+            (Some(0), contact)
+        };
+        // Somebody else at X 0, the player where the staging has him walk at 1, and where its camera has him at 2.
+        let contacts = vec![press(0.0, 1), press(1.0, 0), press(2.0, 0)];
+        let mut kind = Kind {
+            on: vec![7],
+            kind: powder(),
+            below: highest(&contacts) + UNDER,
+            contacts,
+            his: vec![false, true, false],
+            others: None,
+            names: Vec::new(),
+            brought: Vec::new(),
+            number: 1,
+            trod: None,
+            over: Over::default(),
+        };
+        // His own print at X 0.1, in the same tile as that of the other one, and one that is far from both.
+        let mut own = Bed::new(powder(), CELL).with(&[press(0.1, 0).1, press(-3.0, 0).1]);
+        let own = Laid { dents: own.at(1.0).tiles.clone(), below: 1.5 };
+        let mut deep = |own: Option<&Laid>, walks: bool| {
+            let soft = kind.lay(&[0], None, 1.0, Vec3::ZERO, own, walks);
+            let high = |x: f32| {
+                let square = (vec2(x, 0.3) / CELL).round().as_ivec2();
+                let first = square.div_euclid(glam::IVec2::splat(TILE as i32)) * TILE as i32;
+                let tiles: Vec<_> = soft.dents.tiles.iter().filter(|it| it.first == first).collect();
+                assert!(tiles.len() < 2, "two patches would lie in one spot");
+                tiles.first().map_or(0.0, |it| it.dents[((square.y - first.y) * TILE as i32 + square.x - first.x) as usize].high)
+            };
+            ([-3.0, 0.0, 0.1, 1.0, 2.0].map(|x| high(x) < -0.03), soft.below, soft.id, soft.on)
+        };
+        let staged = ([false, true, false, true, true], -1.0, 1, vec![7]);
+        assert_eq!(deep(None, false), staged, "a film of the staging has all of its prints");
+        assert_eq!(deep(Some(&own), true), ([true, true, true, false, true], 1.5, 1, vec![7]));
+        assert_eq!(deep(None, false), staged, "and the next film has them again");
     }
 
     #[test]

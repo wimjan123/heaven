@@ -15,7 +15,7 @@ use heaven_asset::Photo;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{settings, story::Story};
+use crate::{settings, story::Story, traces::World};
 
 /// How a game is written down now. Raise it when an older one has to be read in another way, and do that in [`read`].
 pub const VERSION: u64 = 1;
@@ -74,6 +74,18 @@ pub struct Saved {
     /// He was where the cue that is on waits for him. Whoever drives is past that spot long before the cue is over.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub came: bool,
+    /// What he left in every place: tracks, open doors and things that he moved. A game from before this was kept has none of it, and one in which
+    /// it is damaged is played without.
+    #[serde(skip_serializing_if = "World::is_empty", deserialize_with = "or_none")]
+    pub world: World,
+}
+
+fn or_none<'a, D: serde::Deserializer<'a>>(from: D) -> Result<World, D::Error> {
+    let world = serde_json::from_value(Value::deserialize(from)?);
+    Ok(world.unwrap_or_else(|why| {
+        eprintln!("a kept game without what he left in its places: {why}");
+        World::default()
+    }))
 }
 
 /// A game as it is written down.
@@ -558,6 +570,26 @@ mod tests {
         assert_eq!(read(json!({ "version": VERSION + 1, "saved": { "shape": "of the future" } }).to_string().as_bytes()), Err(Wrong::Newer));
         for broken in ["", "{", "[]", "null", "{\"version\": 1}", "{\"version\": \"x\"}", "{\"version\": 1, \"saved\": 3}"] {
             assert_eq!(read(broken.as_bytes()), Err(Wrong::Broken), "{broken}");
+        }
+    }
+
+    #[test]
+    fn a_world_is_kept_and_an_old_or_damaged_one_costs_nobody_his_game() {
+        let old = json!({ "version": 1, "place": "Harbour", "saved": { "story": { "finished": ["First"] }, "mark": { "place": "Box", "at": [1, 2, 0] } } });
+        let saved = read(old.to_string().as_bytes()).unwrap().saved;
+        assert!(saved.world.is_empty() && saved.mark.is_some());
+        assert!(!serde_json::to_string(&saved).unwrap().contains("world"), "a game in which nothing is other says nothing about it");
+        let place = json!({ "visit": 3, "marks": "0 1 100 200 0 1571 0 0 500 0 0", "moved": [{ "name": "Crate", "from": [0, 0, 0], "to": [1, 0, 0, 0, 1, 0, 0, 0, 1, 4, 0, 0] }] });
+        let mut new = old.clone();
+        new["saved"]["world"] = json!({ "sky": { "fresh": 0.02 }, "places": { "Hill": place }, "of a later version": 1 });
+        let kept = read(new.to_string().as_bytes()).unwrap();
+        let world = &kept.saved.world;
+        assert_eq!((world.sky.fresh, world.places["Hill"].marks.len(), world.places["Hill"].moved[0].place().translation.x), (0.02, 1, 4.0));
+        assert_eq!(read(&serde_json::to_vec_pretty(&kept).unwrap()).unwrap(), kept);
+        for broken in [json!(3), json!({ "places": [] }), json!({ "places": { "Hill": { "marks": 7 } } }), json!(null)] {
+            new["saved"]["world"] = broken;
+            let kept = read(new.to_string().as_bytes()).unwrap();
+            assert!(kept.saved.world.is_empty() && kept.saved.story.finished.contains("First"));
         }
     }
 

@@ -2,7 +2,7 @@
 //! them. The play layer tells which cue is on, lets that cue last until he is done, and draws what is before his eyes.
 
 use anyhow::Result;
-use glam::{Vec2, Vec3};
+use glam::{Affine3A, Vec2, Vec3};
 use heaven_asset::Camera;
 pub use heaven_scene::Holds;
 use serde_json::Value;
@@ -25,6 +25,8 @@ pub enum Tells {
     Sounds { name: String, at: Option<Vec3> },
     /// Something that he knows from now on, for the choices of the text.
     Learns(String),
+    /// He put a thing of the place somewhere else, by the name of its actor. It stays there when he goes away and comes back, and in a kept game.
+    Moves { name: String, to: Affine3A },
 }
 
 pub trait Handles: Send {
