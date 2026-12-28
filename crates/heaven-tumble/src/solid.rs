@@ -123,6 +123,26 @@ pub struct Solids {
 }
 
 impl Solids {
+    /// Arbitrary 3D triangles, such as rooms, furniture, slopes and multi-storey floors.
+    pub fn from_triangles(triangles: impl IntoIterator<Item = Triangle>) -> Self {
+        let triangles: Vec<Triangle> = triangles
+            .into_iter()
+            .filter(|[a, b, c]| a.is_finite() && b.is_finite() && c.is_finite() && (*b - *a).cross(*c - *a).length_squared() > 1e-20)
+            .collect();
+        let boxes: Vec<_> = triangles.iter().map(|[a, b, c]| (a.min(*b).min(*c), a.max(*b).max(*c))).collect();
+        let tree = Tree::new(&boxes);
+        let triangles = tree.order.iter().map(|it| triangles[*it as usize]).collect();
+        Self { tree: Tree { order: (0..boxes.len() as u32).collect(), ..tree }, triangles }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.triangles.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.triangles.len()
+    }
+
     /// Ground out of a function that says how high it is, in squares of about `cell` metres that end exactly at `low` and `high`.
     /// Where the function gives no number there is a hole.
     pub fn field(low: Vec2, high: Vec2, cell: f32, height: &dyn Fn(Vec2) -> f32) -> Self {
@@ -140,13 +160,7 @@ impl Solids {
             // The way that every other square is cut turns, so that a slope has no grain.
             if (x + y) % 2 == 0 { [[a, b, c], [a, c, d]] } else { [[a, b, d], [b, c, d]] }
         };
-        let triangles: Vec<Triangle> =
-            (0..long).flat_map(|y| (0..wide).map(move |x| (x, y))).flat_map(square).filter(|it| it.iter().all(|at| at.is_finite())).collect();
-        let boxes: Vec<_> = triangles.iter().map(|[a, b, c]| (a.min(*b).min(*c), a.max(*b).max(*c))).collect();
-        let tree = Tree::new(&boxes);
-        // Neighbours lie next to each other, so that a look at a box reads one stretch of memory.
-        let triangles = tree.order.iter().map(|it| triangles[*it as usize]).collect();
-        Self { tree: Tree { order: (0..boxes.len() as u32).collect(), ..tree }, triangles }
+        Self::from_triangles((0..long).flat_map(|y| (0..wide).map(move |x| (x, y))).flat_map(square))
     }
 
     /// Every triangle near a box.
@@ -163,13 +177,26 @@ impl Solids {
 
     /// The part of a straight way that is free, when anything is on it.
     pub(crate) fn ray(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        self.ray_hit(from, to).map(|(share, _)| share)
+    }
+
+    /// The first triangle hit along `from..to`, as `(share, unit_normal)` facing back toward `from`.
+    pub fn ray_hit(&self, from: Vec3, to: Vec3) -> Option<(f32, Vec3)> {
+        let way = to - from;
         let mut most = 1.0;
-        self.tree.along(from, to - from, &mut most, |it, most| {
-            if let Some(share) = meets(from, to - from, &self.triangles[it]).filter(|it| *it < *most) {
+        let mut hit = None;
+        self.tree.along(from, way, &mut most, |it, most| {
+            let tri = &self.triangles[it];
+            if let Some(share) = meets(from, way, tri).filter(|share| *share < *most) {
                 *most = share;
+                let mut normal = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or(Vec3::Z);
+                if normal.dot(way) > 0.0 {
+                    normal = -normal;
+                }
+                hit = Some((share, normal));
             }
         });
-        (most < 1.0).then_some(most)
+        hit
     }
 }
 
