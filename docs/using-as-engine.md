@@ -395,7 +395,9 @@ Without this, a player who walks through his own eyes sees no body unless his ha
 * Hands of `Handles::hands` come out of the swing of his arms by their `much`, and go back into it. Staged hands keep the staged body, and his legs walk on below it unless they are at something that has its place. A `Ride` that `mounts` him has him as before, and while its `much` is below 1 he comes from how he stood.
 * Between a directed shot and his own eyes his body takes as long as the `glide` of the plan and at most 0.45 seconds. With a `glide` of 0, and after every cut, it is there at once.
 
-**Recordings.** How he goes comes from `BuildData/Motion/moves.json`, the file that `heaven_clip::moves` reads, fitted to him when his first scene opens. For a crouch, a jump and a climb with recordings of their own, name him under `own` in that file and have the clips of `Motion/leaps.json`:
+Set `walk.recordings` to `false` for a game with no locomotion clips. The engine then generates a gait for the player's skeleton without opening any clips. In a loop of your own, call `stage.embodies(None)` for that gait.
+
+**Recordings.** By default, how he goes comes from `BuildData/Motion/moves.json`, the file that `heaven_clip::moves` reads, fitted to him when his first scene opens. For a crouch, a jump and a climb with recordings of their own, name him under `own` in that file and have the clips of `Motion/leaps.json`:
 
 ```json
 {"own": {"One": {"walk": "/Game/Clips/A_Walk", "hands": [0.3, 0.6]}}}
@@ -407,7 +409,7 @@ The name is that of his character, so `One` for `/Game/Cast/BP_One`. Without `ow
 
 ```rust
 // Before the game takes its first step in this scene.
-game.traces.drawn_feet = stage.embodies(&root.join("BuildData"));
+game.traces.drawn_feet = stage.embodies(Some(&root.join("BuildData")));
 // In every picture, after `passed` and `mounts` and before `frame`. None while something else has him.
 let goes = walker.goes(&camera);
 let beat = stage.walks(Some(&goes), &|at| heaven_game::walker::ground(&solids, walker.feet, at));

@@ -42,7 +42,8 @@ pub(crate) struct Held {
 
 impl Walks {
     /// `data` is the folder BuildData. Without recordings of how somebody goes he walks like anybody.
-    pub fn open(who: &Who, data: &Path, people: &dyn People, human: &Human) -> Self {
+    pub fn open(who: &Who, data: Option<&Path>, people: &dyn People, human: &Human) -> Self {
+        let Some(data) = data else { return Self::new(Moves::plain(human.clone())) };
         let name = who.character.rsplit("BP_").next().unwrap_or_default();
         let moves = heaven_clip::moves(name, data, people).inspect(|_| packs(data, people)).unwrap_or_else(|why| {
             trail::lost(format!("{} walks like anybody: {why:#}", who.name));
@@ -214,7 +215,7 @@ mod tests {
         let who = Who { name: "One".into(), character: "/Game/Cast/BP_One".into(), viewer: true, stays: false, bones: human.skeleton.names().to_vec() };
         let built = Built::of(&who, &Anybody::default()).unwrap();
         let person = Person { present: true, body: human.skeleton.rest().bones().to_vec(), busy: [1.0; 2], ..Person::default() };
-        (Walks::open(&who, Path::new("nowhere"), &Anybody::default(), &built.human), built, person)
+        (Walks::open(&who, Some(Path::new("nowhere")), &Anybody::default(), &built.human), built, person)
     }
 
     fn goes(at: Vec3) -> Goes {

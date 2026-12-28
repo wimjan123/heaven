@@ -676,7 +676,8 @@ impl Stage {
 
     /// From now on the one whose eyes the camera is has a body while he walks himself. `data` is the folder BuildData. It takes a moment the
     /// first time, because all his recordings have to fit him.
-    pub fn embodies(&mut self, data: &Path) -> bool {
+    /// With `None` his body walks without recordings and opens no clips.
+    pub fn embodies(&mut self, data: Option<&Path>) -> bool {
         if std::mem::replace(&mut self.embodied, true) {
             return self.stride.is_some();
         }

@@ -88,7 +88,7 @@ fn round(human: &Human, way: Vec2, pace: Pace) -> Round {
             let mut pose = base(human);
             let mut posed = human.place(&pose);
             let lean = Quat::from_rotation_x(pace.leans * ahead);
-            let hips = Quat::from_rotation_z(-0.09 * left) * Quat::from_rotation_y(-0.035 * over) * Quat::IDENTITY.slerp(lean, 0.5);
+            let hips = Quat::from_rotation_z(-0.09 * left) * Quat::from_rotation_y(-0.05 * over) * Quat::IDENTITY.slerp(lean, 0.5);
             let chest = Quat::from_rotation_z(0.06 * left) * lean;
             trunk(human, &mut pose, &mut posed, hips, chest);
             for side in [LEFT, RIGHT] {

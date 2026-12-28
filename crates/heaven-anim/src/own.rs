@@ -445,7 +445,7 @@ impl Own {
         }
         let mut seen = rooted(human, pose);
         let melts = self.melt.melts();
-        self.melt.pass(human, dt, &mut seen);
+        self.melt.pass_with(human, dt, &mut seen, glide);
         // The last of it is gone, or it was too far away.
         let melts = melts && self.melt.melts();
         if melts {
@@ -454,6 +454,15 @@ impl Own {
         self.shown = Some(seen);
         melts
     }
+}
+
+/// Give a long reach most of the transition. Ease in and out over the first and last quarter.
+fn glide(share: f32) -> f32 {
+    let ramp = 0.25;
+    let t = share.min(1.0 - share);
+    let way = if t < ramp { t * t / (2.0 * ramp) } else { t - ramp / 2.0 };
+    let way = way / (1.0 - ramp);
+    if share < 0.5 { way } else { 1.0 - way }
 }
 
 #[cfg(test)]

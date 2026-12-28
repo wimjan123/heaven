@@ -321,7 +321,8 @@ impl Table {
     pub fn until(&mut self, now: f64) -> Result<bool> {
         let name = self.scene().to_owned();
         let stage = self.session.stage(&name)?.stage;
-        self.game.traces.drawn_feet = self.game.about.walk.body && stage.embodies(&self.host.root.join("BuildData"));
+        let walk = self.game.about.walk;
+        self.game.traces.drawn_feet = walk.body && stage.embodies(walk.recordings.then(|| self.host.root.join("BuildData")).as_deref());
         let plan = &stage.plan;
         let before = self.game.happened.len();
         if self.sits.otherwise.is_some() || !self.sits.answers.is_empty() {
