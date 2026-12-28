@@ -1,7 +1,7 @@
 //! What hangs in the air of a place: steam, smoke, beams and dust. BuildData/Air.json says how each kind rises, spreads, curls and
 //! fades, and air.json of a place says where there is some. A place without that file has none.
 //!
-//! Everything follows from the second alone, so a picture of a moment is the same whichever way somebody got there.
+//! Plumes follow the second of the strip. Breath follows each person while the player waits or walks.
 
 use std::{collections::BTreeMap, f32::consts::TAU, path::Path};
 
@@ -468,8 +468,13 @@ impl Air {
 
     /// Lets somebody breathe in the cold. `mouth` is where that is now and which way she looks, or none while she is indoors.
     pub fn breathe(&self, who: u64, breath: &mut Breath, mouth: Option<(Vec3, Vec3)>, climate: &Climate, frame: &mut Frame) {
+        self.breathe_for(who, breath, mouth, climate, None, frame);
+    }
+
+    /// During play the strip can loop or stop while an earlier breath still drifts away.
+    pub(crate) fn breathe_for(&self, who: u64, breath: &mut Breath, mouth: Option<(Vec3, Vec3)>, climate: &Climate, passed: Option<f32>, frame: &mut Frame) {
         let Some((kind, [takes, every])) = self.breath.as_ref().and_then(|it| Some((it, it.puffs?))) else { return };
-        let now = f64::from(frame.seconds);
+        let now = breath.last.zip(passed).map_or(f64::from(frame.seconds), |((last, _), dt)| last + f64::from(dt));
         // Somebody who was away, or a second that went back, begins anew.
         let since = breath.last.map_or(1.0, |it| now - it.0);
         if !(0.0..0.5).contains(&since) {
@@ -512,5 +517,44 @@ impl Air {
 
     pub fn has_breath(&self) -> bool {
         self.breath.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breath_leaves_each_mouth_and_clears_indoors() {
+        let kind = serde_json::from_str(r#"{"thick":10,"wide":[0.01,0.12],"grain":1,"lasts":1.5,"leaves":1,"puffs":[0.6,3]}"#).unwrap();
+        let air = Air { breath: Some(kind), ..Air::default() };
+        let mut breaths = [Breath::default(), Breath::default()];
+        let mut frame = Frame::default();
+        let mut first = None;
+        for tick in 0..=40 {
+            frame.seconds = (tick % 4) as f32 * 0.1;
+            frame.smoke.clear();
+            for (index, breath) in breaths.iter_mut().enumerate() {
+                let mouth = (tick < 6).then_some((Vec3::X * index as f32, Vec3::Y));
+                air.breathe_for(index as u64, breath, mouth, &Climate::default(), Some(0.1), &mut frame);
+            }
+            if tick == 2 {
+                first = Some(frame.smoke[0].id);
+            }
+            if tick == 5 {
+                assert_eq!(first, Some(frame.smoke[0].id), "a waiting loop keeps the same breath");
+                assert_eq!(frame.smoke.len(), 2);
+                assert_ne!(frame.smoke[0].id, frame.smoke[1].id);
+                for (index, it) in frame.smoke.iter().enumerate() {
+                    let Billow::Plume(balls) = &it.billow else { panic!("no plume") };
+                    assert_eq!(balls[0].at, Vec3::X * index as f32);
+                    assert!(balls.last().unwrap().at.y > 0.0);
+                }
+            }
+            if tick == 9 {
+                assert_eq!(frame.smoke.len(), 2, "both puffs linger after the mouths leave");
+            }
+        }
+        assert!(frame.smoke.is_empty());
     }
 }
