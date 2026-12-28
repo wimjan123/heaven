@@ -793,6 +793,15 @@ impl Stage {
         self.parts.clear();
         let here = self.plan.place_at(second);
         let Some(at) = self.snow.iter().position(|it| it.place == here) else { return };
+        if !self.brought[at].is_empty() {
+            // The picture itself comes after this, and what it brings along has to carry a runner already.
+            let mut moment = self.plan.at(second);
+            if let Some(next) = self.next.iter().find(|it| it.name == here) {
+                moment.go(&next.lies);
+            }
+            let way = self.played.clone().unwrap_or_else(|| self.plan.beat_at(second).map(|beat| self.plan.way(beat)).unwrap_or_default());
+            bring(&mut self.snow[at].ground, &self.brought[at], &self.plan, &moment, &way, second);
+        }
         let snow = &self.snow[at];
         let mut lain = Vec::new();
         let mut others = Vec::new();

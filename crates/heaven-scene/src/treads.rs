@@ -34,6 +34,10 @@ const HELD: f32 = 1.2;
 const NEAR: f32 = 0.004;
 /// Ground that lies this near to how deep something goes has nothing left to give.
 const GIVEN: f32 = 0.0015;
+/// Metres that something may move, and how much deeper it may go, before it counts as anything new.
+const STILL: [f32; 2] = [0.002, 0.0005];
+/// After so many prints an area settles, also when nobody is near enough to see it.
+const SETTLES: u32 = 64;
 /// Metres along a side of what is kept apart, so that a long way does not make every picture on it slower.
 const AREA: f32 = 32.0;
 /// Whoever looks has to go this far before other tiles come into sight.
@@ -130,6 +134,9 @@ impl Trod {
             comes: Some(0.1),
             source: 0,
         });
+        if trail.count.is_multiple_of(SETTLES) {
+            trail.settles(&ground, seconds);
+        }
     }
 
     /// The ground as it lies now around whoever looks, with what the staging pressed into it as well.
@@ -157,9 +164,7 @@ impl Trod {
             all.entry((tile.first.y, tile.first.x)).or_default().push(tile.clone());
         }
         for trail in near {
-            let now = if ground.returns.is_some() { seconds } else { trail.count as f32 + 1.0 };
-            trail.bed.forget(now);
-            for tile in trail.bed.at(now).tiles.iter().filter(|it| (it.first.as_vec2() * CELL + side / 2.0).distance(middle) < far) {
+            for tile in trail.settles(&ground, seconds).tiles.iter().filter(|it| (it.first.as_vec2() * CELL + side / 2.0).distance(middle) < far) {
                 all.entry((tile.first.y, tile.first.x)).or_default().push(tile.clone());
             }
         }
@@ -183,11 +188,20 @@ impl Trod {
 }
 
 impl Trail {
+    /// The ground now, without anything that it still knew of how it came to lie so.
+    fn settles(&mut self, ground: &Ground, seconds: f32) -> &Dents {
+        let now = if ground.returns.is_some() { seconds } else { self.count as f32 + 1.0 };
+        self.bed.forget(now);
+        self.bed.at(now)
+    }
+
     /// Whether the ground went this far already under all of a piece.
     fn gave(&self, it: &Pressed, loose: f32) -> bool {
         let [beside, ahead] = it.axes();
         // How far a tilted piece goes in differs from one side to the other, and it never goes deeper than the ground is loose.
-        let deep = |off: Vec2| (it.deep.min(loose) + (it.normal.xy() / it.normal.z).dot(off)).clamp(0.0, loose);
+        // What is smaller than a square goes in less deep, so that it moves no more ground than it has.
+        let share = (it.half / it.half.max(Vec2::splat(CELL))).element_product();
+        let deep = |off: Vec2| (it.deep.min(loose) * share + (it.normal.xy() / it.normal.z).dot(off)).clamp(0.0, loose);
         [vec2(0.0, 0.0), vec2(0.6, 0.7), vec2(-0.6, 0.7), vec2(0.6, -0.7), vec2(-0.6, -0.7)].into_iter().all(|spot| {
             let off = beside * spot.x * it.half.x + ahead * spot.y * it.half.y;
             self.bed.high(it.at.xy() + off) < GIVEN - deep(off)
@@ -234,6 +248,13 @@ impl Treads {
         let went = |was: &Pressed, speed: f32| was.at.distance(it.at) < speed * self.passed + NEAR;
         let was = self.was.get(&name).copied().filter(|was| was.kind == it.kind && went(was, SLIDES));
         let held = was.as_ref().is_some_and(|was| went(was, HELD));
+        let comes_back = made_of(it.kind).returns.is_some();
+        // What stands still did its work when it came. It stays where it was then, so that a slow drift adds up.
+        let same = |was: &Pressed| was.at.distance(it.at) < STILL[0] && it.deep < was.deep + STILL[1] && was.normal.distance(it.normal) < 0.01;
+        if !it.sticks && !comes_back && was.as_ref().is_some_and(same) {
+            self.is.extend(was.map(|was| (name, was)));
+            return;
+        }
         self.is.insert(name, it);
         if it.sticks && !held {
             return;
@@ -363,6 +384,37 @@ mod tests {
             }
             assert!(count(&treads) <= 4, "{} prints for something that stood still, tilted {normal}, {deep} m deep", count(&treads));
         }
+    }
+
+    #[test]
+    fn what_stands_far_from_everybody_presses_no_more_than_what_one_sees() {
+        let mut treads = Treads::default();
+        for step in 0..3000 {
+            treads.begins(Some(PICTURE));
+            treads.press("Hill", "Runner", 0, Some(piece(Vec3::Y * 300.0, 0.01)), packed);
+            let tip = Pressed { half: Vec2::splat(0.005), oval: true, sticks: true, ..piece(vec3(1.0, 300.0, 0.0), 0.02) };
+            treads.press("Hill", "Pole", 0, Some(tip), packed);
+            treads.press("Hill", "Rider", 0, Some(piece(vec3(9.0, 300.0 + step as f32 * 0.003, 0.0), 0.01)), packed);
+            if step % 500 == 0 {
+                dents(&mut treads, Vec::new(), Vec3::ZERO);
+            }
+        }
+        let kept = treads.trod.values().flat_map(|it| it.trails.values()).map(|it| it.bed.keeps()[0]).max().unwrap();
+        assert!(kept < 2 * SETTLES as usize, "{kept} contacts wait for whoever comes there");
+        assert!(lies(&mut treads, vec2(0.0, 300.0)) < -0.007 && lies(&mut treads, vec2(1.0, 300.0)) < -0.003);
+    }
+
+    #[test]
+    fn a_thin_point_that_stands_still_leaves_the_picture_as_it_is() {
+        let tip = Pressed { half: Vec2::splat(0.005), oval: true, sticks: true, ..piece(Vec3::ZERO, 0.02) };
+        let mut treads = Treads::default();
+        (0..10).for_each(|_| {
+            goes(&mut treads, "Pole", Some(tip));
+            lies(&mut treads, Vec2::ZERO);
+        });
+        let shown = dents(&mut treads, Vec::new(), Vec3::ZERO);
+        goes(&mut treads, "Pole", Some(tip));
+        assert!(Arc::ptr_eq(&shown, &dents(&mut treads, Vec::new(), Vec3::ZERO)), "{} prints", count(&treads));
     }
 
     #[test]

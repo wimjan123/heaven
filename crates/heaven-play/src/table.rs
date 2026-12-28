@@ -175,8 +175,10 @@ impl Table {
         let on = self.game.play.scene.name.clone();
         self.game.takes_up(&on, hands);
         let name = self.scene().to_owned();
-        let plan = &self.session.stage(&name)?.stage.plan;
-        self.around = around(plan, self.game.play.second(plan));
+        let stage = self.session.stage(&name)?.stage;
+        // The same stage may have been played before, with the tracks of that game in its snow.
+        stage.reset_play_state();
+        self.around = around(&stage.plan, self.game.play.second(&stage.plan));
         if let Some(why) = &self.game.stuck {
             eprintln!("{why}");
         }
