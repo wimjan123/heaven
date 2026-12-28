@@ -702,7 +702,7 @@ impl Blocks {
         }
         // What was built the last time can now go into less memory.
         while let Some((place, mesh, block, is_panes, asked)) = self.heavy.front().copied().filter(|it| it.4 + 3 < clock || patient) {
-            let Some(size) = self.scale.as_ref().expect("pending queries").read(place).filter(|_| asked < clock) else { break };
+            let Some(size) = self.scale.as_ref().expect("pending queries").read(cmd.gpu, place).filter(|_| asked < clock) else { break };
             self.heavy.pop_front();
             self.free.push(place);
             let rays = &mut self.meshes[mesh].standing[block].rays;
