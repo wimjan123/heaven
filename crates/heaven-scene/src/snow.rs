@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeMap, path::Path};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec3, vec3};
 use heaven_anim::Place as Stands;
 use heaven_asset::trail;
@@ -80,6 +80,16 @@ impl Snow {
         let path = data.join("Runners.json");
         let shapes =
             if trail::exists(&path) { serde_json::from_slice(&trail::read(&path)?).with_context(|| path.display().to_string())? } else { BTreeMap::new() };
+        for (shape, under) in &shapes {
+            let sane = match under {
+                Under::Runner(it) => it.half > 0.0 && it.until > it.from,
+                Under::Points { points } => points.iter().all(|it| it.half > 0.0 && it.at.is_finite()),
+            };
+            ensure!(sane, "{shape} in {} has nothing that can lie on the ground", path.display());
+        }
+        for it in kinds {
+            ensure!(it.deepest > 0.0 && (0.0..=it.deepest).contains(&it.runners), "a runner goes no deeper than the ground gives way, in {}", it.on.join(", "));
+        }
         let pressed = |name: &str| {
             let kind = kinds.iter().position(|it| it.has(name))?;
             Some(Soft { kind, sinks: kinds[kind].sinks, deepest: kinds[kind].deepest, runners: kinds[kind].runners })
@@ -108,11 +118,11 @@ impl Snow {
         Some((at.z + up - hit.share * (up + down), self.snow[hit.piece]?))
     }
 
-    /// Whether a point is right over a runner that lies there, such as a foot in its binding.
-    pub(crate) fn carries(&self, mesh: &str, place: &Stands, at: Vec3) -> bool {
+    /// Whether a point is right over a runner that lies flat, no more than `beside` metres past its edge, such as a foot in its binding.
+    pub(crate) fn carries(&self, mesh: &str, place: &Stands, at: Vec3, beside: f32) -> bool {
         self.runner(mesh).is_some_and(|it| {
             let own = Stands::new(at, Quat::IDENTITY).against(place).at;
-            own.x.abs() < it.half + 0.06 && (it.from..it.until).contains(&own.y) && (-0.05..0.3).contains(&own.z)
+            (place.turn * Vec3::Z).z > 0.7 && own.x.abs() < it.half + beside && (it.from..it.until).contains(&own.y) && (-0.05..0.3).contains(&own.z)
         })
     }
 
@@ -218,6 +228,20 @@ mod tests {
             let deep = 0.02 - lies.point(vec3(0.0, y, 0.0)).z;
             assert!((-0.012..0.006).contains(&deep), "{deep} m at {y}");
         }
+    }
+
+    #[test]
+    fn a_foot_is_on_a_runner_only_when_it_is_right_over_one_that_lies_flat() {
+        let snow = snow(|_, _| 0.0);
+        let on = |place: Stands, foot: Vec3| snow.carries(RUNNER, &place, foot, 0.03);
+        assert!(on(Stands::HERE, vec3(0.01, -0.1, 0.12)), "in its binding");
+        assert!(!on(Stands::HERE, vec3(0.08, -0.1, 0.09)), "beside it");
+        assert!(!on(Stands::HERE, vec3(0.0, 1.1, 0.09)), "before it");
+        // Held upright in a hand beside her leg, and on its edge.
+        let upright = Stands::new(vec3(0.0, -0.12, 0.7), Quat::from_rotation_x(std::f32::consts::FRAC_PI_2));
+        assert!(!on(upright, vec3(0.0, 0.0, 0.09)));
+        assert!(!on(Stands::new(vec3(0.1, 0.0, 0.1), Quat::from_rotation_y(1.5)), vec3(0.0, 0.0, 0.1)));
+        assert!(!snow.carries("/Game/Gear/Meshes/Rod", &Stands::HERE, Vec3::Z * 0.1, 0.03), "no runner at all");
     }
 
     #[test]

@@ -2,7 +2,10 @@
 //! the plan. Where a player goes nobody knows, and neither does the plan know a vehicle or whoever drives along. So whatever they have on the
 //! ground is pressed in as it comes, and lies there for good.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use glam::{IVec2, Vec2, Vec3, Vec3Swizzles, vec2, vec3};
 use heaven_anim::{
@@ -23,14 +26,18 @@ const PIECES: usize = 5;
 const ENDS: f32 = 0.06;
 /// A piece of a runner no further than this over the ground still lies on it.
 const RESTS: f32 = 0.012;
-/// Whatever went further than this since the last picture did not slide there.
-const SLIDES: f32 = 2.5;
-/// Whatever only goes in where it is held still does so while it moves less than this from one picture to the next.
-const HELD: f32 = 0.03;
+/// Metres a second. Whatever went faster than the first did not slide there, and what only goes in where it is held still is slower than the
+/// second.
+const SLIDES: f32 = 45.0;
+const HELD: f32 = 1.2;
+/// The same for a picture that takes no time at all.
+const NEAR: f32 = 0.004;
 /// Ground that lies this near to how deep something goes has nothing left to give.
 const GIVEN: f32 = 0.0015;
-/// The clock of this ground only counts what pressed.
-const TICK: f32 = 1.0 / 128.0;
+/// Metres along a side of what is kept apart, so that a long way does not make every picture on it slower.
+const AREA: f32 = 32.0;
+/// Whoever looks has to go this far before other tiles come into sight.
+const LOOKS: f32 = 4.0;
 
 /// One flat piece that presses: where on the ground that nobody touched, how deep, and which kind of ground that is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,10 +61,10 @@ impl Pressed {
     }
 
     /// Everything between where it was and where it is, close enough to each other to leave one furrow.
-    fn slides(self, from: Option<&Self>) -> impl Iterator<Item = Self> {
-        let from = *from.filter(|it| it.kind == self.kind && it.at.distance(self.at) < SLIDES).unwrap_or(&self);
+    fn slides(self, from: Option<Self>) -> impl Iterator<Item = Self> {
+        let from = from.unwrap_or(self);
         let (way, [beside, ahead]) = (self.at.xy() - from.at.xy(), self.axes());
-        let count = (way.dot(beside).abs() / self.half.x).max(way.dot(ahead).abs() / self.half.y).ceil().max(1.0) as usize;
+        let count = (way.dot(beside).abs() / self.half.x).max(way.dot(ahead).abs() / self.half.y).ceil().clamp(1.0, 200.0) as usize;
         (1..=count).map(move |it| {
             let share = it as f32 / count as f32;
             Self { at: from.at.lerp(self.at, share), deep: from.deep + (self.deep - from.deep) * share, ..self }
@@ -65,25 +72,55 @@ impl Pressed {
     }
 }
 
-/// How one kind of ground lies after everything that somebody did to it.
+/// How the ground of one [`AREA`] lies after everything that somebody did to it.
 struct Trail {
     bed: Bed,
     count: u32,
-    highest: f32,
-    /// Tiles that the staging pressed as well, with the versions of both that they were made of.
-    both: HashMap<IVec2, (u32, u32, Tile)>,
 }
 
-impl Trail {
+/// One kind of ground of one place.
+struct Trod {
+    ground: Ground,
+    /// By the area that a piece had its middle in. A tile at a border can be in more than one of them.
+    trails: BTreeMap<[i32; 2], Trail>,
+    highest: f32,
+    /// Seconds that went by. Only ground that comes back asks for them. For all other ground the clock counts what pressed.
+    seconds: f32,
+    /// Tiles that several pressed, with the versions of all that they were made of.
+    mixed: HashMap<IVec2, (u64, Tile)>,
+    /// What came out of all this last, and out of what.
+    shown: Option<(u64, Arc<Dents>)>,
+}
+
+/// One number out of many.
+fn hash(from: u64, more: u64) -> u64 {
+    (from ^ more).wrapping_mul(0x0100_0000_01b3).rotate_left(23)
+}
+
+impl Trod {
     fn new(ground: Ground) -> Self {
-        Self { bed: Bed::new(ground, CELL).limited(Limit::default()), count: 0, highest: f32::NEG_INFINITY, both: HashMap::new() }
+        // Nobody draws what flies up here, and a bed that only has dust forgets that soonest.
+        let ground = Ground { dust: 1.0, ..ground };
+        Self { ground, trails: BTreeMap::new(), highest: f32::NEG_INFINITY, seconds: 0.0, mixed: HashMap::new(), shown: None }
+    }
+
+    fn area(at: Vec2) -> [i32; 2] {
+        (at / AREA).floor().as_ivec2().into()
     }
 
     fn press(&mut self, it: &Pressed) {
-        self.count += 1;
+        let (ground, seconds) = (self.ground, self.seconds);
+        let trail = self
+            .trails
+            .entry(Self::area(it.at.xy()))
+            .or_insert_with(|| Trail { bed: Bed::new(ground, CELL).limited(Limit { lies: 0.0, sinks: 0.0, most: 1 }), count: 0 });
+        if trail.gave(it, ground.loose) {
+            return;
+        }
+        trail.count += 1;
         self.highest = self.highest.max(it.at.z);
-        self.bed.press(Contact {
-            from: self.count as f32 * TICK,
+        trail.bed.press(Contact {
+            from: if ground.returns.is_some() { seconds } else { trail.count as f32 },
             seconds: 0.0,
             at: it.at,
             normal: it.normal,
@@ -95,47 +132,66 @@ impl Trail {
         });
     }
 
+    /// The ground as it lies now around whoever looks, with what the staging pressed into it as well.
+    fn over(&mut self, staged: &Arc<Dents>, eye: Vec3) -> Arc<Dents> {
+        let middle = (eye.xy() / LOOKS).round() * LOOKS;
+        let far = FAR + LOOKS;
+        let (ground, seconds) = (self.ground, self.seconds);
+        let near: Vec<&mut Trail> =
+            self.trails.iter_mut().filter(|(area, _)| ((IVec2::from(**area).as_vec2() + 0.5) * AREA).distance(middle) < far + AREA).map(|it| it.1).collect();
+        if near.is_empty() {
+            return staged.clone();
+        }
+        let mut made_of = hash(u64::from(middle.x.to_bits()) << 32 | u64::from(middle.y.to_bits()), near.len() as u64);
+        near.iter().for_each(|it| made_of = hash(made_of, u64::from(it.count)));
+        staged.tiles.iter().for_each(|it| made_of = hash(made_of, u64::from(it.version) ^ (it.first.x as u64) << 32 ^ (it.first.y as u64) << 40));
+        if ground.returns.is_some() {
+            made_of = hash(made_of, u64::from(seconds.to_bits()));
+        }
+        if let Some((_, dents)) = self.shown.as_ref().filter(|it| it.0 == made_of) {
+            return dents.clone();
+        }
+        let side = CELL * TILE as f32;
+        let mut all: BTreeMap<(i32, i32), Vec<Tile>> = BTreeMap::new();
+        for tile in &staged.tiles {
+            all.entry((tile.first.y, tile.first.x)).or_default().push(tile.clone());
+        }
+        for trail in near {
+            let now = if ground.returns.is_some() { seconds } else { trail.count as f32 + 1.0 };
+            trail.bed.forget(now);
+            for tile in trail.bed.at(now).tiles.iter().filter(|it| (it.first.as_vec2() * CELL + side / 2.0).distance(middle) < far) {
+                all.entry((tile.first.y, tile.first.x)).or_default().push(tile.clone());
+            }
+        }
+        let tiles = all.into_values().map(|mut same| {
+            let first = same.remove(0);
+            if same.is_empty() {
+                return first;
+            }
+            let versions = same.iter().fold(u64::from(first.version), |made, it| hash(made, u64::from(it.version)));
+            if let Some((_, known)) = self.mixed.get(&first.first).filter(|it| it.0 == versions) {
+                return known.clone();
+            }
+            let made = Tile { version: (versions ^ versions >> 32) as u32, ..same.iter().fold(first, |a, b| both(&a, b)) };
+            self.mixed.insert(made.first, (versions, made.clone()));
+            made
+        });
+        let dents = Arc::new(Dents { cell: CELL, tiles: tiles.collect() });
+        self.shown = Some((made_of, dents.clone()));
+        dents
+    }
+}
+
+impl Trail {
     /// Whether the ground went this far already under all of a piece.
-    fn gave(&self, it: &Pressed) -> bool {
+    fn gave(&self, it: &Pressed, loose: f32) -> bool {
         let [beside, ahead] = it.axes();
-        // How far a tilted piece goes in differs from one side to the other.
-        let deep = |off: Vec2| it.deep - (it.normal.xy() / it.normal.z).dot(off);
+        // How far a tilted piece goes in differs from one side to the other, and it never goes deeper than the ground is loose.
+        let deep = |off: Vec2| (it.deep.min(loose) + (it.normal.xy() / it.normal.z).dot(off)).clamp(0.0, loose);
         [vec2(0.0, 0.0), vec2(0.6, 0.7), vec2(-0.6, 0.7), vec2(0.6, -0.7), vec2(-0.6, -0.7)].into_iter().all(|spot| {
             let off = beside * spot.x * it.half.x + ahead * spot.y * it.half.y;
             self.bed.high(it.at.xy() + off) < GIVEN - deep(off)
         })
-    }
-
-    /// The ground as it lies now, with what the staging pressed into it as well.
-    fn over(&mut self, staged: &Dents, eye: Vec3) -> Dents {
-        let now = self.count as f32 * TICK;
-        self.bed.forget(now);
-        let side = CELL * TILE as f32;
-        let own = self.bed.at(now + TICK).tiles.iter().filter(|it| (it.first.as_vec2() * CELL + side / 2.0).distance(eye.xy()) < FAR);
-        let (mut own, mut other) = (own.peekable(), staged.tiles.iter().peekable());
-        let key = |it: &Tile| (it.first.y, it.first.x);
-        let mut tiles = Vec::with_capacity(staged.tiles.len());
-        loop {
-            let order = match (own.peek(), other.peek()) {
-                (Some(one), Some(two)) => key(one).cmp(&key(two)),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => return Dents { cell: CELL, tiles },
-            };
-            let one = order.is_le().then(|| own.next()).flatten();
-            let two = order.is_ge().then(|| other.next()).flatten();
-            tiles.extend(match (one, two) {
-                (Some(one), Some(two)) => {
-                    let known = self.both.get(&one.first).filter(|it| (it.0, it.1) == (one.version, two.version)).map(|it| it.2.clone());
-                    Some(known.unwrap_or_else(|| {
-                        let made = both(one, two);
-                        self.both.insert(one.first, (one.version, two.version, made.clone()));
-                        made
-                    }))
-                }
-                (one, two) => one.or(two).cloned(),
-            });
-        }
     }
 }
 
@@ -145,49 +201,52 @@ fn both(one: &Tile, two: &Tile) -> Tile {
         let low = a.high.min(b.high);
         Dent { high: if low < 0.0 { low } else { a.high.max(b.high) }, packed: a.packed.max(b.packed) }
     };
-    let version = one.version.rotate_left(9) ^ two.version.wrapping_mul(0x9e37_79b9);
-    Tile { first: one.first, dents: one.dents.iter().zip(two.dents.iter()).map(dent).collect(), version }
+    Tile { first: one.first, dents: one.dents.iter().zip(two.dents.iter()).map(dent).collect(), version: one.version }
 }
 
 /// All ground of a scene that gave way while somebody played.
 #[derive(Default)]
 pub(crate) struct Treads {
     /// By the place and which kind of its ground it is.
-    trails: HashMap<(String, usize), Trail>,
-    /// Where each piece of each thing pressed in the last picture.
-    last: HashMap<(String, usize), Pressed>,
+    trod: HashMap<(String, usize), Trod>,
+    /// Where each piece of each thing pressed in the last picture, and in this one.
+    was: HashMap<(String, usize), Pressed>,
+    is: HashMap<(String, usize), Pressed>,
+    passed: f32,
 }
 
 impl Treads {
-    /// Nothing slid here from where it was.
-    pub fn cut(&mut self) {
-        self.last.clear();
+    /// Another picture begins, so many seconds after the last one. None for a cut: nothing slid here from where it was.
+    pub fn begins(&mut self, passed: Option<f32>) {
+        self.was = std::mem::take(&mut self.is);
+        if passed.is_none() {
+            self.was.clear();
+        }
+        self.passed = passed.unwrap_or_default();
+        self.trod.values_mut().for_each(|it| it.seconds += self.passed);
     }
 
     /// Presses a piece of a thing into the ground, through all that it slid over since the last picture. None for one that is off the ground.
+    /// `thing` stays the same for the same thing, whatever else comes or goes.
     pub fn press(&mut self, place: &str, thing: &str, piece: usize, it: Option<Pressed>, made_of: impl Fn(usize) -> Ground) {
+        let Some(it) = it.filter(|it| it.deep >= LEAST / 2.0) else { return };
         let name = (thing.to_owned(), piece);
-        let Some(it) = it.filter(|it| it.deep >= LEAST / 2.0) else {
-            self.last.remove(&name);
-            return;
-        };
-        if it.sticks && self.last.insert(name.clone(), it).is_none_or(|was| was.at.xy().distance(it.at.xy()) > HELD) {
+        let went = |was: &Pressed, speed: f32| was.at.distance(it.at) < speed * self.passed + NEAR;
+        let was = self.was.get(&name).copied().filter(|was| was.kind == it.kind && went(was, SLIDES));
+        let held = was.as_ref().is_some_and(|was| went(was, HELD));
+        self.is.insert(name, it);
+        if it.sticks && !held {
             return;
         }
-        let trail = self.trails.entry((place.to_owned(), it.kind)).or_insert_with(|| Trail::new(made_of(it.kind)));
-        for it in it.slides(self.last.get(&name)) {
-            if !trail.gave(&it) {
-                trail.press(&it);
-            }
-        }
-        self.last.insert(name, it);
+        let trod = self.trod.entry((place.to_owned(), it.kind)).or_insert_with(|| Trod::new(made_of(it.kind)));
+        it.slides(was).for_each(|it| trod.press(&it));
     }
 
     /// Puts it over the ground of the staging, one for each kind of a place.
     pub fn lay(&mut self, place: &str, kind: usize, eye: Vec3, soft: &mut Soft) {
-        if let Some(trail) = self.trails.get_mut(&(place.to_owned(), kind)) {
-            soft.dents = Arc::new(trail.over(&soft.dents, eye));
-            soft.below = soft.below.max(trail.highest + UNDER);
+        if let Some(trod) = self.trod.get_mut(&(place.to_owned(), kind)) {
+            soft.dents = trod.over(&soft.dents, eye);
+            soft.below = soft.below.max(trod.highest + UNDER);
         }
     }
 }
@@ -238,32 +297,55 @@ mod tests {
 
     use super::*;
 
+    const PICTURE: f32 = 1.0 / 60.0;
+
+    fn made_of(name: &str) -> Ground {
+        Grounds::read(include_str!("../../../assets/grounds.json")).unwrap().find(name).unwrap()
+    }
+
     fn packed(_: usize) -> Ground {
-        Grounds::read(include_str!("../../../assets/grounds.json")).unwrap().find("packed_snow").unwrap()
+        made_of("packed_snow")
     }
 
     fn piece(at: Vec3, deep: f32) -> Pressed {
         Pressed { at, deep, kind: 0, half: vec2(0.042, 0.15), yaw: 0.0, normal: Vec3::Z, oval: false, sticks: false }
     }
 
-    /// How the ground lies in a picture, without anything of a staging.
-    fn lies(treads: &mut Treads, at: Vec2) -> f32 {
-        let mut soft = Soft::new(1, Arc::new(Dents { cell: CELL, tiles: Vec::new() }), Vec::new());
-        treads.lay("Hill", 0, Vec3::ZERO, &mut soft);
+    fn goes(treads: &mut Treads, name: &str, it: Option<Pressed>) {
+        treads.begins(Some(PICTURE));
+        treads.press("Hill", name, 0, it, packed);
+    }
+
+    fn dents(treads: &mut Treads, staged: Vec<Tile>, eye: Vec3) -> Arc<Dents> {
+        let mut soft = Soft::new(1, Arc::new(Dents { cell: CELL, tiles: staged }), Vec::new());
+        treads.lay("Hill", 0, eye, &mut soft);
+        soft.dents
+    }
+
+    fn square(dents: &Dents, at: Vec2) -> f32 {
         let square = (at / CELL).round().as_ivec2();
         let first = square.div_euclid(IVec2::splat(TILE as i32)) * TILE as i32;
         let off = square - first;
-        soft.dents.tiles.iter().find(|it| it.first == first).map_or(0.0, |it| it.dents[off.y as usize * TILE + off.x as usize].high)
+        dents.tiles.iter().find(|it| it.first == first).map_or(0.0, |it| it.dents[off.y as usize * TILE + off.x as usize].high)
+    }
+
+    /// How the ground lies in a picture for whoever stands there, without anything of a staging.
+    fn lies(treads: &mut Treads, at: Vec2) -> f32 {
+        square(&dents(treads, Vec::new(), at.extend(0.0)), at)
+    }
+
+    fn count(treads: &Treads) -> u32 {
+        treads.trod.values().flat_map(|it| it.trails.values()).map(|it| it.count).sum()
     }
 
     #[test]
     fn a_runner_that_glides_leaves_one_track_that_stays() {
         let mut treads = Treads::default();
         for step in 0..12 {
-            treads.press("Hill", "Runner 0", 0, Some(piece(Vec3::Y * step as f32 * 0.25, 0.01)), packed);
+            goes(&mut treads, "Runner", Some(piece(Vec3::Y * step as f32 * 0.25, 0.01)));
             lies(&mut treads, Vec2::ZERO);
         }
-        treads.press("Hill", "Runner 0", 0, None, packed);
+        goes(&mut treads, "Runner", None);
         for step in 0..=27 {
             let deep = lies(&mut treads, vec2(0.0, step as f32 * 0.1));
             assert!((-0.0125..-0.0075).contains(&deep), "{deep} at {step}");
@@ -272,44 +354,135 @@ mod tests {
     }
 
     #[test]
-    fn what_stands_still_presses_once_and_a_jump_is_no_track() {
-        let mut treads = Treads::default();
-        for _ in 0..200 {
-            treads.press("Hill", "Runner 0", 0, Some(piece(Vec3::ZERO, 0.01)), packed);
-            lies(&mut treads, Vec2::ZERO);
+    fn what_stands_still_presses_once_also_when_it_is_tilted_or_as_deep_as_the_ground_goes() {
+        for (normal, deep) in [(Vec3::Z, 0.01), (vec3(0.0, 0.035, 1.0), 0.01), (vec3(0.2, -0.1, 1.0), 0.02), (vec3(-0.1, 0.25, 1.0), 0.05)] {
+            let mut treads = Treads::default();
+            for _ in 0..200 {
+                goes(&mut treads, "Runner", Some(Pressed { normal: normal.normalize(), ..piece(Vec3::ZERO, deep) }));
+                lies(&mut treads, Vec2::ZERO);
+            }
+            assert!(count(&treads) <= 4, "{} prints for something that stood still, tilted {normal}, {deep} m deep", count(&treads));
         }
-        let count = treads.trails.values().next().unwrap().count;
-        assert!(count <= 3, "{count} prints for something that stood still");
-        treads.press("Hill", "Runner 0", 0, Some(piece(Vec3::Y * 6.0, 0.01)), packed);
-        assert_eq!(lies(&mut treads, vec2(0.0, 3.0)), 0.0);
+    }
+
+    #[test]
+    fn nothing_slides_through_a_jump_a_cut_or_the_air() {
+        let mut treads = Treads::default();
+        goes(&mut treads, "Runner", Some(piece(Vec3::ZERO, 0.01)));
+        goes(&mut treads, "Runner", Some(piece(Vec3::Y * 6.0, 0.01)));
+        assert_eq!(lies(&mut treads, vec2(0.0, 3.0)), 0.0, "a jump");
         assert!(lies(&mut treads, vec2(0.0, 6.0)) < -0.007);
-        treads.press("Hill", "Runner 0", 0, Some(piece(Vec3::ZERO, 0.01)), packed);
-        treads.cut();
-        treads.press("Hill", "Runner 0", 0, Some(piece(Vec3::Y * 1.0, 0.01)), packed);
-        assert_eq!(lies(&mut treads, vec2(0.0, 0.5)), 0.0, "nothing slid through a cut");
+        treads.begins(None);
+        treads.press("Hill", "Runner", 0, Some(piece(Vec3::Y * 6.6, 0.01)), packed);
+        assert_eq!(lies(&mut treads, vec2(0.0, 6.3)), 0.0, "a cut");
+        goes(&mut treads, "Runner", None);
+        goes(&mut treads, "Runner", Some(piece(Vec3::Y * 7.2, 0.01)));
+        assert_eq!(lies(&mut treads, vec2(0.0, 6.9)), 0.0, "it was off the ground, or away");
+    }
+
+    #[test]
+    fn two_things_of_one_shape_never_leave_a_furrow_between_them() {
+        let mut treads = Treads::default();
+        treads.begins(Some(PICTURE));
+        treads.press("Hill", "Left", 0, Some(piece(Vec3::ZERO, 0.01)), packed);
+        treads.press("Hill", "Right", 0, Some(piece(Vec3::X * 0.6, 0.01)), packed);
+        goes(&mut treads, "Right", Some(piece(Vec3::X * 0.6, 0.01)));
+        assert_eq!(lies(&mut treads, vec2(0.3, 0.0)), 0.0);
     }
 
     #[test]
     fn a_pole_makes_a_hole_where_it_stands_and_none_in_passing() {
-        let mut treads = Treads::default();
-        let mut tip = |x: f32| {
-            let it = Pressed { half: Vec2::splat(0.03), oval: true, sticks: true, ..piece(Vec3::X * x, 0.015) };
-            treads.press("Hill", "Pole 0", 0, Some(it), packed);
-            lies(&mut treads, vec2(x, 0.0))
-        };
-        assert!((0..8).all(|it| tip(it as f32 * 0.16) == 0.0), "it only came by");
-        assert!(tip(1.12) < -0.01, "there it stands");
+        let tip = |x: f32| Pressed { half: Vec2::splat(0.03), oval: true, sticks: true, ..piece(Vec3::X * x, 0.015) };
+        for pictures in [30.0, 60.0, 144.0] {
+            let mut treads = Treads::default();
+            let mut goes = |x: f32| {
+                treads.begins(Some(1.0 / pictures));
+                treads.press("Hill", "Pole", 0, Some(tip(x)), packed);
+                lies(&mut treads, vec2(x, 0.0))
+            };
+            // Two and a half metres a second, however many pictures that is.
+            assert!((0..8).all(|it| goes(it as f32 * 2.5 / pictures) == 0.0), "it only came by, at {pictures}");
+            assert!(goes(7.0 * 2.5 / pictures) < -0.01, "there it stands");
+        }
     }
 
     #[test]
-    fn a_print_of_the_staging_and_one_of_the_player_are_both_there() {
-        let tile = |high: f32, version: u32| {
+    fn the_ground_of_the_staging_and_that_of_the_player_are_both_there() {
+        let tile = |first: IVec2, high: f32, version: u32| {
             let mut dents = vec![Dent::default(); TILE * TILE];
             (dents[0].high, dents[1].high) = (high, 0.004);
-            Tile { first: IVec2::ZERO, dents: dents.into(), version }
+            Tile { first, dents: dents.into(), version }
         };
-        let made = both(&tile(-0.01, 3), &tile(0.003, 4));
+        let made = both(&tile(IVec2::ZERO, -0.01, 3), &tile(IVec2::ZERO, 0.003, 4));
         assert_eq!((made.dents[0].high, made.dents[1].high, made.dents[2].high), (-0.01, 0.004, 0.0));
-        assert_ne!(made.version, both(&tile(-0.01, 3), &tile(0.003, 5)).version);
+
+        // Tiles beside each other, some of them of both, far from the middle of the world.
+        let (far, size) = (vec3(300.0, -200.0, 0.0), TILE as i32);
+        let first = (far.xy() / CELL).round().as_ivec2().div_euclid(IVec2::splat(size)) * size;
+        let staged: Vec<Tile> = [ivec(0, -1), ivec(0, 0), ivec(2, 0), ivec(-3, 1)].into_iter().map(|it| tile(first + it * size, -0.013, 7)).collect();
+        let mut treads = Treads::default();
+        goes(&mut treads, "Runner", Some(piece(far, 0.01)));
+        let shown = dents(&mut treads, staged.clone(), far);
+        assert!(shown.tiles.windows(2).all(|it| (it[0].first.y, it[0].first.x) < (it[1].first.y, it[1].first.x)), "in order, and each only once");
+        assert!(staged.iter().all(|it| square(&shown, it.first.as_vec2() * CELL) == -0.013), "the prints of the staging are there");
+        assert!(square(&shown, far.xy()) < -0.007, "and so is the track");
+        assert!(Arc::ptr_eq(&shown, &dents(&mut treads, staged.clone(), far)), "nothing changed, so it is the same");
+        let mut later = staged;
+        later[1].version = 8;
+        assert!(!Arc::ptr_eq(&shown, &dents(&mut treads, later, far)));
+    }
+
+    fn ivec(x: i32, y: i32) -> IVec2 {
+        IVec2::new(x, y)
+    }
+
+    #[test]
+    fn a_track_goes_on_over_the_border_of_an_area_and_lies_there_when_one_comes_back() {
+        let mut treads = Treads::default();
+        for step in 0..260 {
+            goes(&mut treads, "Runner", Some(piece(vec3(0.0, 27.0 + step as f32 * 0.25, 0.0), 0.01)));
+        }
+        for y in [27.5, 31.9, 32.0, 32.1, 50.0, 63.98, 64.02, 90.0] {
+            let deep = lies(&mut treads, vec2(0.0, y));
+            assert!((-0.0125..-0.0075).contains(&deep), "{deep} at {y}");
+        }
+        let there = dents(&mut treads, Vec::new(), vec3(0.0, 90.0, 0.0));
+        assert_eq!(square(&there, vec2(0.0, 28.0)), 0.0, "nobody sees that far");
+    }
+
+    #[test]
+    fn a_long_ride_stays_cheap() {
+        let mut treads = Treads::default();
+        let mut most = 0;
+        for step in 0..6000 {
+            let at = vec3(0.0, step as f32 * 0.25, 0.0);
+            goes(&mut treads, "Runner", Some(piece(at, 0.01)));
+            let shown = dents(&mut treads, Vec::new(), at);
+            if step % 100 == 0 {
+                most = most.max(shown.tiles.len());
+                let kept = treads.trod.values().flat_map(|it| it.trails.values()).map(|it| it.bed.keeps()[0]).max().unwrap();
+                assert!(kept < 64, "{kept} contacts kept after {} m", at.y);
+            }
+        }
+        assert!(most < 300, "{most} tiles in one picture");
+    }
+
+    #[test]
+    fn ground_that_comes_back_does_so_with_the_time_and_not_with_what_presses() {
+        let turf = |_: usize| made_of("turf");
+        let mut treads = Treads::default();
+        treads.begins(Some(PICTURE));
+        treads.press("Hill", "Runner", 0, Some(piece(Vec3::ZERO, 0.02)), turf);
+        let deep = lies(&mut treads, Vec2::ZERO);
+        for step in 0..120 {
+            treads.begins(Some(PICTURE));
+            treads.press("Hill", "Other", 0, Some(piece(vec3(5.0, step as f32 * 0.1, 0.0), 0.02)), turf);
+        }
+        let soon = lies(&mut treads, Vec2::ZERO);
+        assert!(deep < -0.015 && (soon - deep).abs() < 0.002, "{deep} and two seconds later {soon}");
+        for _ in 0..400 {
+            treads.begins(Some(0.2));
+        }
+        assert!(lies(&mut treads, Vec2::ZERO) > deep * 0.35, "two halves of it are back after eighty seconds");
     }
 }

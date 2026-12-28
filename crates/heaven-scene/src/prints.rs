@@ -95,13 +95,12 @@ pub struct Brought {
     pub piece: usize,
 }
 
-/// Lets the ground at a second have what the scene brought by then, and nothing else of that.
-fn bring(ground: &mut Ground, brought: &[Brought], plan: &Plan, moment: &Moment, second: f64) {
+/// Lets the ground at a second have what the scene brought by then, and nothing else of that. `way` has the beats that somebody came through.
+pub(crate) fn bring(ground: &mut Ground, brought: &[Brought], plan: &Plan, moment: &Moment, way: &[usize], second: f64) {
     if brought.is_empty() {
         return;
     }
-    let way = plan.beat_at(second).map(|beat| plan.way(beat)).unwrap_or_default();
-    let worn = plan.worn(&way, second);
+    let worn = plan.worn(way, second);
     for it in brought {
         let name = plan.things().nth(it.thing).map_or("", |it| it.0);
         let kept = worn.iter().any(|row| row.who.strip_prefix("Prop_") == Some(name) && row.switch == "there" && row.state != Some("yes"));
@@ -305,7 +304,8 @@ impl Prints {
             if let Some(lies) = lies {
                 moment.go(lies);
             }
-            bring(ground, brought, plan, &moment, second(*frame));
+            let way = plan.beat_at(second(*frame)).map(|beat| plan.way(beat)).unwrap_or_default();
+            bring(ground, brought, plan, &moment, &way, second(*frame));
             away.push(brought.iter().map(|it| ground.solids.is_away(it.piece)).collect());
             for (who, looks) in looks.iter_mut().enumerate() {
                 let person = &moment.people[who];
@@ -537,7 +537,7 @@ mod tests {
         let kinds = ["Road", "Fresh"].map(|name| Gives { ground: "packed_snow".into(), on: vec![name.into()], sinks: 0.01, deepest: 0.02, runners: 0.0 });
         let mut foot = |frame: usize| {
             let second = frame as f64 / 30.0;
-            bring(&mut ground, &[Brought { thing: 0, piece }], &plan, &plan.at(second), second);
+            bring(&mut ground, &[Brought { thing: 0, piece }], &plan, &plan.at(second), &[], second);
             high(&ground, &kinds, vec3(0.0, 0.0, 0.02)).map(|(high, kind)| ((high * 100.0).round(), kind))
         };
         assert_eq!([0, 1, 2, 3, 0].map(&mut foot), [Some((0.0, 0)), Some((0.0, 0)), Some((4.0, 1)), Some((4.0, 1)), Some((0.0, 0))]);
