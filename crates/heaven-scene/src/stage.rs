@@ -28,9 +28,10 @@ use crate::{
     owned::Uses,
     place::{PANEL, Place},
     plan::{Moment, OUTFIT, Plan, Who, reach::Built},
-    prints::{Brought, Gives, Prints},
+    prints::{Brought, Gives, Prints, UPRIGHT, pads},
     shelter::Shelter,
     snow::{Snow, shape},
+    treads::{Pressed, Treads, tilted, under},
 };
 
 /// How wide a player who walks sees, in radians.
@@ -205,6 +206,9 @@ pub struct Stage {
     shines: Vec<(Option<String>, f32)>,
     /// The ground that gives way under everybody, for a place that has any.
     prints: Vec<Prints>,
+    /// What gave way since somebody plays, and the parts of a vehicle that are on the ground in this picture.
+    treads: Treads,
+    parts: Vec<(String, heaven_anim::Place)>,
     /// The same ground for runners.
     snow: Vec<Snow>,
     /// What gives way under whoever sits on it.
@@ -222,6 +226,25 @@ pub struct Around {
     pub works: Option<Vec3>,
 }
 
+/// Metres over soft ground from which a foot begins to go in, and at which it does so all the way.
+const COMES_DOWN: [f32; 2] = [0.035, 0.005];
+
+/// How much lower the feet of somebody have to be who stands in soft ground, and not on it. The vehicle that has her there knows nothing of it.
+fn goes_in(snow: &Snow, human: &heaven_anim::Human, posed: &heaven_anim::Posed, sole: f32, parts: &[(String, heaven_anim::Place)]) -> [f32; 2] {
+    let soles: Vec<Vec3> = pads(human, sole).iter().filter(|it| it.sole.is_some()).map(|it| it.lies(posed).at).collect();
+    let mut each = soles.chunks_exact(soles.len() / 2).map(|soles| {
+        if parts.iter().any(|(mesh, place)| snow.carries(mesh, place, soles[0])) {
+            return 0.0;
+        }
+        snow.ground.solids.fetch(soles[0], 2.0);
+        let gaps = soles.iter().filter_map(|at| snow.gives(*at).map(|(high, soft)| (at.z - high, soft.sinks)));
+        let Some((gap, sinks)) = gaps.min_by(|a, b| a.0.total_cmp(&b.0)) else { return 0.0 };
+        let share = ((COMES_DOWN[0] - gap) / (COMES_DOWN[0] - COMES_DOWN[1])).clamp(0.0, 1.0);
+        (gap + sinks).clamp(-0.03, 0.05) * share * share * (3.0 - 2.0 * share)
+    });
+    std::array::from_fn(|_| each.next().unwrap_or(0.0))
+}
+
 impl Stage {
     /// Clears interactive playback overrides (`Table::draw`) so a cached stage returns to pure staged playback.
     pub fn reset_play_state(&mut self) {
@@ -233,6 +256,8 @@ impl Stage {
         self.doors.clear();
         self.moves.clear();
         self.mounts.clear();
+        self.parts.clear();
+        self.treads = Treads::default();
         self.carry = None;
         self.whole = false;
         self.lens = None;
@@ -364,7 +389,7 @@ impl Stage {
                 .zip(&bodies)
                 .map(|(who, body)| {
                     let built = Built::of(who, &people).map_err(|why| trail::lost(format!("{} leaves no prints: {why:#}", who.name))).ok()?;
-                    Some((built, body.as_ref().map_or(0.0, Body::lift)))
+                    Some((built, body.as_ref().map_or(0.0, Body::sole)))
                 })
                 .collect();
             // Fresh snow that comes with a scene carries people as well, while it is there.
@@ -414,6 +439,8 @@ impl Stage {
             holds,
             shines,
             prints,
+            treads: Treads::default(),
+            parts: Vec::new(),
             snow,
             cushions,
         })
@@ -468,6 +495,9 @@ impl Stage {
         self.mount();
         self.carries();
         self.rest();
+        if self.played.is_some() {
+            self.tread(frame.cut);
+        }
         let way = self.played.clone().unwrap_or_else(|| self.plan.beat_at(second).map(|beat| self.plan.way(beat)).unwrap_or_default());
         let climate = self.climate(&way, second);
         self.climate = (!self.reel.is_empty()).then(|| climate.clone());
@@ -581,7 +611,11 @@ impl Stage {
         if let Some(prints) = self.prints.iter_mut().find(|it| it.place == self.was) {
             let mut way = way;
             way.extend(self.plan.beat_at(second).filter(|it| !way.contains(it)));
-            frame.soft.extend(prints.lay(&way, self.plan.behind(second), second, frame.camera.eye));
+            let eye = frame.camera.eye;
+            for (kind, mut soft) in prints.lay(&way, self.plan.behind(second), second, eye).enumerate() {
+                self.treads.lay(&self.was, kind, eye, &mut soft);
+                frame.soft.push(soft);
+            }
         }
         // A thing of the scene has a number of its own, and one that belongs to the place has that of the place where everybody is now.
         let (props, next) = (&self.props, next.map(|it| &self.next[it]));
@@ -646,6 +680,16 @@ impl Stage {
             let (mut pose, mut posed) = (before.clone(), stood.clone());
             let lift = self.bodies[index].as_ref().map_or(0.0, Body::lift);
             heaven_anim::mount::mount(human, &mut pose, &mut posed, mount, lift);
+            if let Some(snow) = self.snow.iter().find(|it| it.place == self.was) {
+                let sole = self.bodies[index].as_ref().map_or(0.0, Body::sole);
+                let deeper = goes_in(snow, human, &posed, sole, &self.parts);
+                if deeper != [0.0; 2] {
+                    let mut mount = *mount;
+                    mount.soles.iter_mut().zip(deeper).for_each(|(sole, deeper)| sole.at.z -= deeper);
+                    (pose, posed) = (before.clone(), stood.clone());
+                    heaven_anim::mount::mount(human, &mut pose, &mut posed, &mount, lift);
+                }
+            }
             built.put(&pose, &before, &mut person.body);
             person.busy = [1.0; 2];
             // What is at a foot goes with that foot, and what is in a hand with that hand.
@@ -719,14 +763,31 @@ impl Stage {
     pub fn glide<'a>(&mut self, parts: impl Iterator<Item = (&'a str, &'a mut Affine3A)>) {
         let Some(snow) = self.snow.iter().find(|it| it.place == if self.was.is_empty() { self.plan.place_at(0.0) } else { &self.was }) else { return };
         let mut lain = Vec::new();
-        for (mesh, place) in parts.filter(|it| snow.is_runner(it.0)) {
+        let mut others = Vec::new();
+        self.parts.clear();
+        for (mesh, place) in parts {
             let (scale, turn, at) = place.to_scale_rotation_translation();
             let was = heaven_anim::Place { at, turn, scale };
-            if let Some(lies) = snow.lay(mesh, was) {
+            if !snow.is_runner(mesh) {
+                others.push((mesh, was, place));
+                continue;
+            }
+            let lies = snow.lay(mesh, was);
+            if let Some(lies) = lies {
                 *place = lies.matrix();
-                lain.push((was, lies));
+                lain.push((mesh, was, lies));
+            }
+            self.parts.push((mesh.to_owned(), lies.unwrap_or(was)));
+        }
+        // What is fixed on a runner goes along with it, such as the parts of a binding.
+        for (mesh, was, place) in others {
+            if let Some((_, from, to)) = lain.iter().find(|it| snow.carries(it.0, &it.1, was.at)) {
+                *place = was.against(from).within(to).matrix();
+            } else if snow.under(mesh).is_some() {
+                self.parts.push((mesh.to_owned(), was));
             }
         }
+        let lain: Vec<_> = lain.into_iter().map(|it| (it.1, it.2)).collect();
         for (_, mount) in &mut self.mounts {
             let soles = mount.soles.map(|sole| {
                 let far = |it: &(heaven_anim::Place, heaven_anim::Place)| it.0.at.distance(sole.at);
@@ -735,6 +796,60 @@ impl Stage {
             });
             // Her knees take the bumps, so her hips and her eyes stay calm.
             mount.soles = soles;
+        }
+    }
+
+    /// Presses everything into the ground that is on it in this picture and that the plan does not know: the parts of a vehicle, whoever it
+    /// carries, and the runners and poles of the staging.
+    fn tread(&mut self, cut: bool) {
+        let (Some(snow), Some(prints)) = (self.snow.iter().find(|it| it.place == self.was), self.prints.iter().find(|it| it.place == self.was)) else { return };
+        if cut {
+            self.treads.cut();
+        }
+        let made_of = |kind: usize| prints.made_of(kind);
+        let staged = self.plan.things().zip(&self.moment.things).filter(|it| it.1.visible).map(|((_, mesh, _), it)| (mesh, it.place));
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        let things: Vec<(&str, heaven_anim::Place)> =
+            self.parts.iter().map(|it| (it.0.as_str(), it.1)).chain(staged).filter(|it| snow.under(it.0).is_some()).collect();
+        for (mesh, place) in &things {
+            let nth = count.entry(mesh).or_default();
+            snow.ground.solids.fetch(place.at, 2.0);
+            for (piece, it) in under(snow, mesh, place).into_iter().enumerate() {
+                self.treads.press(&self.was, &format!("{mesh} {nth}"), piece, it, made_of);
+            }
+            *nth += 1;
+        }
+        for (index, about) in self.plan.cast().enumerate() {
+            let (person, driven) =
+                (&self.moment.people[index], self.mounts.iter().any(|it| it.0 == about.name) || self.moves.iter().any(|it| it.0 == about.name));
+            let Some(built) = self.built.get(index).and_then(Option::as_ref).filter(|_| driven && person.present && !person.body.is_empty()) else { continue };
+            let human = &built.human;
+            let posed = human.place(&built.pose(&person.body));
+            let feet = human.leg.map(|it| posed.bone(it.end).at);
+            let upright = human.hips(&posed).z - feet[0].z.min(feet[1].z) > UPRIGHT;
+            let on = feet.map(|foot| things.iter().any(|(mesh, place)| snow.carries(mesh, place, foot)));
+            let sole = self.bodies[index].as_ref().map_or(0.0, Body::sole);
+            for (piece, pad) in pads(human, sole).iter().enumerate() {
+                let lies = pad.lies(&posed);
+                // A foot on a runner has that between it and the ground.
+                let rides =
+                    if pad.sole.is_some() { on[usize::from(feet[1].distance(lies.at) < feet[0].distance(lies.at))] } else { upright || on.contains(&true) };
+                let pressed = (!rides).then(|| snow.gives(lies.at)).flatten().map(|(high, soft)| {
+                    let at = lies.at.with_z(high);
+                    let normal = lies.up.map_or(Vec3::Z, |up| tilted(snow, at, up));
+                    Pressed {
+                        at,
+                        deep: (high - lies.at.z).min(soft.deepest),
+                        kind: soft.kind,
+                        half: pad.half,
+                        yaw: lies.yaw,
+                        normal,
+                        oval: true,
+                        sticks: false,
+                    }
+                });
+                self.treads.press(&self.was, &about.name, piece, pressed, made_of);
+            }
         }
     }
 

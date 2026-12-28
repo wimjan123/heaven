@@ -475,6 +475,7 @@ impl Load {
         let mut worn = Vec::new();
         for piece in fresh.pieces {
             let part = piece.part;
+            let hard = piece.hangs.as_ref().and_then(|(bone, place)| Some(reaches(*fresh.skeleton.get(bone)? * *place, &piece.about))).unwrap_or(0.0);
             worn.push(Worn {
                 shape: *library.shapes.get(&piece.key).with_context(|| format!("{} left the card meanwhile", part.asset))?,
                 materials: piece.names.iter().map(|name| library.material_of(renderer, name)).collect(),
@@ -487,6 +488,7 @@ impl Load {
                 head: part.name == "Face" || part.parent == "Face",
                 cloth: piece.cloth,
                 low: if part.class == "StaticMeshComponent" { 0.0 } else { -piece.about.min[2] },
+                hard,
                 name: part.name,
                 asset: part.asset,
             });
@@ -533,6 +535,12 @@ impl Load {
         }
         Ok(Person { name: fresh.name, worn, hair, rest: fresh.skeleton, body: fresh.body, face: fresh.face, switches, uses })
     }
+}
+
+/// Metres that something goes down under the origin when it stands here.
+fn reaches(place: Affine3A, mesh: &pack::Mesh) -> f32 {
+    let [low, high] = [mesh.min, mesh.max].map(Vec3::from);
+    (0..8).map(|it| -place.transform_point3(Vec3::select(glam::BVec3::new(it & 1 > 0, it & 2 > 0, it & 4 > 0), high, low)).z).fold(f32::NEG_INFINITY, f32::max)
 }
 
 /// Other clothes for somebody who stands there already, from [`Library::change`]. Call [`Change::step`] once for every picture until

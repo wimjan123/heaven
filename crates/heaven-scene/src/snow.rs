@@ -13,12 +13,38 @@ use serde::Deserialize;
 use crate::{Ground, prints::Gives};
 
 /// The part of a shape that lies on the snow, on its own axes: +Y is ahead, and its base lies at Z 0.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Runner {
-    from: f32,
-    until: f32,
-    half: f32,
+pub(crate) struct Runner {
+    pub from: f32,
+    pub until: f32,
+    pub half: f32,
+}
+
+/// A small round part of a shape that goes into the snow and does not glide, such as the tip of a pole or the basket over it.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Point {
+    pub at: Vec3,
+    pub half: f32,
+}
+
+/// What a shape has on the snow.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Under {
+    Runner(Runner),
+    Points { points: Vec<Point> },
+}
+
+/// How a piece of the ground gives way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Soft {
+    /// Which kind of the ones of its place.
+    pub kind: usize,
+    pub sinks: f32,
+    pub deepest: f32,
+    pub runners: f32,
 }
 
 /// So many spots along a runner, on both of its sides.
@@ -34,9 +60,9 @@ pub struct Snow {
     /// The place whose snow this is.
     pub place: String,
     pub ground: Ground,
-    /// How far a runner is pressed into each piece of it that is snow.
-    snow: Vec<Option<f32>>,
-    runners: BTreeMap<String, Runner>,
+    /// How each piece of it that is snow gives way.
+    snow: Vec<Option<Soft>>,
+    shapes: BTreeMap<String, Under>,
 }
 
 /// The name of a shape without its folders.
@@ -52,27 +78,54 @@ fn eased([from, to]: [f32; 2], x: f32) -> f32 {
 impl Snow {
     pub fn new(data: &Path, kinds: &[Gives], ground: Ground) -> Result<Self> {
         let path = data.join("Runners.json");
-        let runners =
+        let shapes =
             if trail::exists(&path) { serde_json::from_slice(&trail::read(&path)?).with_context(|| path.display().to_string())? } else { BTreeMap::new() };
-        let pressed = |name: &str| kinds.iter().find(|it| it.has(name)).map(|it| it.runners);
+        let pressed = |name: &str| {
+            let kind = kinds.iter().position(|it| it.has(name))?;
+            Some(Soft { kind, sinks: kinds[kind].sinks, deepest: kinds[kind].deepest, runners: kinds[kind].runners })
+        };
         let snow = (0..ground.solids.len()).map(|it| pressed(shape(ground.solids.name(it)))).collect();
-        Ok(Self { place: ground.name.clone(), ground, snow, runners })
+        Ok(Self { place: ground.name.clone(), ground, snow, shapes })
+    }
+
+    pub(crate) fn under(&self, mesh: &str) -> Option<&Under> {
+        self.shapes.get(shape(mesh))
+    }
+
+    fn runner(&self, mesh: &str) -> Option<Runner> {
+        self.under(mesh).and_then(|it| if let Under::Runner(it) = it { Some(*it) } else { None })
     }
 
     pub fn is_runner(&self, mesh: &str) -> bool {
-        self.runners.contains_key(shape(mesh))
+        self.runner(mesh).is_some()
+    }
+
+    /// How high the snow is over or under a point that nobody touched yet, and how it gives way. None where something else lies on top of it.
+    pub(crate) fn gives(&self, at: Vec3) -> Option<(f32, Soft)> {
+        // Branches hang over the snow a little higher than this.
+        let (up, down) = (0.3, 0.5);
+        let hit = self.ground.solids.ray(at + Vec3::Z * up, at - Vec3::Z * down, &|_| false)?;
+        Some((at.z + up - hit.share * (up + down), self.snow[hit.piece]?))
+    }
+
+    /// Whether a point is right over a runner that lies there, such as a foot in its binding.
+    pub(crate) fn carries(&self, mesh: &str, place: &Stands, at: Vec3) -> bool {
+        self.runner(mesh).is_some_and(|it| {
+            let own = Stands::new(at, Quat::IDENTITY).against(place).at;
+            own.x.abs() < it.half + 0.06 && (it.from..it.until).contains(&own.y) && (-0.05..0.3).contains(&own.z)
+        })
     }
 
     /// How high a runner lies on the snow over or under a point.
     fn high(&self, at: Vec3) -> Option<f32> {
         let (up, down) = (0.5, 0.7);
         let hit = self.ground.solids.ray(at + Vec3::Z * up, at - Vec3::Z * down, &|it| self.snow[it].is_none())?;
-        Some(at.z + up - hit.share * (up + down) - self.snow[hit.piece].unwrap_or_default())
+        Some(at.z + up - hit.share * (up + down) - self.snow[hit.piece].map_or(0.0, |it| it.runners))
     }
 
     /// Where a runner lies when it rests on this snow. None when it does not lie there at all, such as a runner in a hand.
     pub fn lay(&self, mesh: &str, place: Stands) -> Option<Stands> {
-        let runner = self.runners.get(shape(mesh))?;
+        let runner = self.runner(mesh)?;
         if (place.turn * Vec3::Z).z < 0.7 {
             return None;
         }
@@ -138,9 +191,9 @@ mod tests {
         let ground = Ground { name: "Hill".into(), solids, controls: Vec::new(), loose: Vec::new(), arranged: Vec::new(), start: None };
         Snow {
             place: "Hill".into(),
-            snow: vec![Some(0.004), None],
+            snow: vec![Some(Soft { kind: 0, sinks: 0.01, deepest: 0.02, runners: 0.004 }), None],
             ground,
-            runners: BTreeMap::from([("Runner".into(), Runner { from: -0.6, until: 0.7, half: 0.04 })]),
+            shapes: BTreeMap::from([("Runner".into(), Under::Runner(Runner { from: -0.6, until: 0.7, half: 0.04 }))]),
         }
     }
 

@@ -29,8 +29,8 @@ pub struct Gives {
     /// The pieces of the place that give way, by the names of their meshes. A `*` at the end stands for anything, for drifts with a number.
     pub on: Vec<String>,
     /// Metres that somebody sinks who stands on it, and the most that it gives way under anything.
-    sinks: f32,
-    deepest: f32,
+    pub sinks: f32,
+    pub deepest: f32,
     /// Metres that a runner is pressed in under its highest point.
     #[serde(default)]
     pub runners: f32,
@@ -63,7 +63,7 @@ impl Gives {
 }
 
 /// Metres of one square.
-const CELL: f32 = 0.01;
+pub(crate) const CELL: f32 = 0.01;
 /// Every so many frames of the strip somebody looks where everybody is.
 const EVERY: usize = 2;
 /// Whoever has a part of the body this near to the ground is carried by it.
@@ -73,17 +73,17 @@ const STANDS: f32 = 0.07;
 /// Seconds in which somebody sinks in or comes out.
 const TAKES: f32 = 0.3;
 /// Whoever has her hips this far over her feet lies or kneels on nothing.
-const UPRIGHT: f32 = 0.6;
+pub(crate) const UPRIGHT: f32 = 0.6;
 /// A print under this depth is none.
-const LEAST: f32 = 0.006;
+pub(crate) const LEAST: f32 = 0.006;
 /// Whatever went further than this between two looks did not slide there.
 const SLIDES: f32 = 0.8;
 /// Degrees at which the edge of a print crumbles. Somebody looks at it from close by, and an upright wall looks cut out.
 const CRUMBLES: f32 = 58.0;
 /// Metres over the highest print at which snow is no ground any more, such as the cap on a sign that a print lies under.
-const UNDER: f32 = 1.0;
+pub(crate) const UNDER: f32 = 1.0;
 /// From this far on nobody sees a print, and it costs nothing.
-const FAR: f32 = 40.0;
+pub(crate) const FAR: f32 = 40.0;
 /// The number of the first kind of ground of the first place in a picture. The others count on, and no place has more than so many kinds.
 const NUMBER: u64 = 1 << 20;
 const KINDS: u64 = 16;
@@ -115,18 +115,19 @@ fn bring(ground: &mut Ground, brought: &[Brought], plan: &Plan, moment: &Moment,
 }
 
 /// A part of the body that can press.
-struct Pad {
+pub(crate) struct Pad {
     /// The bones between which it lies, and how far along.
     bones: [u16; 2],
     share: f32,
     /// For a sole: where it is and what is up, seen from its ankle.
-    sole: Option<(Vec3, Vec3)>,
+    pub sole: Option<(Vec3, Vec3)>,
     /// From the middle of the limb down to its skin.
     radius: f32,
-    half: Vec2,
+    pub half: Vec2,
 }
 
-fn pads(human: &Human, lift: f32) -> Vec<Pad> {
+/// Three under each foot come first of each side, and the left side comes before the right one.
+pub(crate) fn pads(human: &Human, sole: f32) -> Vec<Pad> {
     let mut out = Vec::new();
     for side in 0..2 {
         let (ankle, ball) = (human.leg[side].end, human.ball[side]);
@@ -134,7 +135,7 @@ fn pads(human: &Human, lift: f32) -> Vec<Pad> {
         let ahead = (human.still.bone(ball).at - still.at).with_z(0.0).normalize_or(Vec3::Y);
         let up = still.turn.conjugate() * Vec3::Z;
         for (along, half) in [(-0.035, vec2(0.040, 0.045)), (0.045, vec2(0.038, 0.060)), (0.150, vec2(0.050, 0.075))] {
-            let spot = (still.at + ahead * along).with_z(-lift);
+            let spot = (still.at + ahead * along).with_z(-sole);
             let off = Stands::new(spot, Quat::IDENTITY).against(still).at;
             out.push(Pad { bones: [ankle, ball], share: 0.0, sole: Some((off, up)), radius: 0.0, half });
         }
@@ -155,14 +156,14 @@ fn pads(human: &Human, lift: f32) -> Vec<Pad> {
 
 /// How a pad lies: its lowest point, which way it goes, and what is up for a sole that is flat enough to press as a whole.
 #[derive(Clone, Copy)]
-struct Lying {
-    at: Vec3,
-    yaw: f32,
-    up: Option<Vec3>,
+pub(crate) struct Lying {
+    pub at: Vec3,
+    pub yaw: f32,
+    pub up: Option<Vec3>,
 }
 
 impl Pad {
-    fn lies(&self, posed: &Posed) -> Lying {
+    pub fn lies(&self, posed: &Posed) -> Lying {
         let [from, to] = self.bones.map(|it| *posed.bone(it));
         let along = to.at - from.at;
         let yaw = (-along.x).atan2(along.y);
@@ -282,7 +283,7 @@ struct Look {
 }
 
 impl Prints {
-    /// `people` has how each of the cast is built and how far shoes lift her soles. `lies` is how the place of the plan lies in this one, for
+    /// `people` has how each of the cast is built and how far what she stands on is under her bare soles. `lies` is how the place of the plan lies in this one, for
     /// a place that a scene goes on to. `brought` is hidden again afterwards.
     pub fn new(gives: &[Gives], plan: &Plan, ground: &mut Ground, brought: &[Brought], lies: Option<&Stands>, people: &[Option<(Built, f32)>]) -> Result<Self> {
         let place = &ground.name.clone();
@@ -419,6 +420,11 @@ impl Prints {
         };
         let kinds = (first..).zip(gives.iter().zip(contacts)).map(kind).collect::<Result<_>>()?;
         Ok(Self { place: place.into(), kinds, sinks, fps: plan.fps() / EVERY as f64 })
+    }
+
+    /// What each kind of its ground is made of.
+    pub fn made_of(&self, kind: usize) -> heaven_asset::Ground {
+        self.kinds[kind].kind
     }
 
     /// How deep somebody of the cast has sunk at a second of the strip.

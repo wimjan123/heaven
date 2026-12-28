@@ -233,6 +233,11 @@ impl Body {
         self.next_up.as_ref().filter(|it| it.ready).map_or(&self.person, |it| &it.person).lift()
     }
 
+    /// From her bare soles down to what she really has on the ground, also when that is a hard shell. See [`Person::sole`].
+    pub fn sole(&self) -> f32 {
+        self.next_up.as_ref().filter(|it| it.ready).map_or(&self.person, |it| &it.person).sole()
+    }
+
     /// Whether something is still on its way from [`Body::wear`] to a picture.
     pub fn changes(&self) -> bool {
         self.next_up.is_some()
