@@ -335,6 +335,13 @@ let moment = played.at(second); // every bone and every thing, also between two 
 * **Let flesh give way** to what somebody touches, or drawn skin shows through thin walls: real flesh is thicker than the simple shapes that a grip is worked out with. Once for each body, `renderer.flesh(gpu, shape, &cores(&blobs, &lines)?)`, where `lines` has the rest line of every limb bone and nothing for a skull or the small bones of a face. Then in every picture `frame.flesh.push(Flesh { on: thing.id, firm })` with what is within reach, out of `firm(prop, |joint, piece| ..)`, whose places may turn and move and not stretch, and the same list for whatever she wears over that skin. `crates/heaven-bench/src/stage.rs` does all of this.
 * **Look at it** with `heaven-bench` and read what the numbers say in [handling.md](handling.md).
 
+### Opening a hand on a vehicle
+
+Each `heaven_anim::mount::Fist` now requires a `shape`. Add `shape: Fist::CLOSED` to existing literals to keep the previous grip.
+To release a handle, keep the wrist target and animate `grasp::Shape` towards `Shape::default()`, an open hand.
+With `points` off, each finger closes by `grip` plus its own `curl` offset, in thumb, index, middle, ring and little finger order.
+Setting the whole fist to `None` also gives up the wrist target. The scene crate re-exports the shape as `heaven_scene::FingerShape`.
+
 ### Facing a free hand
 
 A hand target in a score can include `facing`. Give two perpendicular unit vectors on the person's score axes. The first points along the fingers and the second points out of the palm. Both turn with the person. For example, this target raises the right hand to shield a flame.

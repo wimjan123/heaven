@@ -25,6 +25,13 @@ pub struct Fist {
     pub palm: Vec3,
     /// Half as thick as the grip, in metres.
     pub thick: f32,
+    /// Finger closure, independent of the wrist target. Use [`Fist::CLOSED`] for a firm grip.
+    pub shape: Shape,
+}
+
+impl Fist {
+    /// The original mounted grip, with the thumb and index finger a little looser than the others.
+    pub const CLOSED: Shape = Shape { grip: 0.97, curl: [-0.16, -0.12, 0.0, 0.05, 0.04], points: false };
 }
 
 /// Where a vehicle has somebody, on the axes of the world. A turn is how far that part stands from a body at rest, which faces [`AHEAD`].
@@ -157,8 +164,7 @@ pub fn mount(human: &Human, pose: &mut Pose, posed: &mut Posed, to: &Mount, lift
             let wrist = wrist(human, side, fist);
             shrug(human, pose, posed, side, wrist.at);
             short[2 + side] = bend(human, pose, posed, human.arm[side], wrist.at, to.elbows[side], wrist.turn);
-            let shape = Shape { grip: 0.97, curl: [-0.16, -0.12, 0.0, 0.05, 0.04], points: false };
-            grasp::close(human, pose, posed, side, &shape, 1.0);
+            grasp::close(human, pose, posed, side, &fist.shape, 1.0);
         }
     }
     if to.much < 1.0 {
@@ -314,7 +320,13 @@ mod tests {
             knees: [turn * AHEAD; 2],
             elbows: both.map(|it| turn * Vec3::new(side(it), 0.6, -0.5)),
             fists: both.map(|it| {
-                Some(Fist { at: turn * Vec3::new(0.3 * side(it), -0.35, tall + 0.05), thumb: Vec3::Z, palm: turn * Vec3::X * -side(it), thick: 0.016 })
+                Some(Fist {
+                    at: turn * Vec3::new(0.3 * side(it), -0.35, tall + 0.05),
+                    thumb: Vec3::Z,
+                    palm: turn * Vec3::X * -side(it),
+                    thick: 0.016,
+                    shape: Fist::CLOSED,
+                })
             }),
             much: 1.0,
         }
@@ -340,6 +352,32 @@ mod tests {
             assert!(thumb.dot(fist.thumb) > 0.99, "{thumb}");
         }
         assert!(human.hips(&posed).distance(to.hips.at) < 1e-3);
+    }
+
+    #[test]
+    fn opening_one_finger_keeps_the_arm_and_other_fingers_in_place() {
+        let human = mannequin::human();
+        let mut to = rides(&human);
+        let mut pose = human.skeleton.rest();
+        let mut posed = human.place(&pose);
+        mount(&human, &mut pose, &mut posed, &to, 0.0);
+        let closed = posed.clone();
+        let fist = to.fists[LEFT].as_mut().unwrap();
+        fist.shape.curl[1] = -fist.shape.grip;
+        mount(&human, &mut pose, &mut posed, &to, 0.0);
+        for side in [LEFT, RIGHT] {
+            assert_eq!(human.arm[side].joints(&posed), human.arm[side].joints(&closed));
+            let before = grasp::tips(&human, &closed, side);
+            for (finger, tip) in grasp::tips(&human, &posed, side).into_iter().enumerate() {
+                let change = tip.distance(before[finger]);
+                if side == LEFT && finger == 1 {
+                    let wrist = posed.bone(human.arm[side].end).at;
+                    assert!(tip.distance(wrist) > before[finger].distance(wrist) + 0.01);
+                } else {
+                    assert!(change < 1e-5);
+                }
+            }
+        }
     }
 
     #[test]
