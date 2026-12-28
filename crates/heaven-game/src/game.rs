@@ -29,7 +29,7 @@ use crate::{
     roam::Aims,
     saves::{Mark, Saved, Slot},
     scene::{self, Scene, Step},
-    screen::{self, Choice, Line, Screen},
+    screen::{self, Choice, Hint, Line, Screen},
     settings::Captions,
     staging::{Begins, Reach, Staging, Where},
     story::Story,
@@ -1151,15 +1151,15 @@ impl Game {
         let id = self.play.story.now.as_ref().map_or(String::new(), |it| it.at.clone());
         let eyes = view.filter(|_| self.is_directed(plan)).map_or(Eyes::default(), |view| Eyes { lids: view.lids, smear: view.smear });
         self.menu.list.show(&id, answers.len(), passed);
-        let prompt = self.prompt();
+        let prompt = self.action();
         let keys = self.menu.signs();
-        let mut hints: Vec<(String, &str)> = prompt.iter().map(|it| (keys.label(Press::Use), it.as_str())).collect();
+        let mut hints: Vec<_> = prompt.iter().map(|(text, full)| Hint { key: keys.label(Press::Use), text, full: *full }).collect();
         // Whoever never moved yet does not know how, and nobody else has to read it.
         let drives = self.ride.as_ref().is_some_and(|it| it.stands().is_some());
         if hints.is_empty() && self.waited > LEARNS && self.moved[usize::from(drives)] < 0.6 && !self.is_directed(plan) {
             let [moves, looks] = keys.moves();
-            hints.push((moves, if drives { "Steer" } else { "Walk" }));
-            hints.extend((!drives).then_some((looks, "Look around")));
+            hints.push(Hint { key: moves, text: if drives { "Steer" } else { "Walk" }, full: 0.0 });
+            hints.extend((!drives).then_some(Hint { key: looks, text: "Look around", full: 0.0 }));
         }
         let now = screen::Now {
             line,
@@ -1178,20 +1178,24 @@ impl Game {
 
     /// What E does now, in words.
     pub fn prompt(&self) -> Option<String> {
-        match self.aims? {
-            Aims::Ride => self.ride.as_ref()?.prompt(self.roam.as_ref()?.walker.feet),
-            // Nobody has to press for what the staging does already.
-            Aims::Hands if self.runs => None,
-            Aims::Hands => self.hands_offer().map(|(text, full)| if full > 0.0 { format!("{text} {:.0}%", full * 100.0) } else { text }),
+        self.action().map(|(text, _)| text)
+    }
+
+    fn action(&self) -> Option<(String, f32)> {
+        let text = match self.aims? {
+            Aims::Ride => self.ride.as_ref()?.prompt(self.roam.as_ref()?.walker.feet)?,
+            Aims::Hands if self.runs => return None,
+            Aims::Hands => return self.hands_offer(),
             Aims::Thing(index) => {
                 let id = &self.looks.get(index)?.0;
-                self.play.story.open(&self.play.scene).into_iter().find(|it| it.id == *id).map(|it| it.text.clone())
+                self.play.story.open(&self.play.scene).into_iter().find(|it| it.id == *id)?.text.clone()
             }
             Aims::Door(index) => {
                 let roam = self.roam.as_ref()?;
-                Some(format!("{} {}", if roam.door(index).1 { "Close" } else { "Open" }, roam.calls(index)))
+                format!("{} {}", if roam.door(index).1 { "Close" } else { "Open" }, roam.calls(index))
             }
-        }
+        };
+        Some((text, 0.0))
     }
 
     /// Everything there is to keep of this game.

@@ -375,7 +375,7 @@ impl Handles for Buckle {
         false
     }
     fn prompt(&self, _: &heaven_asset::Camera, _: Spots) -> Option<(String, f32)> {
-        None
+        (self.0 == "hold").then(|| ("Hold tight".into(), 0.375))
     }
     fn wants(&self, _: Spots) -> Option<(Vec3, Vec3)> {
         None
@@ -395,6 +395,17 @@ impl Handles for Buckle {
     fn load(&mut self, _: &Value) -> Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn a_hold_fills_the_key_and_leaves_the_words_still() {
+    let (_folder, mut game, plan) = game("hold").unwrap();
+    game.handles = Some(Box::new(Buckle("hold", Arc::default())));
+    go(&mut game, &plan, &mut 0.0, 1.5);
+    assert_eq!(game.prompt().as_deref(), Some("Hold tight"));
+    let mut out = Vec::new();
+    game.draw(&plan, None, &heaven_asset::Camera::default(), std::iter::empty(), glam::vec2(1280.0, 720.0), 0.2, &mut out);
+    assert!(out.iter().any(|it| matches!(it, heaven_asset::Stroke::Coffin { part: heaven_asset::ui::Part::Body(0.375), .. })));
 }
 
 /// The line that is on after so many seconds with something in his hands, and when it began. He is done after `done` seconds.

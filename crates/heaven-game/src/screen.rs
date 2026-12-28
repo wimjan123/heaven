@@ -57,9 +57,16 @@ pub struct Now<'a> {
     /// Something stands in front of the scene that has words of its own.
     pub covered: bool,
     /// Keys, and what they do.
-    pub hints: &'a [(String, &'a str)],
+    pub hints: &'a [Hint<'a>],
     /// What the player's own character thinks, and how much of it is there.
     pub thought: Option<(&'a str, f32)>,
+}
+
+#[derive(Debug)]
+pub struct Hint<'a> {
+    pub key: String,
+    pub text: &'a str,
+    pub full: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -249,23 +256,23 @@ impl Screen {
     }
 
     /// What he can do, low in the middle.
-    fn hint(&mut self, page: &Page, hints: &[(String, &str)], passed: f32, out: &mut Vec<Stroke>) {
+    fn hint(&mut self, page: &Page, hints: &[Hint<'_>], passed: f32, out: &mut Vec<Stroke>) {
         self.hinted = if hints.is_empty() { 0.0 } else { (self.hinted + passed / FADE).min(1.0) };
         let (em, much) = (SMALL * page.em(), soft(self.hinted));
         let mut pen = Pen { fonts: &mut self.fonts, out };
         let high = 1.5 * em;
-        let column = hints.iter().map(|(key, _)| pen.key_wide(key, high)).fold(0.0, f32::max);
-        let wide = hints.iter().map(|(_, does)| pen.wide(does, Hand::Reading, em)).fold(0.0, f32::max) + column + 0.45 * em;
+        let column = hints.iter().map(|it| pen.key_wide(&it.key, high)).fold(0.0, f32::max);
+        let wide = hints.iter().map(|it| pen.wide(it.text, Hand::Reading, em)).fold(0.0, f32::max) + column + 0.45 * em;
         let at = vec2((page.size.x - wide) / 2.0, page.foot() - 1.15 * high * hints.len() as f32);
         if !hints.is_empty() {
             let block = Rect::new(at, at + vec2(wide, 1.15 * high * hints.len() as f32));
             pen.shade(block.grow(vec2(1.6, 0.8) * em), 2.4 * em, 0.5 * much);
         }
-        for (index, (key, does)) in hints.iter().enumerate() {
+        for (index, Hint { key, text, full }) in hints.iter().enumerate() {
             let y = at.y + 1.15 * high * (index as f32 + 0.5);
             let own = pen.key_wide(key, high);
-            pen.key(key, vec2(at.x + (column - own) / 2.0, y), high, BONE, much);
-            pen.write(does, Hand::Reading, em, vec2(at.x + column + 0.45 * em, stand(y, em)), with(BONE, much));
+            pen.key_filled(key, vec2(at.x + (column - own) / 2.0, y), high, BONE, much, *full);
+            pen.write(text, Hand::Reading, em, vec2(at.x + column + 0.45 * em, stand(y, em)), with(BONE, much));
         }
     }
 }
