@@ -29,15 +29,16 @@ stamp_for() {
 
 case "$cmd" in
     seed)
+        [[ ! -L "$target" ]] || exit 0
         if [[ -e "$target" ]] && [[ -n "$(ls -A "$target" 2>/dev/null)" ]]; then
             exit 0
         fi
-        [[ -d "$warm/debug" ]] || exit 0
+        [[ ! -L "$warm" && -d "$warm/debug" && -f "$warm/.heaven-warm-target" && ! -L "$warm/.heaven-warm-target" ]] || exit 0
         parent="$(dirname "$target")"
         mkdir -p "$parent" "$(dirname "$warm")"
         exec 9>>"$warm.lock"
         flock -s -w 5 9 || exit 0
-        [[ -d "$warm/debug" ]] || exit 0
+        [[ ! -L "$warm" && -d "$warm/debug" && -f "$warm/.heaven-warm-target" && ! -L "$warm/.heaven-warm-target" ]] || exit 0
         stage="$parent/.target-warm.$$"
         trap 'rm -rf "$stage"' EXIT
         if ! cp -a --reflink=always "$warm" "$stage" 2>/dev/null; then
@@ -53,13 +54,13 @@ case "$cmd" in
         fi
         ;;
     refresh)
-        [[ -d "$target/debug" ]] || exit 0
+        [[ ! -L "$target" && -d "$target/debug" ]] || exit 0
         if [[ -e "$warm" || -L "$warm" ]]; then
             if [[ -L "$warm" || ! -d "$warm" ]]; then
                 echo "warm-target: refusing to replace non-directory cache path $warm" >&2
                 exit 0
             fi
-            if [[ -n "$(ls -A "$warm" 2>/dev/null)" && ! -f "$warm/.heaven-warm-target" ]]; then
+            if [[ -n "$(ls -A "$warm" 2>/dev/null)" && ( -L "$warm/.heaven-warm-target" || ! -f "$warm/.heaven-warm-target" ) ]]; then
                 echo "warm-target: refusing to replace unowned non-empty directory $warm" >&2
                 exit 0
             fi
@@ -73,11 +74,17 @@ case "$cmd" in
         [[ -w "$warm_parent" ]] || exit 0
         exec 9>>"$warm.lock"
         flock -n 9 || exit 0
-        if [[ -f "$warm/.heaven-warm-target" && -f "$warm/.stamp" && "$(cat "$warm/.stamp" 2>/dev/null)" == "$want" ]]; then
-            exit 0
+        if [[ -e "$warm" || -L "$warm" ]]; then
+            if [[ -L "$warm" || ! -d "$warm" ]]; then
+                echo "warm-target: refusing to replace non-directory cache path $warm" >&2
+                exit 0
+            fi
+            if [[ -n "$(ls -A "$warm" 2>/dev/null)" && ( -L "$warm/.heaven-warm-target" || ! -f "$warm/.heaven-warm-target" ) ]]; then
+                echo "warm-target: refusing to replace unowned non-empty directory $warm" >&2
+                exit 0
+            fi
         fi
-        if [[ -d "$warm" && -n "$(ls -A "$warm" 2>/dev/null)" && ! -f "$warm/.heaven-warm-target" ]]; then
-            echo "warm-target: refusing to replace unowned non-empty directory $warm" >&2
+        if [[ -f "$warm/.heaven-warm-target" && -f "$warm/.stamp" && "$(cat "$warm/.stamp" 2>/dev/null)" == "$want" ]]; then
             exit 0
         fi
         stage="$warm_parent/.warm-target.new.$$"
