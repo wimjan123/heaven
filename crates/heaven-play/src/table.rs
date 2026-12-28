@@ -362,6 +362,7 @@ impl Table {
         self.frame.cut = cut;
         stage.moves = if directed { Vec::new() } else { game.ride.as_ref().map(|it| it.others()).unwrap_or_default() };
         stage.mounts = if directed { Vec::new() } else { game.ride.as_ref().map(|it| it.mounts()).unwrap_or_default() };
+        stage.reacts = game.companion.reacts.clone().filter(|_| !directed);
         let mut drawn = game.ride.as_ref().map(|it| it.drawn()).unwrap_or_default();
         stage.glide(drawn.meshes.iter_mut().map(|it| (it.mesh.as_str(), &mut it.place)));
         stage.whole = self.sits.beside.is_some();

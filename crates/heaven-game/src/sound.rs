@@ -92,6 +92,8 @@ const FOLLOWS: f32 = 2.5;
 const WHOLE: f64 = 45.0;
 /// Seconds in which another loudness is there.
 const LEVELS: f32 = 0.05;
+/// A strip that is this many seconds sooner or later than it was said goes at another speed, and did not go elsewhere.
+const DRIFTS: f64 = 0.3;
 /// Nothing gets louder than this.
 const CEILING: f32 = 0.97;
 
@@ -236,6 +238,8 @@ pub struct Mixer {
     score: Arc<Score>,
     way: Vec<Piece>,
     here: Option<Piece>,
+    /// Every sound of it before this sample of the strip has begun already.
+    begun: i64,
     voices: Vec<Voice>,
     /// The sample of the clock that comes next.
     clock: i64,
@@ -282,6 +286,7 @@ impl Mixer {
             score,
             way: Vec::with_capacity(64),
             here: None,
+            begun: 0,
             voices: Vec::with_capacity(64),
             clock: samples(at),
             limit: Limit::default(),
@@ -303,6 +308,14 @@ impl Mixer {
             // The length comes from the clock, so that no sample falls between two stretches.
             Piece { at: samples(it.at), strip: from..from + samples(it.at + it.strip.end - it.strip.start) - samples(it.at) }
         }));
+        // The same stretch a little sooner or later goes on as it was: what sounds sounds on, and nothing begins twice or not at all.
+        let next = self.way.partition_point(|it| it.at <= self.clock).checked_sub(1).map(|it| &self.way[it]);
+        if let Some((here, next)) = self.here.as_mut().zip(next) {
+            let off = (next.at - next.strip.start) - (here.at - here.strip.start);
+            if off != 0 && off.abs() <= samples(DRIFTS) && (next.strip.end - here.strip.end).abs() <= 2 {
+                here.clone_from(next);
+            }
+        }
     }
 
     /// Go to another second of the clock, for a sound card that was away for a while. What plays there begins again from there.
@@ -340,6 +353,7 @@ impl Mixer {
         }
         if let Some(next) = &piece {
             // The same stretch can come again from another start, as when somebody asks what is ahead halfway.
+            self.begun = next.strip.start + self.clock - next.at;
             let same = self.here.as_ref().is_some_and(|was| was.runs_into(next) || was.at - was.strip.start == next.at - next.strip.start);
             if !same {
                 self.hush();
@@ -370,9 +384,12 @@ impl Mixer {
         let score = self.score.clone();
         let strip = self.here.as_ref().map(|it| it.strip.start + self.clock - it.at..it.strip.end);
         if let Some(now) = strip.clone().filter(|now| now.start < now.end) {
-            for sound in score.begins(now.start..now.end.min(now.start + out.len() as i64)) {
-                self.sing(Voice { sound, from: now.start - score.sounds[sound].at, loud: 1.0, gains: 0.0 });
+            let until = now.end.min(now.start + out.len() as i64);
+            for sound in score.begins(self.begun..until.max(self.begun)) {
+                // One that a strip in a hurry went past begins now, and from its beginning.
+                self.sing(Voice { sound, from: (now.start - score.sounds[sound].at).min(0), loud: 1.0, gains: 0.0 });
             }
+            self.begun = self.begun.max(until);
         }
         let was = self.gains;
         self.gains = was.near(&self.wanted, (out.len() as f32 / RATE as f32 / LEVELS).min(1.0));
@@ -429,4 +446,41 @@ pub fn render(score: &Arc<Score>, way: &[Stretch]) -> Vec<Sample> {
 /// The sound under a stretch of the strip, for a film from one second until another.
 pub fn film(plan: &Plan, strip: Range<f64>) -> Result<Vec<Sample>> {
     Ok(render(&Arc::new(Score::open(plan)?.with_places(plan)?), &[Stretch { at: 0.0, strip }]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two clicks on the strip, at half a second and at one second, each a hundred samples long.
+    fn clicks() -> Arc<Score> {
+        let wave = Arc::new(Wave::made(&[0.5; 100]).unwrap());
+        let sound = |at: f64| Sound { asset: String::new(), at: samples(at), wave: wave.clone(), part: Part::Effects };
+        Arc::new(Score { sounds: vec![sound(0.5), sound(1.0)], longest: 100, backgrounds: Vec::new() })
+    }
+
+    /// Plays two seconds in pictures of a sixtieth, with the strip as far behind the clock as `late` says at each second, and gives when
+    /// each sound began.
+    fn begins(late: impl Fn(f64) -> f64) -> Vec<f64> {
+        let (mut mixer, mut out) = (Mixer::new(clicks(), 0.0), Vec::new());
+        for picture in 0..120 {
+            let at = late(f64::from(picture) / 60.0);
+            mixer.follow(&[Stretch { at, strip: 0.0..9.0 }]);
+            let mut heard = [[0.0; 2]; RATE as usize / 60];
+            mixer.fill(&mut heard);
+            out.extend(heard.map(|it| it[0] != 0.0));
+        }
+        assert_eq!(out.iter().filter(|it| **it).count(), 200, "each of them sounds once, and whole");
+        (1..out.len()).filter(|it| out[*it] && !out[it - 1]).map(|it| it as f64 / f64::from(RATE)).collect()
+    }
+
+    #[test]
+    fn a_strip_that_waits_or_hurries_has_every_sound_once() {
+        assert_eq!(begins(|_| 0.0), [0.5, 1.0]);
+        // It stands still for half a second, right after the first click began.
+        let waited = begins(|now| (now - 0.51).clamp(0.0, 0.5));
+        assert!((waited[0] - 0.5).abs() < 0.02 && (waited[1] - 1.5).abs() < 0.02, "{waited:?}");
+        let hurried = begins(|now| -0.1 * now);
+        assert!((hurried[0] - 0.5 / 1.1).abs() < 0.02 && (hurried[1] - 1.0 / 1.1).abs() < 0.02, "{hurried:?}");
+    }
 }

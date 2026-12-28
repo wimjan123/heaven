@@ -460,3 +460,49 @@ fn settles(&self, climate: Option<&Climate>) -> Option<Settles> {
 ```
 
 A mark is eleven whole numbers: the kind of ground by its place in `Soft.json`, 1 under the open sky, X, Y and Z in millimetres, how far it is turned in thousandths of a radian, half its width and length in millimetres (0 for a foot), its depth and what had filled there by then in tenths of a millimetre, and the second at which it was made. So adding a kind of ground to a place goes at the end of its list, or marks in saved games change to another one.
+
+### Somebody who leads the player
+
+A staging can say that one of its cast leads the player through some of its cues and heeds where he is. Without `companion` in `montage.json` nothing changes: the strip plays as it was made.
+
+```json
+{
+  "starts": {"after": "Arrival"},
+  "cues": {
+    "guide_crosses_hall": {"take": 12},
+    "guide_climbs_stair": {"take": 9, "loop": 3, "waits": {"near": "Guide", "within": 3}}
+  },
+  "companion": {
+    "who": "Guide",
+    "cues": ["guide_crosses_hall", "guide_climbs_stair"],
+    "near": 3,
+    "far": 6,
+    "slow": 0.75,
+    "fast": 1.1,
+    "patience": 20,
+    "yields": 2
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| **`who`** | Her name in the cast of the text. In the plan she needs a body of her own |
+| **`cues`** | The cues in which she leads. They already have her walk in the plan. In lines, choices and all other cues she does what she was staged to do |
+| `near` | Metres that he may be behind her, along her way, while she goes at her own speed. 3 without it |
+| `far` | From so many metres behind on she waits. It has to be more than `near`. 6 without it |
+| `slow`, `fast` | Shares of her own speed: how slow she gets when he falls behind, from 0.5 to 1, and how fast when he is as far ahead, from 1 to 1.3. 0.75 and 1.1 without them |
+| `patience` | Seconds that she waits before she goes on without him, until he is near again. 20 without it |
+| `yields` | Seconds that she stands before him when he is in her way and there is no room beside him. Then she goes on and he is pushed aside. 2 without it |
+
+An unknown field, a cue that the text does not have, or somebody who is not in the cast is an error when the scene opens.
+
+* **She stays on her strip.** Only its speed changes, so her way, the steps of a stair, her hands and what follows stay as they were staged. The strip only stands still where both her feet are down, nobody else walks and nothing flies. When no such moment comes within a second and a half, she goes slowly instead. `heaven_scene::plan::Tread` says where that is.
+* **Voices keep their time.** While anybody can be heard to speak, and shortly before that, the strip goes at its own speed. Other sounds of the strip come when their moment comes, each once. A scene that is mixed as one recording of more than 45 seconds therefore never slows down.
+* **She looks back** when he falls behind, while she waits, when he comes back, and when he looks at her from close by for half a second. On a stair she only does so while she stands. Her shoulders turn along only when her hands are free.
+* **She goes round him** by at most 0.55 m where the floor is level and has room, and neither hand has anything to do in the next 2.2 seconds. A foot only leaves its way while it is in the air.
+* **It ends with the picture of the staging.** While a camera has him, or the strip waits for something that he has to begin, she does not heed him.
+* **What a cue `waits` for still counts.** `most` only counts seconds in which her strip goes on. Whoever stands in for a player goes along with her when nothing else asks for him.
+* **A saved game has nothing of it.** It goes on at the beginning of its cue, as always, and she begins again with it.
+
+The whole strip slows down with her, so everybody else in such a cue slows down as well. Give a cue to her alone, or let the others stand in it. `Event::at` of a cue or line that follows without a stop is when it would have come at her own speed.

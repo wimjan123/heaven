@@ -439,7 +439,7 @@ pub(crate) fn record_route(table: &mut Table, options: FilmOptions, path: &Path,
                 break;
             }
         }
-        if happened {
+        if happened || table.game.play.drifted {
             table.hear(&mut mixer, now)?;
         }
         let from_sample = heard.len();

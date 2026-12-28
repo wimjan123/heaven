@@ -362,6 +362,15 @@ impl Playing {
         Ok(())
     }
 
+    /// The strip went on at another speed, so all that is ahead comes a little sooner or later. Nothing else has to come from the disk.
+    fn drifts(&mut self) -> Result<()> {
+        let name = self.table.scene().to_owned();
+        let table = &mut *self.table;
+        let plan = &table.session.stage(&name)?.stage.plan;
+        self.speaker.follow(table.game.play.ahead(plan, table.game.play.now() + AHEAD));
+        Ok(())
+    }
+
     /// This game as it is written down, with a picture of now.
     fn kept(&mut self) -> (Kept, Option<Photo>) {
         let kept = self.table.keep();
@@ -551,6 +560,8 @@ impl Playing {
         }
         if happened || second > self.told + AGAIN {
             self.tell()?;
+        } else if !still && self.table.game.play.drifted {
+            self.drifts()?;
         }
         Ok((second - before) as f32)
     }
