@@ -1,6 +1,9 @@
 //! What rays meet: one structure for each shape, and one on top that says where the shapes stand.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use anyhow::Result;
 use ash::vk;
@@ -296,6 +299,8 @@ pub struct Scale {
     core: Arc<Core>,
     raw: vk::QueryPool,
     pub places: u32,
+    /// The picture that asked at each place last. Until the card is done with that one, the answer to an older question still stands there.
+    asked: Vec<AtomicU64>,
 }
 
 impl Drop for Scale {
@@ -315,13 +320,17 @@ impl Gpu {
                 None,
             )
         }?;
-        Ok(Scale { core: self.core.clone(), raw, places })
+        Ok(Scale { core: self.core.clone(), raw, places, asked: (0..places).map(|_| AtomicU64::new(u64::MAX)).collect() })
     }
 }
 
 impl Scale {
-    /// What `place` weighed. Only after the card finished the picture of [`Cmd::weigh`].
-    pub fn read(&self, place: u32) -> Option<u64> {
+    /// What `place` weighed, or nothing while the card is still busy with the picture of [`Cmd::weigh`]. Whoever takes the answer to an older
+    /// question makes a structure that is far too small, and the card never comes back from walking through that.
+    pub fn read(&self, gpu: &Gpu, place: u32) -> Option<u64> {
+        if !gpu.reached(self.asked[place as usize].load(Ordering::Relaxed)) {
+            return None;
+        }
         let mut out = [0u64];
         // SAFETY: a query of this pool.
         unsafe { self.core.raw.get_query_pool_results(self.raw, place, &mut out, vk::QueryResultFlags::TYPE_64) }.ok()?;
@@ -394,6 +403,8 @@ impl Cmd<'_> {
 
     /// Ask how small it could be. The answer is in `scale` when this picture is done.
     pub fn weigh(&self, accel: &Accel, scale: &Scale, place: u32) {
+        // This picture gets the next number when it is handed in.
+        scale.asked[place as usize].store(*self.gpu.core.time.lock().unwrap() + 1, Ordering::Relaxed);
         // SAFETY: the caller uses each place once until it read the answer.
         unsafe {
             self.gpu.core.raw.cmd_reset_query_pool(self.raw, scale.raw, place, 1);

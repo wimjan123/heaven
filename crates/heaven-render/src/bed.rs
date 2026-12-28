@@ -637,7 +637,7 @@ impl Beds {
                 }
             }
             Size::Asked(place, asked) if asked + ANSWERS < self.number && *shrinks > 0 => {
-                let Some(size) = self.scale.as_ref().and_then(|it| it.read(place)) else { return Ok(()) };
+                let Some(size) = self.scale.as_ref().and_then(|it| it.read(cmd.gpu, place)) else { return Ok(()) };
                 *shrinks -= 1;
                 self.places.push(place);
                 body.size = Size::Tight;
