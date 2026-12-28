@@ -30,6 +30,9 @@ pub struct Gives {
     ground: String,
     /// The pieces of the place that give way, by the names of their meshes. A `*` at the end stands for anything, for drifts with a number.
     pub on: Vec<String>,
+    /// The surface stays at its place in the world even if exported as movable to let its shape change.
+    #[serde(default)]
+    pub(crate) fixed: bool,
     /// Metres that somebody sinks who stands on it, and the most that it gives way under anything.
     pub(crate) sinks: f32,
     pub(crate) deepest: f32,
@@ -565,7 +568,8 @@ mod tests {
         let piece = solids.stand("/Game/Lane/Meshes/Fresh", glam::Affine3A::IDENTITY, bounds, true);
         solids.ready();
         let mut ground = Ground { name: "Lane".into(), solids, controls: Vec::new(), loose: Vec::new(), arranged: Vec::new(), start: None };
-        let kinds = ["Road", "Fresh"].map(|name| Gives { ground: "packed_snow".into(), on: vec![name.into()], sinks: 0.01, deepest: 0.02, runners: 0.0 });
+        let kinds =
+            ["Road", "Fresh"].map(|name| Gives { ground: "packed_snow".into(), on: vec![name.into()], fixed: false, sinks: 0.01, deepest: 0.02, runners: 0.0 });
         let mut foot = |frame: usize| {
             let second = frame as f64 / 30.0;
             bring(&mut ground, &[Brought { thing: 0, piece }], &plan, &plan.at(second), second);

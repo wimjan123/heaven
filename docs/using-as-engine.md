@@ -424,6 +424,8 @@ heaven_play::run(&host, words)?;              // play, try, rehearse, sync, shot
 
 ### What the player leaves behind
 
+Set `"fixed": true` on a ground in `BuildData/Soft.json` if its meshes are exported as movable for deformation but stay in the same place. This lets feet and runners leave marks on them. Leave it out for moving platforms, since marks stay at their world positions.
+
 While somebody plays, his feet and the runners that he drives press into the ground of `BuildData/Soft.json`. `heaven_game::Traces` (`Game::traces`) keeps that for each place, with the doors and things that he moved. It goes along into linked scenes and maps, back again, and into a saved game. `Game::forgets` empties it for a new game. A game that calls `heaven_play::run` or uses `Table` gets all of this without a line of code.
 
 * **Steps** come from `Roam::feet`, which has a `Footfall { at, yaw }` for each sole that comes down. `Game::until` takes that list, so a body with legs of its own replaces it before then. For anybody else who walks live, call `game.traces.steps(&roam.ground.solids, &feet)`. Do not do that for people whom the staging moves, because those leave prints already.

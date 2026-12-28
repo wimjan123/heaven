@@ -496,7 +496,8 @@ impl Tracks {
     /// on whatever can move: marks lie in the world and would not go along.
     fn under(&self, solids: &Solids, at: Vec3) -> Option<(f32, usize)> {
         let (high, piece) = crate::prints::high(solids, at)?;
-        Some((high, self.which.1.get(piece).copied().flatten().filter(|_| !solids.moves(piece))?))
+        let kind = self.which.1.get(piece).copied().flatten()?;
+        (self.kinds[kind].gives.fixed || !solids.moves(piece)).then_some((high, kind))
     }
 
     /// Finds what gives way among the pieces of the ground that somebody walks on now.
@@ -858,6 +859,17 @@ mod tests {
     /// Lets one runner go along a way, in pictures of a thirtieth of a second.
     fn rides(tracks: &mut Tracks, solids: &Solids, way: impl Iterator<Item = Affine3A>) {
         way.for_each(|it| tracks.glides(solids, [(RUNNER, it)].into_iter(), 1.0 / 30.0));
+    }
+
+    #[test]
+    fn feet_and_runners_leave_marks_on_ground_exported_as_movable_for_deformation() {
+        let (mut tracks, solids) = field(r#"[{"ground":"powder_snow","on":["Raft"],"fixed":true,"sinks":0.05,"deepest":0.12,"runners":0.03}]"#);
+        tracks.steps(&solids, &Footfall { at: vec3(-10.0, 0.0, 0.2), yaw: 0.0 });
+        assert_eq!(tracks.len(), 1);
+        rides(&mut tracks, &solids, [at(-9.0, 0.0, 0.2, 0.0)].into_iter());
+        assert_eq!(tracks.len(), 2);
+        assert!(high(&mut tracks, -10.0, 0.09) < -0.02);
+        assert!(high(&mut tracks, -9.0, 0.0) < -0.01);
     }
 
     #[test]
