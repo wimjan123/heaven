@@ -51,12 +51,22 @@ impl Wishes {
         self.card.address + ((TEXTURES + BLOCKS) * 4) as u64
     }
 
-    /// Send them back, with the counts of `lists`. Give the number that this returns to [`Wishes::sent`].
-    pub fn end(&self, cmd: &Cmd, lists: &Buffer) -> Option<usize> {
-        let free = self.rounds.iter().position(|it| it.done == 0)?;
-        cmd.copy(&self.card, 0, &self.rounds[free].back, 0, self.card.size);
+    fn free(&self) -> Option<usize> {
+        self.rounds.iter().position(|it| it.done == 0)
+    }
+
+    /// Send back how many clusters the picture wanted, before something else is drawn with the same `lists`.
+    pub fn count(&self, cmd: &Cmd, lists: &Buffer) {
+        let Some(free) = self.free() else { return };
         // Each list has three numbers for the card and then its count.
         (0..LISTS as u64).for_each(|it| cmd.copy(lists, it * 16 + 12, &self.rounds[free].back, self.card.size + it * 4, 4));
+        cmd.after();
+    }
+
+    /// Send the others back. Give the number that this returns to [`Wishes::sent`].
+    pub fn end(&self, cmd: &Cmd) -> Option<usize> {
+        let free = self.free()?;
+        cmd.copy(&self.card, 0, &self.rounds[free].back, 0, self.card.size);
         Some(free)
     }
 

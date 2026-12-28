@@ -67,6 +67,10 @@ pub struct Frame {
     /// Things with these numbers, from one up to another, are on somebody one looks through. What of them stands around the head is not
     /// drawn, see [`heaven_asset::pack::MeshPart::around`]. Shadows and mirrors keep all of it.
     pub viewers: Vec<std::ops::Range<u64>>,
+    /// Things with these numbers leave the view of the camera, and how much of them is gone, from 0 to 1. Let it glide over half a second.
+    /// They get lighter as a whole and without a grain, while their shadow and the light that they throw back stay as they are. Of 1,
+    /// nothing is drawn. DLSS only, and the others show them like `fades`.
+    pub leaving: Vec<(std::ops::Range<u64>, f32)>,
     /// Bone matrices of everybody behind each other. A [`Bend`] points into it.
     pub bones: Vec<Affine3A>,
     /// How much of each wrinkle every face shows, [`WRINKLES`] numbers for each of them. A [`Bend`] points into it.
@@ -115,6 +119,8 @@ pub struct Frame {
     pub seconds: f32,
     /// This picture does not follow the last one, so nothing of it may shine through.
     pub cut: bool,
+    /// The shot that a cut goes to soon. Say it in every picture from about a second before, and leave it out when no cut comes.
+    pub next: Option<Next>,
     /// The camera, geometry and lighting are fixed apart from [`crate::Renderer::repaint`].
     /// Lets Own accumulate subpixel detail for longer. Leave false during animation or lighting changes.
     pub stationary: bool,
@@ -125,12 +131,31 @@ pub struct Frame {
     pub hides: f32,
 }
 
-impl Frame {
-    /// How much of this thing is gone.
-    pub(crate) fn gone(&self, id: u64) -> f32 {
-        self.fades.iter().find(|it| it.0.contains(&id)).map_or(0.0, |it| it.1.clamp(0.0, 1.0))
-    }
+/// A shot that is not on the screen yet. The renderer builds up its history behind the picture. The first picture with this camera and with
+/// [`Frame::cut`] then begins with that history, and keeps the light that bounces in the room.
+///
+/// Everything else in the frame counts for both shots, so what changes at the cut itself still has to settle. Only DLSS does this. Without
+/// it, or with [`Frame::outside`] or [`Frame::soft`], a cut begins anew as if nobody said what comes.
+///
+/// The first one makes a second history on the card, which takes tens of milliseconds. Say one while the program starts.
+#[derive(Clone, Debug, Default)]
+pub struct Next {
+    /// Where the camera will stand at the cut. It may move, as long as it does not leap.
+    pub camera: Camera,
+    /// [`Frame::fades`] for this camera. What has left its view by then is in here with 1.
+    pub fades: Vec<(std::ops::Range<u64>, f32)>,
+}
 
+/// How much of a thing is gone, as a share of 255.
+pub(crate) fn gone(fades: &[(std::ops::Range<u64>, f32)], id: u64) -> u32 {
+    fades.iter().find(|it| it.0.contains(&id)).map_or(0, |it| share(it.1))
+}
+
+pub(crate) fn share(gone: f32) -> u32 {
+    (gone.clamp(0.0, 1.0) * 255.0) as u32
+}
+
+impl Frame {
     /// Takes over whoever stands in another frame, so that several people can be worked out at the same time, each in a frame of her own.
     pub fn take_people(&mut self, from: &mut Self) {
         let (bones, shifts, wrinkles) = (self.bones.len() as u32, self.shifts.len() as u32, self.wrinkles.len() as u32);

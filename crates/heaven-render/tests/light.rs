@@ -12,7 +12,7 @@ use heaven_asset::{
     pack,
 };
 use heaven_gpu::Gpu;
-use heaven_render::{Bend, Billow, Camera, DlssPreset, Finish, Flakes, Frame, Lamp, LampKind, Outside, Quality, Renderer, Settle, Smoke, Thing};
+use heaven_render::{Bend, Billow, Camera, DlssPreset, Finish, Flakes, Frame, Lamp, LampKind, Next, Outside, Quality, Renderer, Settle, Smoke, Thing};
 
 /// Boxes, each one with a middle and half of its size.
 fn boxes(name: &str, all: &[(Vec3, Vec3)]) -> Blobs {
@@ -1123,4 +1123,138 @@ fn repaint_follows_a_one_second_fade() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// A room with fine slats and one lamp, seen from two sides.
+fn slats(room: &mut Room) -> (Frame, Camera) {
+    let walls = [
+        (Vec3::new(0.0, 0.0, -0.1), Vec3::new(5.0, 5.0, 0.1)),
+        (Vec3::new(0.0, 0.0, 4.1), Vec3::new(5.0, 5.0, 0.1)),
+        (Vec3::new(-5.1, 0.0, 2.0), Vec3::new(0.1, 5.0, 2.0)),
+        (Vec3::new(5.1, 0.0, 2.0), Vec3::new(0.1, 5.0, 2.0)),
+        (Vec3::new(0.0, -5.1, 2.0), Vec3::new(5.0, 0.1, 2.0)),
+        (Vec3::new(0.0, 5.1, 2.0), Vec3::new(5.0, 0.1, 2.0)),
+    ];
+    let shell = room.stand("shell", &walls, matte(0.3), 1);
+    let thin = |side: f32| (0..60).map(move |i| (Vec3::new(i as f32 * 0.12 - 3.54, side * 4.6, 1.6), Vec3::new(0.025, 0.03, 1.2)));
+    let slats = room.stand("slats", &thin(1.0).chain(thin(-1.0)).collect::<Vec<_>>(), matte(0.15), 2);
+    let from = |side: f32| Camera::looking(Vec3::new(0.0, side * 3.5, 1.7), Vec3::new(0.0, side * -4.0, 1.5), 1.1);
+    let frame = Frame { camera: from(1.0), lamps: vec![lamp(Vec3::new(0.0, 0.0, 2.6), 60.0)], things: vec![shell, slats], ..Default::default() };
+    (frame, from(-1.0))
+}
+
+/// The mean difference between two pictures, as a share of the light in the second one.
+fn apart(one: &[[f32; 4]], two: &[[f32; 4]]) -> f32 {
+    let (gap, whole) =
+        one.iter().zip(two).flat_map(|(a, b)| (0..3).map(move |c| ((a[c] - b[c]).abs(), b[c]))).fold((0.0, 0.0), |(gap, whole), (a, b)| (gap + a, whole + b));
+    gap / whole
+}
+
+/// The first picture of a shot that was said beforehand is as good as one that stood for as many pictures as were made of it.
+#[test]
+fn a_cut_that_was_said_beforehand_begins_finished() {
+    let Some(mut room) = Room::new(Settle::Network(Quality::Quality)) else { return };
+    let (mut frame, there) = slats(&mut room);
+    let draw = |room: &mut Room, frame: &Frame, times: u32| {
+        let renderer = room.renderer.as_mut().unwrap();
+        for _ in 0..times {
+            renderer.draw(&mut room.gpu, frame).unwrap();
+        }
+        renderer.read_light(&mut room.gpu).unwrap()
+    };
+    let here = frame.camera;
+    // What the other shot looks like in the end.
+    frame.camera = there;
+    draw(&mut room, &frame, 400);
+    if !room.renderer.as_ref().unwrap().has_network() {
+        return;
+    }
+    let mut calm = vec![[0.0; 4]; 256 * 144];
+    for _ in 0..24 {
+        for (sum, it) in calm.iter_mut().zip(draw(&mut room, &frame, 1)) {
+            (0..4).for_each(|c| sum[c] += it[c] / 24.0);
+        }
+    }
+    // The other shot is drawn in every second picture before the cut.
+    const SAID: u32 = 50;
+    let mut cut = |said: bool| {
+        (frame.camera, frame.cut, frame.next) = (here, true, None);
+        draw(&mut room, &frame, 1);
+        frame.cut = false;
+        draw(&mut room, &frame, 60);
+        frame.next = said.then(|| Next { camera: there, fades: vec![] });
+        draw(&mut room, &frame, SAID);
+        (frame.camera, frame.cut, frame.next) = (there, true, None);
+        let first = apart(&draw(&mut room, &frame, 1), &calm);
+        frame.cut = false;
+        (first, apart(&draw(&mut room, &frame, SAID / 2), &calm))
+    };
+    let ((bare, stood), (said, _)) = (cut(false), cut(true));
+    eprintln!("first picture {bare}, said beforehand {said}, after {} pictures {stood}", SAID / 2);
+    assert!(bare > 1.5 * stood, "the shot begins as good without: {bare} against {stood}");
+    assert!(said < 1.15 * stood, "{said} is worse than {stood}");
+}
+
+/// A board leaves the picture over half a second. Halfway it has no grain, no picture jumps, and its shadow stays on the wall.
+#[test]
+fn what_leaves_goes_without_a_grain_and_keeps_its_shadow() {
+    let Some(mut room) = Room::new(Settle::Network(Quality::Quality)) else { return };
+    let wall = room.stand("wall", &[(Vec3::new(0.0, 0.2, 0.0), Vec3::new(8.0, 0.1, 8.0))], matte(0.1), 1);
+    let board = room.stand("board", &[(Vec3::new(0.0, -1.5, 0.0), Vec3::new(0.5, 0.01, 0.5))], matte(0.8), 2);
+    let mut frame = Frame {
+        camera: Camera::looking(Vec3::new(0.0, -5.0, 0.0), Vec3::ZERO, 0.8),
+        lamps: vec![lamp(Vec3::new(-3.0, -4.0, 0.0), 60.0)],
+        things: vec![wall, board],
+        ..Default::default()
+    };
+    let draw = |room: &mut Room, frame: &Frame, times: u32| {
+        let renderer = room.renderer.as_mut().unwrap();
+        for _ in 0..times {
+            renderer.draw(&mut room.gpu, frame).unwrap();
+        }
+        renderer.read_light(&mut room.gpu).unwrap()
+    };
+    // Mean light in a square of the picture, and how much a pixel differs from the four around it.
+    let look = |light: &[[f32; 4]], middle: [usize; 2], half: usize| {
+        let at = |x: usize, y: usize| light[y * 256 + x][1];
+        let (mut mean, mut grain, mut count) = (0.0, 0.0, 0.0);
+        for y in middle[1] - half..middle[1] + half {
+            for x in middle[0] - half..middle[0] + half {
+                mean += at(x, y);
+                grain += (at(x, y) - (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1)) / 4.0).abs();
+                count += 1.0;
+            }
+        }
+        (mean / count, grain / mean)
+    };
+    let (on_board, shadow) = ([128, 72], [180, 72]);
+    let mut leave = |by_leaving: bool| {
+        (frame.leaving, frame.fades, frame.cut) = (vec![], vec![], true);
+        draw(&mut room, &frame, 1);
+        frame.cut = false;
+        let before = draw(&mut room, &frame, 60);
+        let (full, mut last, mut grain, mut step) = (look(&before, on_board, 14).0, look(&before, on_board, 14).0, 0.0f32, 0.0f32);
+        for i in 1..=25 {
+            let gone = vec![(2..3, i as f32 / 25.0)];
+            if by_leaving {
+                frame.leaving = gone
+            } else {
+                frame.fades = gone
+            };
+            let now = look(&draw(&mut room, &frame, 1), on_board, 14);
+            grain = grain.max(now.1);
+            step = step.max((now.0 - last).abs());
+            last = now.0;
+        }
+        let after = draw(&mut room, &frame, 40);
+        let empty = look(&after, on_board, 14).0;
+        (grain, step / (full - empty), look(&before, shadow, 5).0, look(&after, shadow, 5).0, full / empty)
+    };
+    let (dots, soft) = (leave(false), leave(true));
+    eprintln!("as fades {dots:?}, leaving {soft:?}");
+    let (grain, step, shadow_before, shadow_after, contrast) = soft;
+    assert!(contrast > 3.0, "the board is not there at first or still there in the end: {contrast}");
+    assert!(grain < 0.01, "a grain of {grain}");
+    assert!(step < 0.12, "one picture takes {step} of the whole way");
+    near(Vec3::splat(shadow_after), shadow_before, 0.03);
 }

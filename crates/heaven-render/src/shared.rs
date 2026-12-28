@@ -34,6 +34,8 @@ pub const BLOCK: u32 = 8;
 pub const HOLES: u32 = 16;
 /// How much of a thing is gone stands above this, as a share of 255.
 pub const GONE: u32 = 8;
+/// And above that how much of a thing that leaves is gone.
+pub const LEAVES: u32 = 24;
 pub const PANES: u32 = 32;
 pub const COARSE: u32 = 64;
 /// See shaders/frame.slang for these three.
@@ -164,6 +166,9 @@ pub struct Frame {
     /// What repainted materials were before, and for every material its slot in there as in [`Part::previous`]. Nothing while none changed.
     pub changed: u64,
     pub slots: u64,
+    /// Pictures since `before`. More than one only for a camera that is not drawn in every picture.
+    pub pace: f32,
+    pub spare: u32,
 }
 
 #[repr(C)]

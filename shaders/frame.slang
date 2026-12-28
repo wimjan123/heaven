@@ -63,6 +63,8 @@ static const uint COARSE = 64;
 static const uint PATCH = 128;
 // How much of a thing is gone stands above this, as a share of 255.
 static const uint GONE = 8;
+// And above that how much of a thing that leaves is gone, see leave.slang.
+static const uint LEAVES = 24;
 // Patches lie over a part of it, and there it is neither drawn nor met.
 static const uint UNDER = 1 << 16;
 // It gives way itself.
@@ -196,6 +198,9 @@ struct Frame
     uint8_t *changed;
     // The same number for every material, for ground that gives way: its part does not say what it is made of.
     uint *slots;
+    // Pictures since `before`, while a thing only knows where it was one picture ago.
+    float pace;
+    uint spare;
 
     // One of 64 pixels says what it sees, and another one every picture. After a cut or leap all of them do.
     uint *wishes_at(uint2 pixel)

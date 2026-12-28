@@ -51,5 +51,7 @@ Through look_through(Frame *frame, uint2 seen, uint2 pixel)
     Through it;
     it.light = float4((min(back, 100.0 / frame.exposure) * share / chance + surface.glow) * clear * frame.exposure, 1);
     it.left = float4(surface.color * (1 - share), 1);
+    float gone = (thing.flags >> LEAVES & 255) / 255.0;
+    if (gone > 0) { it.light.rgb *= 1 - gone; it.left.rgb = lerp(it.left.rgb, 1, gone); }
     return it;
 }

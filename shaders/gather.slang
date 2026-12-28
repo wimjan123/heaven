@@ -18,6 +18,7 @@ struct Push { Frame *frame; }
 // a step out of the picture tells the network so.
 float2 moved(Frame *frame, float3 at, float3 old)
 {
+    if (frame.pace > 1) old = at + (old - at) * frame.pace;
     float3 is = frame.now.see(at), was = frame.before.see(old);
     if (!(was.z > frame.before.near)) return 2.0 * frame.size;
     return clamp((was.xy - is.xy) * frame.size, -2.0 * float2(frame.size), 2.0 * float2(frame.size));
