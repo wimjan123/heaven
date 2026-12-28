@@ -26,6 +26,8 @@ const NEAR: f32 = 0.08;
 const AHEAD: f32 = 0.005;
 const FARTHER: f32 = 1.5;
 const GRAVITY: f32 = 9.81;
+/// Seconds of continuous low velocity with supporting contact required to count as settled.
+const SETTLE_HOLD: f32 = 0.15;
 
 /// Physical reason a prop is not falling under gravity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,6 +63,10 @@ impl Capsule {
     fn shape(&self) -> SharedShape {
         let (_, half) = self.pose_and_half();
         SharedShape::capsule_y(half, self.radius.max(0.002))
+    }
+
+    fn is_valid(&self) -> bool {
+        self.a.is_finite() && self.b.is_finite() && self.radius.is_finite() && self.radius > 0.0
     }
 }
 
@@ -113,6 +119,7 @@ pub struct SurfaceMeasure {
 /// Computes the pure ballistic initial velocity needed to reach `to` from `from` in `flight_time`
 /// seconds under standard gravity, failing if the launch speed exceeds `max_speed`.
 pub fn solve_toss(from: Vec3, to: Vec3, flight_time: f32, max_speed: f32) -> Result<Vec3> {
+    ensure!(from.is_finite() && to.is_finite(), "toss endpoints must be finite");
     ensure!(flight_time > 0.02 && flight_time.is_finite(), "flight_time must be positive");
     ensure!(max_speed > 0.0 && max_speed.is_finite(), "max_speed must be positive");
     let v = (to - from - Vec3::new(0.0, 0.0, -0.5 * GRAVITY * flight_time * flight_time)) / flight_time;
@@ -129,6 +136,12 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
     if specs.is_empty() {
         return Ok(WorldResult { fps, lays: Vec::new(), settled: Vec::new() });
     }
+    for (idx, spec) in specs.iter().enumerate() {
+        ensure!(
+            spec.from.at.is_finite() && spec.from.turn.is_finite() && spec.from.turn.length_squared() > 1e-6 && spec.speed.is_finite() && spec.spin.is_finite(),
+            "body {idx} has non-finite initial state"
+        );
+    }
 
     let mut about = IntegrationParameters {
         dt: LOOK / STEPS as f32,
@@ -144,11 +157,12 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
     let cut: Cut = Default::default();
     let mut cells = Cells::of(cut);
 
-    let handles: Vec<RigidBodyHandle> = specs
+    let handles: Vec<(RigidBodyHandle, ColliderHandle)> = specs
         .iter()
         .map(|spec| {
+            let from = Lay::new(spec.from.at, spec.from.turn.normalize());
             let rb = RigidBodyBuilder::dynamic()
-                .pose(pose(&spec.from))
+                .pose(pose(&from))
                 .linvel(vector(spec.speed))
                 .angvel(vector(spec.spin))
                 .angular_damping(spec.about.settles)
@@ -161,20 +175,25 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
                 .friction(spec.about.grip)
                 .restitution(spec.about.bounce)
                 .restitution_combine_rule(CoefficientCombineRule::Max);
-            colliders.insert_with_parent(col, handle, &mut bodies);
-            handle
+            let col_handle = colliders.insert_with_parent(col, handle, &mut bodies);
+            (handle, col_handle)
         })
         .collect();
 
     let mut obs_handles: Vec<(RigidBodyHandle, ColliderHandle)> = Vec::new();
-    let mut sync_obstacles = |t: f32,
-                              bodies: &mut RigidBodySet,
-                              colliders: &mut ColliderSet,
-                              islands: &mut IslandManager,
-                              joints: &mut ImpulseJointSet,
-                              limbs: &mut MultibodyJointSet,
-                              soft: &mut SoftBodySet| {
+    let init_obstacles = |t: f32,
+                          obs_handles: &mut Vec<(RigidBodyHandle, ColliderHandle)>,
+                          bodies: &mut RigidBodySet,
+                          colliders: &mut ColliderSet,
+                          islands: &mut IslandManager,
+                          joints: &mut ImpulseJointSet,
+                          limbs: &mut MultibodyJointSet,
+                          soft: &mut SoftBodySet|
+     -> Result<()> {
         let caps = obstacles_at(t);
+        for cap in &caps {
+            ensure!(cap.is_valid(), "obstacle '{}' has invalid capsule geometry", cap.name);
+        }
         if caps.len() != obs_handles.len() {
             for (rb, _) in obs_handles.drain(..) {
                 bodies.remove(rb, islands, colliders, joints, limbs, soft, true);
@@ -186,7 +205,7 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
                 obs_handles.push((rb, col));
             }
         } else {
-            for (cap, (rb, col)) in caps.iter().zip(&obs_handles) {
+            for (cap, (rb, col)) in caps.iter().zip(obs_handles.iter()) {
                 let (lay, _) = cap.pose_and_half();
                 if let Some(body) = bodies.get_mut(*rb) {
                     body.set_next_kinematic_position(pose(&lay));
@@ -196,23 +215,26 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
                 }
             }
         }
+        Ok(())
     };
+
+    // Place kinematic obstacles at t = 0 so the very first substep computes exact velocity to dt.
+    init_obstacles(0.0, &mut obs_handles, &mut bodies, &mut colliders, &mut islands, &mut joints, &mut limbs, &mut soft)?;
 
     let total_looks = (duration / LOOK).ceil() as usize;
     let total_frames = (duration * fps).ceil() as usize;
-    let mut history: Vec<Vec<Lay>> = specs.iter().map(|s| vec![s.from]).collect();
-    let mut now: Vec<Lay> = specs.iter().map(|s| s.from).collect();
+    let mut history: Vec<Vec<Lay>> = specs.iter().map(|s| vec![Lay::new(s.from.at, s.from.turn.normalize())]).collect();
+    let mut now: Vec<Lay> = specs.iter().map(|s| Lay::new(s.from.at, s.from.turn.normalize())).collect();
+    let mut calm_looks = vec![0usize; specs.len()];
 
     for look in 0..total_looks {
-        let t = look as f32 * LOOK;
-        sync_obstacles(t, &mut bodies, &mut colliders, &mut islands, &mut joints, &mut limbs, &mut soft);
-        for (spec, (own, handle)) in specs.iter().zip(now.iter().zip(&handles)) {
+        for (spec, (own, (handle, _))) in specs.iter().zip(now.iter().zip(&handles)) {
             let vel = bodies.get(*handle).map_or(Vec3::ZERO, |b| back(b.linvel())) * LOOK * 2.0;
             let (low, high) = spec.about.bounds(own);
             cells.want(solids, low.min(low + vel) - NEAR, high.max(high + vel) + NEAR, &mut colliders);
         }
         let mut fastest = 0.0_f32;
-        for (spec, (own, handle)) in specs.iter().zip(now.iter().zip(&handles)) {
+        for (spec, (own, (handle, _))) in specs.iter().zip(now.iter().zip(&handles)) {
             if let Some(body) = bodies.get(*handle) {
                 let speed = back(body.linvel()).length();
                 let spin = spec.about.swings(own.turn.inverse() * back(body.angvel()));
@@ -220,7 +242,11 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
             }
         }
         about.normalized_prediction_distance = (fastest * about.dt * FARTHER).max(AHEAD) / about.length_unit;
-        for _ in 0..STEPS {
+
+        let mut supported = vec![false; specs.len()];
+        for sub in 0..STEPS {
+            let next_t = ((look * STEPS + sub + 1) as f32) * about.dt;
+            init_obstacles(next_t, &mut obs_handles, &mut bodies, &mut colliders, &mut islands, &mut joints, &mut limbs, &mut soft)?;
             pipeline.step(
                 Vector::new(0.0, 0.0, -GRAVITY),
                 &about,
@@ -236,14 +262,30 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
                 &(),
                 &(),
             );
-        }
-        for (idx, handle) in handles.iter().enumerate() {
-            if let Some(body) = bodies.get(*handle) {
-                let next = lay(body.position());
-                ensure!(next.at.is_finite() && next.turn.is_finite(), "body {idx} diverged at {t:.3}s");
-                now[idx] = next;
-                history[idx].push(next);
+            ensure!(pipeline.quarantine().is_empty(), "simulation quarantined non-finite state at {:.3}s", next_t);
+            for (idx, (rb_handle, col_handle)) in handles.iter().enumerate() {
+                let body = bodies.get(*rb_handle).filter(|b| b.is_enabled());
+                ensure!(body.is_some(), "body {idx} was disabled at {:.3}s", next_t);
+                if narrow.contact_pairs_with(*col_handle).any(|p| p.has_any_active_contact()) {
+                    supported[idx] = true;
+                }
             }
+        }
+
+        for (idx, (handle, _)) in handles.iter().enumerate() {
+            let Some(body) = bodies.get(*handle) else { continue };
+            let next = lay(body.position());
+            let lin = back(body.linvel());
+            let ang = back(body.angvel());
+            ensure!(next.at.is_finite() && next.turn.is_finite() && lin.is_finite() && ang.is_finite(), "body {idx} diverged");
+            let motion = lin.length() + specs[idx].about.swings(next.turn.inverse() * ang);
+            if supported[idx] && motion < 0.03 {
+                calm_looks[idx] += 1;
+            } else {
+                calm_looks[idx] = 0;
+            }
+            now[idx] = next;
+            history[idx].push(next);
         }
     }
 
@@ -259,18 +301,8 @@ pub fn simulate(specs: &[BodySpec], solids: &Solids, duration: f32, fps: f32, ob
         }
     }
 
-    let settled = handles
-        .iter()
-        .zip(specs)
-        .enumerate()
-        .map(|(idx, (handle, spec))| {
-            bodies.get(*handle).is_some_and(|b| {
-                let speed = back(b.linvel()).length();
-                let spin = spec.about.swings(now[idx].turn.inverse() * back(b.angvel()));
-                speed + spin < 0.03
-            })
-        })
-        .collect();
+    let need_calm = ((SETTLE_HOLD / LOOK).ceil() as usize).min(total_looks.max(1));
+    let settled = calm_looks.into_iter().map(|c| c >= need_calm).collect();
 
     Ok(WorldResult { fps, lays, settled })
 }
@@ -294,18 +326,22 @@ pub fn check_stability(specs: &[BodySpec], solids: &Solids, obstacles: &[Capsule
     Ok(verdicts)
 }
 
-/// Checks whether a prop intersects any kinematic character capsule, returning the deepest overlap.
+/// Checks whether a prop intersects any kinematic character capsule, returning the deepest overlap
+/// with its world-space contact point.
 pub fn check_capsules(about: &About, prop_lay: &Lay, obstacles: &[Capsule]) -> Option<BodyHit> {
     let prop_pose = pose(&about.sits().within(prop_lay));
     let mut worst: Option<BodyHit> = None;
     for obs in obstacles {
+        if !obs.is_valid() {
+            continue;
+        }
         let (obs_lay, half) = obs.pose_and_half();
         let cap = ParryCapsule::new_y(half, obs.radius.max(0.002));
         if let Ok(Some(contact)) = query::contact(&prop_pose, about.shape.as_ref(), &pose(&obs_lay), &cap, 0.0) {
             let depth = -contact.dist;
             if depth > 0.0 && worst.as_ref().is_none_or(|w| depth > w.depth) {
-                let point = prop_lay.point(about.sits().point(back(contact.point1)));
-                worst = Some(BodyHit { obstacle: obs.name.clone(), depth, point });
+                // Parry already returns `contact.point1` in world space.
+                worst = Some(BodyHit { obstacle: obs.name.clone(), depth, point: back(contact.point1) });
             }
         }
     }
@@ -313,16 +349,19 @@ pub fn check_capsules(about: &About, prop_lay: &Lay, obstacles: &[Capsule]) -> O
 }
 
 /// Measures clearance (`gap`) and penetration (`penetration`) between a prop and 3D decor triangles
-/// within `margin` metres of its bounding box.
+/// within `margin` metres. Normals are oriented outward from the triangle toward the prop centre,
+/// so two-sided meshes behave consistently regardless of triangle winding.
 pub fn measure_decor(about: &About, prop_lay: &Lay, solids: &Solids, margin: f32) -> Option<SurfaceMeasure> {
+    let margin = margin.max(0.0);
     let (low, high) = about.bounds(prop_lay);
+    let prop_center = prop_lay.point(about.middle);
     let prop_pose = pose(&about.sits().within(prop_lay));
     let identity = pose(&Lay::new(Vec3::ZERO, Quat::IDENTITY));
-    let pad = Vec3::splat(margin.max(0.05));
+    let pad = Vec3::splat(margin + 0.02);
 
     let mut min_dist = f32::INFINITY;
     let mut max_pen = 0.0_f32;
-    let mut best_point = prop_lay.point(about.middle);
+    let mut best_point = prop_center;
     let mut best_normal = Vec3::Z;
     let mut pen_point = best_point;
     let mut pen_normal = Vec3::Z;
@@ -330,20 +369,24 @@ pub fn measure_decor(about: &About, prop_lay: &Lay, solids: &Solids, margin: f32
 
     solids.triangles(low - pad, high + pad, |[a, b, c]| {
         let tri = ParryTriangle::new(vector(a), vector(b), vector(c));
-        if let Ok(Some(contact)) = query::contact(&prop_pose, about.shape.as_ref(), &identity, &tri, margin.max(0.05)) {
+        if let Ok(Some(contact)) = query::contact(&prop_pose, about.shape.as_ref(), &identity, &tri, margin) {
             found = true;
-            let tri_normal = (b - a).cross(c - a).normalize_or(Vec3::Z);
+            let hit_pt = back(contact.point2);
+            let mut tri_normal = (b - a).cross(c - a).normalize_or(Vec3::Z);
+            if tri_normal.dot(prop_center - hit_pt) < 0.0 {
+                tri_normal = -tri_normal;
+            }
             if contact.dist < 0.0 {
                 let depth = -contact.dist;
                 if depth > max_pen {
                     max_pen = depth;
-                    pen_point = back(contact.point2);
+                    pen_point = hit_pt;
                     pen_normal = tri_normal;
                 }
                 min_dist = 0.0;
             } else if contact.dist < min_dist {
                 min_dist = contact.dist;
-                best_point = back(contact.point2);
+                best_point = hit_pt;
                 best_normal = tri_normal;
             }
         }

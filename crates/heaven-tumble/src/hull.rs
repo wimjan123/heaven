@@ -171,6 +171,16 @@ impl About {
     /// Builds a rigid body from explicit hulls, weight, `[grip, bounce, settles]` and optional centre of mass.
     pub fn from_hulls(solids: &[(&Hull, Lay)], weight: f32, feel: [f32; 3], heart: Option<Vec3>) -> Result<Self> {
         ensure!(weight > 0.0 && weight.is_finite(), "weight must be positive");
+        ensure!(
+            feel.iter().all(|v| v.is_finite()) && feel[0] >= 0.0 && (0.0..=1.0).contains(&feel[1]) && feel[2] >= 0.0,
+            "feel [grip, bounce, settles] out of range: {feel:?}"
+        );
+        if let Some(h) = heart {
+            ensure!(h.is_finite(), "centre of mass must be finite");
+        }
+        for (_, lay) in solids {
+            ensure!(lay.at.is_finite() && lay.turn.is_finite() && lay.turn.length_squared() > 1e-6, "hull transform must be finite");
+        }
         let built = Self::together(solids, weight, feel, Vec3::ZERO)?;
         let heart = heart.unwrap_or(built.middle);
         Ok(Self { heart, ..built })
@@ -179,6 +189,13 @@ impl About {
     /// Derives a rigid body automatically from raw mesh vertices, falling back to a box when the mesh is flat.
     pub fn from_points(points: &[Vec3], weight: f32, feel: [f32; 3], heart: Option<Vec3>) -> Result<Self> {
         ensure!(weight > 0.0 && weight.is_finite(), "weight must be positive");
+        ensure!(
+            feel.iter().all(|v| v.is_finite()) && feel[0] >= 0.0 && (0.0..=1.0).contains(&feel[1]) && feel[2] >= 0.0,
+            "feel [grip, bounce, settles] out of range: {feel:?}"
+        );
+        if let Some(h) = heart {
+            ensure!(h.is_finite(), "centre of mass must be finite");
+        }
         let valid: Vec<Vec3> = points.iter().copied().filter(|it| it.is_finite()).collect();
         ensure!(!valid.is_empty(), "mesh needs finite vertices");
         let (low, high) = valid.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), it| (lo.min(*it), hi.max(*it)));

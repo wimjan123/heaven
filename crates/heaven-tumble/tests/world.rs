@@ -93,7 +93,7 @@ fn stability_passes_flat_box_and_rejects_upright_rod_on_hard_floor() {
 }
 
 #[test]
-fn soft_ground_planting_rejects_shallow_packed_snow_and_accepts_deep_powder() {
+fn soft_ground_planting_checks_depth_axis_length_and_overturning() {
     let rod = rod_about();
     let pen = Penetrator { tip: Vec3::ZERO, axis: Vec3::Z, radius: 0.008, length: 0.25, extra_bite: 0.0 };
     let packed = SoftGround::of("packed_snow", 0.02, 0.035);
@@ -111,7 +111,11 @@ fn soft_ground_planting_rejects_shallow_packed_snow_and_accepts_deep_powder() {
     let stable = check_plant(&rod, &Lay::new(vec3(0.0, 0.0, -0.13), Quat::IDENTITY), &[pen], 0.0, Vec3::Z, &powder);
     assert!(stable.is_stable(), "{stable:?}");
 
-    // 11 cm deep in 16 cm powder snow tilted 45 deg -> TipsOver.
+    // 13 cm vertical depth tilted 60 deg needs 26 cm of shaft > 25 cm penetrator length -> TooDeep.
+    let over_axis = check_plant(&rod, &Lay::new(vec3(0.0, 0.0, -0.13), Quat::from_rotation_x(60.0_f32.to_radians())), &[pen], 0.0, Vec3::Z, &powder);
+    assert!(matches!(over_axis, heaven_tumble::PlantVerdict::Unstable { reason: PlantFault::TooDeep, .. }), "{over_axis:?}");
+
+    // Heavy rod tilted 45 deg at 11 cm depth -> TipsOver.
     let heavy_rod = About::from_hulls(
         &[(&Hull::Round(0.008, 0.543), Lay::new(vec3(0.0, 0.0, 0.543), Quat::IDENTITY))],
         1.4,
@@ -132,34 +136,43 @@ fn penetrators_allow_narrow_blades_below_resting_runner() {
 }
 
 #[test]
-fn kinematic_capsule_detects_body_penetration_and_blocks_falling_prop() {
+fn kinematic_capsule_reports_world_point_and_moving_capsule_pushes_prop() {
     let solids = room_with_table();
-    let plank = crate_about(vec3(0.04, 0.8, 0.01), 1.8, Material::Wood);
-    let thigh = Capsule { name: "left thigh".into(), a: vec3(0.0, 0.0, 0.45), b: vec3(0.0, 0.0, 0.90), radius: 0.09 };
+    // Translated and rotated prop so double-transforming the contact point would fail immediately.
+    let plank =
+        About::from_hulls(&[(&Hull::Box(vec3(0.04, 0.5, 0.02)), Lay::new(vec3(0.0, 0.2, 0.0), Quat::IDENTITY))], 1.8, Material::Wood.feel(), None).unwrap();
+    let thigh = Capsule { name: "left thigh".into(), a: vec3(3.0, 2.0, 0.45), b: vec3(3.0, 2.0, 0.90), radius: 0.09 };
+    let prop_lay = Lay::new(vec3(3.05, 1.8, 0.65), Quat::from_rotation_z(0.2));
 
-    // Plank passing straight through the thigh capsule.
-    let hit = check_capsules(&plank, &Lay::new(vec3(0.04, 0.0, 0.65), Quat::IDENTITY), std::slice::from_ref(&thigh)).unwrap();
-    assert!(hit.depth > 0.05 && hit.obstacle == "left thigh", "{hit:?}");
+    let hit = check_capsules(&plank, &prop_lay, std::slice::from_ref(&thigh)).unwrap();
+    assert!(hit.depth > 0.04 && hit.obstacle == "left thigh", "{hit:?}");
+    assert!(hit.point.distance(vec3(3.0, 2.0, 0.65)) < 0.25, "contact point must be in world space, got {:?}", hit.point);
 
-    // Plank clear of the thigh.
-    assert!(check_capsules(&plank, &Lay::new(vec3(0.25, 0.0, 0.65), Quat::IDENTITY), std::slice::from_ref(&thigh)).is_none());
+    // Zero-length capsule (sphere) works cleanly too.
+    let ball_cap = Capsule { name: "knee".into(), a: vec3(3.0, 2.0, 0.65), b: vec3(3.0, 2.0, 0.65), radius: 0.08 };
+    assert!(check_capsules(&plank, &prop_lay, std::slice::from_ref(&ball_cap)).is_some());
 
-    // Falling crate bounces off a static body capsule instead of passing through it.
-    let blocker = Capsule { name: "arm".into(), a: vec3(-0.3, 0.0, 0.5), b: vec3(0.3, 0.0, 0.5), radius: 0.08 };
-    let falling = BodySpec {
+    // Clear of the thigh.
+    assert!(check_capsules(&plank, &Lay::new(vec3(3.4, 1.8, 0.65), Quat::IDENTITY), std::slice::from_ref(&thigh)).is_none());
+
+    // Moving kinematic capsule sweeps horizontally into a resting crate and pushes it sideways.
+    let crate_spec = BodySpec {
         about: crate_about(vec3(0.08, 0.08, 0.08), 0.5, Material::Plastic),
-        from: Lay::new(vec3(0.0, 0.0, 0.95), Quat::IDENTITY),
+        from: Lay::new(vec3(1.5, 0.0, 0.081), Quat::IDENTITY),
         speed: Vec3::ZERO,
         spin: Vec3::ZERO,
     };
-    let res = simulate(&[falling], &solids, 0.45, 60.0, &|_| vec![blocker.clone()]).unwrap();
-    // At t ~ 0.25s it hits the capsule around z = 0.5 + 0.08 + 0.08 = 0.66 instead of falling straight to 0.5.
-    let min_z = res.lays[0].iter().map(|it| it.at.z).fold(f32::INFINITY, f32::min);
-    assert!(min_z > 0.60, "crate passed through capsule: min_z={min_z}");
+    let res = simulate(&[crate_spec], &solids, 0.4, 60.0, &|t| {
+        let x = 1.2 + 1.2 * t;
+        vec![Capsule { name: "moving_shin".into(), a: vec3(x, -0.2, 0.08), b: vec3(x, 0.2, 0.08), radius: 0.06 }]
+    })
+    .unwrap();
+    let end_x = res.lays[0].last().unwrap().at.x;
+    assert!(end_x > 1.65, "moving capsule should push crate along +X, ended at {end_x}");
 }
 
 #[test]
-fn ballistic_toss_reaches_target_under_pure_gravity_and_rejects_superhuman_speed() {
+fn ballistic_toss_reaches_target_and_midair_apex_is_not_settled() {
     let from = vec3(0.2, -0.5, 1.25);
     let to = vec3(1.1, 0.2, 1.15);
     let flight = 0.48;
@@ -170,14 +183,26 @@ fn ballistic_toss_reaches_target_under_pure_gravity_and_rejects_superhuman_speed
     let res = simulate(&[spec], &solids, flight, 60.0, &|_| Vec::new()).unwrap();
     let end = res.lays[0].last().unwrap().at;
     assert!(end.distance(to) < 0.03, "expected {to:?}, got {end:?}");
+    assert!(!res.settled[0], "a body in mid-air must never report settled");
+
+    // Vertical throw stopped exactly at apex (v_z ~ 0) must still report settled == false.
+    let apex = BodySpec {
+        about: crate_about(vec3(0.05, 0.05, 0.05), 0.3, Material::Plastic),
+        from: Lay::new(vec3(2.0, 0.0, 1.0), Quat::IDENTITY),
+        speed: vec3(0.0, 0.0, 9.81 * 0.25),
+        spin: Vec3::ZERO,
+    };
+    let apex_res = simulate(&[apex], &solids, 0.25, 60.0, &|_| Vec::new()).unwrap();
+    assert!(!apex_res.settled[0], "apex in mid-air must not count as settled");
 
     // Reject impossible throw speed.
     assert!(solve_toss(vec3(0.0, 0.0, 1.0), vec3(40.0, 0.0, 1.0), 0.5, 18.0).is_err());
 }
 
 #[test]
-fn measure_decor_and_from_points_report_floating_and_penetration() {
-    let solids = room_with_table();
+fn measure_decor_respects_margin_and_winding_and_invalid_inputs_error() {
+    // Reversed winding (normal pointing -Z) still yields +Z outward normal toward the prop above.
+    let reversed = Solids::from_triangles(quad(vec3(-2.0, 2.0, 0.8), vec3(2.0, 2.0, 0.8), vec3(2.0, -2.0, 0.8), vec3(-2.0, -2.0, 0.8)));
     let pts = [
         vec3(-0.1, -0.1, -0.05),
         vec3(0.1, -0.1, -0.05),
@@ -190,9 +215,26 @@ fn measure_decor_and_from_points_report_floating_and_penetration() {
     ];
     let about = About::from_points(&pts, 1.0, Material::Metal.feel(), None).unwrap();
 
-    let floating = measure_decor(&about, &Lay::new(vec3(0.0, 0.0, 0.88), Quat::IDENTITY), &solids, 0.15).unwrap();
-    assert!((floating.gap - 0.03).abs() < 0.004 && floating.penetration == 0.0, "{floating:?}");
+    // Exact margin is respected: gap 0.03 is outside 0.015 margin -> None, inside 0.05 margin -> Some.
+    let lay_float = Lay::new(vec3(0.0, 0.0, 0.88), Quat::IDENTITY);
+    assert!(measure_decor(&about, &lay_float, &reversed, 0.015).is_none());
+    let floating = measure_decor(&about, &lay_float, &reversed, 0.05).unwrap();
+    assert!((floating.gap - 0.03).abs() < 0.004 && floating.normal.z > 0.9, "{floating:?}");
 
-    let sunken = measure_decor(&about, &Lay::new(vec3(0.0, 0.0, 0.82), Quat::IDENTITY), &solids, 0.15).unwrap();
-    assert!(sunken.penetration > 0.025 && sunken.gap == 0.0, "{sunken:?}");
+    let sunken = measure_decor(&about, &Lay::new(vec3(0.0, 0.0, 0.82), Quat::IDENTITY), &reversed, 0.05).unwrap();
+    assert!(sunken.penetration > 0.025 && sunken.gap == 0.0 && sunken.normal.z > 0.9, "{sunken:?}");
+
+    // Empty solids and invalid inputs fail cleanly.
+    let empty = Solids::from_triangles(std::iter::empty());
+    assert!(empty.is_empty() && measure_decor(&about, &lay_float, &empty, 0.2).is_none());
+    assert!(About::from_points(&pts, 1.0, [0.5, 1.5, 1.0], None).is_err());
+    let bad_spec = BodySpec { about: about.clone(), from: Lay::new(vec3(f32::NAN, 0.0, 0.0), Quat::IDENTITY), speed: Vec3::ZERO, spin: Vec3::ZERO };
+    assert!(simulate(&[bad_spec], &reversed, 0.2, 30.0, &|_| Vec::new()).is_err());
+
+    // Deterministic repeatability with offset centre of mass.
+    let offset = About::from_hulls(&[(&Hull::Box(vec3(0.1, 0.1, 0.1)), Lay::default())], 2.0, Material::Wood.feel(), Some(vec3(0.06, 0.0, 0.0))).unwrap();
+    let spec = BodySpec { about: offset, from: Lay::new(vec3(0.0, 0.0, 1.2), Quat::from_rotation_y(0.2)), speed: Vec3::ZERO, spin: Vec3::ZERO };
+    let a = simulate(std::slice::from_ref(&spec), &reversed, 0.6, 30.0, &|_| Vec::new()).unwrap();
+    let b = simulate(std::slice::from_ref(&spec), &reversed, 0.6, 30.0, &|_| Vec::new()).unwrap();
+    assert_eq!(a.lays, b.lays);
 }
