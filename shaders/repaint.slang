@@ -21,17 +21,22 @@ void correct(uint3 id : SV_DispatchThreadID)
         if (any(id.xy >= frame.size)) return;
         float mark = textures[push.diffuse][id.xy].a;
         if (mark > 2 || (mark >= 0 && mark <= 1.001)) return;
-        // Only where all neighbours changed as well. An edge keeps its real motion, so neither it nor an untouched object in front
-        // is rebuilt from one jittered sample. The pass after the network takes care of edges.
-        bool inside = true;
+        // Keep real motion beside an untouched foreground object (closer depth) so the network does not scratch or step
+        // foreground silhouettes, while still resetting repainted surfaces that sit in front of an untouched background.
+        float my_far = textures[frame.far][id.xy].x;
+        bool behind_untouched = false;
         for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++)
         {
             int2 near = clamp(int2(id.xy) + int2(x, y), 0, int2(frame.size) - 1);
-            if (textures[push.diffuse][near].a <= 1) inside = false;
+            if (textures[push.diffuse][near].a <= 1)
+            {
+                float near_far = textures[frame.far][near].x;
+                if (near_far > 0 && (my_far == 0 || near_far < my_far * 0.995)) behind_untouched = true;
+            }
         }
-        // As in gather.moved, an off-screen previous position means there is no history here. A small step of a fade does this on
+        // As in gather.moved, an off-screen previous position means there is no history here. A small step of a fade resets on
         // alternating halves, so the colour follows without a full reset every picture.
-        if (mark < 0 || (inside && (mark > 1.1 || ((id.x + id.y + frame.number) & 1) == 0)))
+        if (mark < 0 || (!behind_untouched && (mark > 1.1 || ((id.x + id.y + frame.number) & 1) == 0)))
             images[frame.motion_out][id.xy] = float4(2.0 * float2(frame.size), 0, 0);
         return;
     }
@@ -61,20 +66,22 @@ void correct(uint3 id : SV_DispatchThreadID)
         high = max(high, c);
     }
     if (peak == 0 || (center >= 0 && center <= 1 && peak < 0.1)) return;
+    float4 clean = images[push.out][id.xy];
+    // Where the samples agree on one hue, the old colour is what lies outside their range. Between two hues that range
+    // says nothing, and brightness only clamps at edges where the samples agree on it.
+    if (all(high.yz - low.yz <= 0.04))
+    {
+        float3 sides = to_sides(clean.rgb);
+        sides.yz = clamp(sides.yz, low.yz - 0.001, high.yz + 0.001);
+        if (!(center > 1 && count >= 13) && all(high - low <= 0.04)) sides.x = clamp(sides.x, low.x - 0.001, high.x + 0.001);
+        clean.rgb = max(0, from_sides(sides));
+    }
     // Inside a changed surface the network can stay a little below the new colour for a few pictures. Lift it towards the
     // samples, never down, so noise cannot darken it.
     if (center > 1 && count >= 13)
     {
-        float4 clean = images[push.out][id.xy];
         mean /= count;
-        images[push.out][id.xy] = float4(clean.rgb * clamp(luminance(mean) / max(luminance(clean.rgb), 0.001), 1.0, 1.10), clean.a);
-        return;
+        clean.rgb *= clamp(luminance(mean) / max(luminance(clean.rgb), 0.001), 1.0, 1.10);
     }
-    // Along an edge of one hue, the old colour is what lies outside the colours of the samples now. Between two hues that range
-    // says nothing, and brightness only counts where the samples agree on it.
-    if (any(high.yz - low.yz > 0.04)) return;
-    float4 clean = images[push.out][id.xy];
-    float3 corrected = clamp(to_sides(clean.rgb), low - 0.001, high + 0.001);
-    if (any(high - low > 0.04)) corrected.x = to_sides(clean.rgb).x;
-    images[push.out][id.xy] = float4(max(0, from_sides(corrected)), clean.a);
+    images[push.out][id.xy] = clean;
 }

@@ -83,7 +83,7 @@ void grow(uint3 id : SV_DispatchThreadID)
         float3 color = to_sides(press(max(textures[push.lit][pixel].rgb, 0)));
         float2 gap = (float2(middle + int2(x, y)) + 0.5 + shake - at) * scale;
         float weight = exp(-dot(gap, gap) * narrow);
-        if (frame.changed != 0)
+        if (frame.changed != nullptr)
         {
             float mark = textures[push.diffuse][pixel].a;
             if (mark > 1 || mark < 0)

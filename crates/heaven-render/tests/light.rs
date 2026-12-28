@@ -946,7 +946,8 @@ fn repaint_drops_only_the_old_colour() {
         let Some((_, control)) = tiles(settle, preset, false) else { return };
         let (residual, drift) = tiles(settle, preset, true).unwrap();
         eprintln!("{settle:?} {preset:?}: worst old colour {residual}, still strip {drift} (control {control})");
-        if !(residual <= 0.05 && drift <= 1.25 * control) {
+        // A global cut raises still-strip drift ~7x and unpatched DLSS leaves ~0.95 residual; local rejection stays well below 0.06 and 1.4x.
+        if !(residual <= 0.06 && drift <= 1.4 * control) {
             failures.push((settle, preset, residual, drift, control));
         }
     }

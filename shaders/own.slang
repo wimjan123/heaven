@@ -323,7 +323,7 @@ void follow(uint3 id : SV_DispatchThreadID)
     Guide now = { surface.normal, max(far, 0), surface.rough, surface.model, owner_of(frame, numbers[frame.visible][pixel].xy) };
     written_numbers[own.guide_out][pixel] = uint4(now.pack(), 0, 0);
     // A repaint keeps demodulated illumination. A ray that actually picked up different light does not.
-    bool fresh = (frame.flags & (FRESH | LEAPS)) != 0 || (frame.changed != 0 && textures[own.diffuse][pixel].a < 0);
+    bool fresh = (frame.flags & (FRESH | LEAPS)) != 0 || (frame.changed != nullptr && textures[own.diffuse][pixel].a < 0);
     if (far <= 0)
     {
         images[own.matte_out][pixel] = 0;
