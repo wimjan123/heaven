@@ -22,6 +22,7 @@ use crate::{
     before::{at_lips, brought, follows},
     body::Body,
     climate::{self, Leg, Reel, Sorts},
+    companion::{Frees, Reaction, Reacts},
     cushions::Cushions,
     ground::Ground,
     location::Location,
@@ -35,6 +36,9 @@ use crate::{
 
 /// How wide a player who walks sees, in radians.
 const PLAYER: f32 = 74.0 * std::f32::consts::PI / 180.0;
+
+/// A foot that is faster than this on the strip is in the air. Metres a second.
+const LIFTS: f32 = 0.9;
 
 /// A thing that a scene moves.
 struct Prop {
@@ -184,6 +188,11 @@ pub struct Stage {
     /// Whoever a vehicle carries, and where it has her hips, hands and feet. What she holds goes with her. When she is the one whose eyes the
     /// camera is, she has a body here as well, without a head.
     pub mounts: Vec<(String, Mount)>,
+    /// How somebody who leads the player heeds him, on top of her strip.
+    pub reacts: Option<Reacts>,
+    reaction: Reaction,
+    /// The second of the strip in which she did so last.
+    reacted: f64,
     /// What is in his hands. Then he has a body here as well, without a head.
     pub carry: Option<Carry>,
     /// Somebody watches the one whose eyes the camera is from outside, so there she has a head.
@@ -233,6 +242,7 @@ impl Stage {
         self.doors.clear();
         self.moves.clear();
         self.mounts.clear();
+        (self.reacts, self.reaction) = (None, Reaction::default());
         self.carry = None;
         self.whole = false;
         self.lens = None;
@@ -403,6 +413,9 @@ impl Stage {
             doors: Vec::new(),
             moves: Vec::new(),
             mounts: Vec::new(),
+            reacts: None,
+            reaction: Reaction::default(),
+            reacted: 0.0,
             carry: None,
             whole: false,
             lens: None,
@@ -468,6 +481,7 @@ impl Stage {
         self.mount();
         self.carries();
         self.rest();
+        self.react(second, passed);
         let way = self.played.clone().unwrap_or_else(|| self.plan.beat_at(second).map(|beat| self.plan.way(beat)).unwrap_or_default());
         let climate = self.climate(&way, second);
         self.climate = (!self.reel.is_empty()).then(|| climate.clone());
@@ -815,6 +829,44 @@ impl Stage {
             let lies = (shown(&self.moment.things, it) && !trod[it]).then_some(self.moment.things[it].place).and_then(|place| snow.lay(names[it], place));
             self.moment.things[it].place = lies.unwrap_or(self.moment.things[it].place);
         }
+    }
+
+    /// Lets whoever leads the player heed him. Nothing of her changes when the game asks for nothing.
+    fn react(&mut self, second: f64, passed: Option<f32>) {
+        let went = (second - std::mem::replace(&mut self.reacted, second)).clamp(0.0, 0.25) as f32;
+        let same = self.reacts.as_ref().is_none_or(|it| it.who == self.reaction.who);
+        if passed.is_none() || !same {
+            self.reaction = Reaction::of(self.reacts.as_ref().map(|it| it.who.clone()).unwrap_or_default());
+        }
+        if self.reacts.is_none() && self.reaction.is_over() {
+            return;
+        }
+        let asks = self.reacts.clone().unwrap_or_default();
+        let Some((index, about)) = self.plan.cast().enumerate().find(|(_, it)| it.name == self.reaction.who && !it.viewer) else { return };
+        // Whoever something carries is where that has her.
+        let rides = self.moves.iter().any(|it| it.0 == about.name) || self.mounts.iter().any(|it| it.0 == about.name);
+        let person = &mut self.moment.people[index];
+        if rides || !person.present || person.body.is_empty() {
+            return;
+        }
+        self.built.resize_with(self.plan.cast().len(), || None);
+        build(&mut self.built[index], about, &self.people);
+        let Some(built) = &self.built[index] else { return };
+        let holds = |by: &Option<String>| by.as_ref() == Some(&about.name);
+        let carries = self.moment.things.iter().zip(&self.holds).any(|(it, by)| it.visible && holds(by)) || self.shines.iter().any(|it| holds(&it.0));
+        let frame = second * self.plan.fps();
+        let feet = [frame - 0.5, frame + 0.5].map(|it| self.plan.ankles(index, it.clamp(0.0, f64::from(self.plan.frames()))));
+        let lifts = match feet {
+            [Some(from), Some(to)] => [0, 1].map(|side| from[side].distance(to[side]) * self.plan.fps() as f32 > LIFTS),
+            _ => [false; 2],
+        };
+        let frees = Frees { shoulders: !carries && person.busy == [0.0; 2], lifts, went };
+        let before = built.pose(&person.body);
+        let (mut pose, mut posed) = (before.clone(), built.human.place(&before));
+        let by = self.reaction.lay(&built.human, &mut pose, &mut posed, &asks, &frees, passed.unwrap_or(0.0));
+        built.put(&pose, &before, &mut person.body);
+        self.moment.things.iter_mut().zip(&self.holds).filter(|it| holds(it.1)).for_each(|(it, _)| it.place.at += by);
+        self.moment.lamps.iter_mut().zip(&self.shines).filter(|it| holds(&it.1.0)).for_each(|(it, _)| it.place.at += by);
     }
 
     /// The light at a second of the strip, after the beats that somebody came through.

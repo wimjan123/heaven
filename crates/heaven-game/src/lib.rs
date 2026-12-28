@@ -5,6 +5,7 @@ pub mod about;
 pub mod answers;
 pub mod captions;
 pub mod clock;
+pub mod companion;
 pub mod facts;
 pub mod game;
 mod glance;
@@ -33,6 +34,7 @@ pub mod way;
 mod yarn;
 
 pub use about::About;
+pub use companion::Companion;
 pub use game::{Game, Key, Wish};
 pub use handles::Handles;
 pub use play::{Event, Play, Rules, Stretch, Trail, What};
