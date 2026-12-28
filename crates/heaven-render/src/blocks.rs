@@ -271,6 +271,7 @@ fn span(cut: &Cut) -> (u32, u32) {
 }
 
 /// How the eye sees a thing: where it is in the space of the thing, and how much larger the thing is than it was made.
+#[derive(Clone, Copy)]
 pub(crate) struct Eye {
     pub at: Vec3,
     /// Radians that a pixel is wide.
@@ -770,16 +771,15 @@ impl Blocks {
         &self,
         mesh: usize,
         place: &Affine3A,
-        eye: &Eye,
         like: &shared::Thing,
         materials: &[MaterialId],
         under: &[u32],
         kind: impl Fn(MaterialId) -> u32,
-        mut each: impl FnMut(shared::Thing, Vec<shared::Part>, [u64; 2], (Vec3, Vec3), (u32, f32)),
+        mut each: impl FnMut(shared::Thing, Vec<shared::Part>, [u64; 2], (Vec3, Vec3), &dyn Fn(&Eye) -> (u32, f32)),
     ) {
         let mesh = &self.meshes[mesh];
         let scale = stretch(place);
-        let at = place.inverse().transform_point3(eye.at);
+        let inverse = place.inverse();
         for (index, (block, standing)) in mesh.about.blocks.iter().zip(&mesh.standing).enumerate() {
             let (Some(shape), Some(rays)) = (&standing.shape, &standing.rays) else { continue };
             let cut = &block.cuts[rays.cut];
@@ -794,25 +794,24 @@ impl Blocks {
                 .map(|(part, row)| {
                     let id = materials[*part as usize];
                     it.flags |= kind(id);
-                    shared::Part { first: row[0] - first, material: id.0, rays: 0 }
+                    shared::Part { first: row[0] - first, material: id.0, rays: 0, previous: 0 }
                 })
                 .collect();
             let (min, max) = (Vec3::from(block.min), Vec3::from(block.max));
-            let far = at.distance(at.clamp(min, max));
-            let mut least = far * eye.pixel * self.coarse * PIXELS;
+            let mut finer = 1.0;
             if let Some(beds) = under.get(index).filter(|it| **it != 0) {
                 it.flags |= shared::UNDER | shared::HOLES;
                 it.beds = *beds;
-                least *= UNDER;
+                finer = UNDER;
             }
-            let level = level_at(block, least).max(standing.level);
-            each(
-                it,
-                parts,
-                [rays.accel.address, rays.panes.as_ref().map_or(0, |it| it.address)],
-                (min, max),
-                (block.levels[level].rows.clusters, block.levels[level].error),
-            );
+            // The clusters that an eye sees, and by how much they may be off.
+            let clusters = |eye: &Eye| {
+                let at = inverse.transform_point3(eye.at);
+                let far = at.distance(at.clamp(min, max));
+                let level = level_at(block, far * eye.pixel * self.coarse * PIXELS * finer).max(standing.level);
+                (block.levels[level].rows.clusters, block.levels[level].error)
+            };
+            each(it, parts, [rays.accel.address, rays.panes.as_ref().map_or(0, |it| it.address)], (min, max), &clusters);
         }
     }
 

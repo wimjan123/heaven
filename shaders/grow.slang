@@ -15,6 +15,8 @@ struct Push
     float2 size;
     // How many pictures long each small pixel was there: the last two numbers, as a share of `LONGEST`.
     uint quick;
+    // Its alpha says where a material changed, see repaint.slang.
+    uint diffuse;
 }
 [[vk::push_constant]] Push push;
 
@@ -70,6 +72,7 @@ void grow(uint3 id : SV_DispatchThreadID)
     for (int i = 0; i < 9; i++) hair = max(hair, textures[frame.far][clamp(middle + int2(i % 3, i / 3) - 1, 0, int2(small) - 1)].g);
     // Something new has no other pictures to smooth it, so its neighbours do.
     float seen = known_for(clamp(middle, 0, int2(small) - 1));
+    float change = 0, coverage = 0;
     float narrow = lerp(0.7, lerp(2.6, HAIR_NARROW, hair), saturate((seen - 1.0) / 6.0));
     float3 sum = 0, one = 0, two = 0, low = 1e9, high = -1e9;
     float filled = 0, count = 0, closest = 1e9;
@@ -80,6 +83,15 @@ void grow(uint3 id : SV_DispatchThreadID)
         float3 color = to_sides(press(max(textures[push.lit][pixel].rgb, 0)));
         float2 gap = (float2(middle + int2(x, y)) + 0.5 + shake - at) * scale;
         float weight = exp(-dot(gap, gap) * narrow);
+        if (frame.changed != nullptr)
+        {
+            float mark = textures[push.diffuse][pixel].a;
+            if (mark > 1 || mark < 0)
+            {
+                change = max(change, mark < 0 ? 1 : mark - 1);
+                coverage += weight;
+            }
+        }
         sum += color * weight;
         filled += weight;
         float shape = (x == 0 ? 1.0 : 0.6) * (y == 0 ? 1.0 : 0.6);
@@ -98,8 +110,16 @@ void grow(uint3 id : SV_DispatchThreadID)
     float4 kept = 0;
     if ((frame.flags & (FRESH | LEAPS)) == 0 && all(was > 0) && all(was < 1)) kept = between(push.old, was * push.size, push.size);
     float known = max(kept.a, 0) * MOST;
+
+    // With a fixed shot the jitter can hide a thin edge for a picture. Keep those samples.
+    bool stationary = (frame.flags & STATIONARY) != 0 && length(motion * push.size) < 0.01;
     float3 old = to_sides(max(kept.rgb, 0));
-    if (known > 0)
+    if (coverage > 0 && (change >= 0.1 || coverage > 0.5 * filled))
+    {
+        old = clamp(old, low, high);
+        known = min(known, textures[push.diffuse][front].a == 1 && high.x - low.x > 0.04 ? 2.0 : 0.25);
+    }
+    if (known > 0 && !stationary)
     {
         one /= count;
         two = sqrt(max(two / count - one * one, 0));
@@ -121,10 +141,10 @@ void grow(uint3 id : SV_DispatchThreadID)
     }
     // Where something just moved away, the kept picture shows what stood in front. Without this it leaves ripples.
     int2 nearest = clamp(middle, 0, int2(small) - 1);
-    if (textures[frame.far][nearest].g == 0) known = min(known, max((known_for(nearest) - 1.0) * 0.5, hair * 8.0));
+    if (!stationary && textures[frame.far][nearest].g == 0) known = min(known, max((known_for(nearest) - 1.0) * 0.5, hair * 8.0));
     float weight = saturate(filled);
     float3 color = known > 0 ? lerp(old, fresh, weight / (known + weight)) : fresh;
-    images[push.out][id.xy] = float4(max(from_sides(color), 0), min(known + weight, MOST) / MOST);
+    images[push.out][id.xy] = float4(max(from_sides(color), 0), min(known + weight, stationary ? 128.0 : MOST) / MOST);
 }
 
 [shader("compute")]

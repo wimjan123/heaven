@@ -119,7 +119,7 @@ struct Grow {
     motion: u32,
     size: [f32; 2],
     quick: u32,
-    spare: u32,
+    diffuse: u32,
 }
 
 const STEPS: [i32; 5] = [1, 2, 4, 8, 16];
@@ -293,7 +293,7 @@ impl Own {
             motion: p.motion.sampled,
             size: large_size.map(|it| it as f32),
             quick: small.kept[self.turn].quick.sampled,
-            spare: 0,
+            diffuse: p.diffuse.sampled,
         };
         cmd.pixels(&self.passes.grow, &grow, large_size[0], large_size[1]);
         cmd.after();

@@ -216,6 +216,8 @@ void shade(uint3 id : SV_DispatchThreadID)
             }
         }
     }
+    // Negative alpha distinguishes a changed bounce from a change of the visible paint.
+    if (changed_light) images[frame.diffuse_out][pixel].a = -images[frame.diffuse_out][pixel].a;
     float3 before = images[frame.color_out][pixel].rgb;
     float left;
     float3 air = hang(frame, (Haze *)frame.hazes, frame.haze_count, frame.now.eye, -view, length(ray) * far, dice, left);

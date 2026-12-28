@@ -11,6 +11,7 @@ card = { max-threads = 4 }
 filter = """
 (package(heaven-gpu) | package(heaven-render)) & kind(test)
 | package(heaven-render) & test(=own::tests::no_light_is_too_bright_to_remember)
+| package(heaven-render) & test(=tests::only_materials_that_changed_go_to_the_card_again)
 | package(heaven-asset) & binary(raw)
 """
 test-group = "card"

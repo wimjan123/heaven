@@ -23,7 +23,8 @@ struct HeavenEval {
 struct HeavenDlss {
     VkDevice device;
     NVSDK_NGX_Parameter* parameters;
-    NVSDK_NGX_Handle* feature;
+    // One history for each of two cameras.
+    NVSDK_NGX_Handle* features[2];
 };
 
 static NVSDK_NGX_Resource_VK resource(const HeavenPicture& p) {
@@ -52,11 +53,15 @@ HeavenDlss* heaven_dlss_open(VkInstance instance, VkPhysicalDevice physical, VkD
         NVSDK_NGX_VULKAN_Shutdown1(device);
         return nullptr;
     }
-    return new HeavenDlss{device, parameters, nullptr};
+    return new HeavenDlss{device, parameters, {}};
 }
 
-uint32_t heaven_dlss_size(HeavenDlss* self, VkCommandBuffer commands, uint32_t width, uint32_t height, uint32_t out_width, uint32_t out_height, int quality, uint32_t preset) {
-    if (self->feature) { NVSDK_NGX_VULKAN_ReleaseFeature(self->feature); self->feature = nullptr; }
+void heaven_dlss_drop(HeavenDlss* self, uint32_t which) {
+    if (self->features[which]) { NVSDK_NGX_VULKAN_ReleaseFeature(self->features[which]); self->features[which] = nullptr; }
+}
+
+uint32_t heaven_dlss_size(HeavenDlss* self, uint32_t which, VkCommandBuffer commands, uint32_t width, uint32_t height, uint32_t out_width, uint32_t out_height, int quality, uint32_t preset) {
+    heaven_dlss_drop(self, which);
     for (const char* name : {NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance})
         self->parameters->Set(name, preset);
     NVSDK_NGX_DLSSD_Create_Params create = {};
@@ -69,10 +74,10 @@ uint32_t heaven_dlss_size(HeavenDlss* self, VkCommandBuffer commands, uint32_t w
     create.InTargetHeight = out_height;
     create.InPerfQualityValue = static_cast<NVSDK_NGX_PerfQuality_Value>(quality);
     create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
-    return NGX_VULKAN_CREATE_DLSSD_EXT1(self->device, commands, 1, 1, &self->feature, self->parameters, &create);
+    return NGX_VULKAN_CREATE_DLSSD_EXT1(self->device, commands, 1, 1, &self->features[which], self->parameters, &create);
 }
 
-uint32_t heaven_dlss_run(HeavenDlss* self, VkCommandBuffer commands, const HeavenEval* it) {
+uint32_t heaven_dlss_run(HeavenDlss* self, uint32_t which, VkCommandBuffer commands, const HeavenEval* it) {
     NVSDK_NGX_Resource_VK color = resource(it->color), output = resource(it->output), depth = resource(it->depth), motion = resource(it->motion), diffuse = resource(it->diffuse), specular = resource(it->specular), normal = resource(it->normal), distance = resource(it->distance), scatter = resource(it->scatter);
     float world_to_view[16], view_to_clip[16];
     std::memcpy(world_to_view, it->world_to_view, sizeof world_to_view);
@@ -98,11 +103,11 @@ uint32_t heaven_dlss_run(HeavenDlss* self, VkCommandBuffer commands, const Heave
     eval.InFrameTimeDeltaInMsec = it->milliseconds;
     eval.pInWorldToViewMatrix = world_to_view;
     eval.pInViewToClipMatrix = view_to_clip;
-    return NGX_VULKAN_EVALUATE_DLSSD_EXT(commands, self->feature, self->parameters, &eval);
+    return NGX_VULKAN_EVALUATE_DLSSD_EXT(commands, self->features[which], self->parameters, &eval);
 }
 
 void heaven_dlss_close(HeavenDlss* self) {
-    if (self->feature) NVSDK_NGX_VULKAN_ReleaseFeature(self->feature);
+    for (uint32_t which = 0; which < 2; which++) heaven_dlss_drop(self, which);
     NVSDK_NGX_VULKAN_DestroyParameters(self->parameters);
     NVSDK_NGX_VULKAN_Shutdown1(self->device);
     delete self;

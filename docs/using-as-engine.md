@@ -284,7 +284,10 @@ let translate = Translate::read_all(&[base.as_path(), Path::new("assets/translat
 
 ## Optional rendering controls
 
+* [Repaint a material](repaint.md) with `renderer.repaint(id, material)`. The renderer handles local history rejection automatically.
 * Set `Frame::refit_each_frame = true` for small casts where moving garments need per-frame ray-geometry refits at all camera distances.
+* Set `Frame::next = Some(Next { camera, fades })` to [prepare a cut](prepared-cut.md), so that the first picture of the coming shot is already settled. DLSS only.
+* Set `Frame::leaving` for things that the camera has to look through, and let the share glide from 0 to 1 over about half a second. They get lighter as a whole, without the grain of `Frame::fades`, and keep their shadow and the light that they throw back. DLSS only. Elsewhere they show like `fades`. A preparation of `Frame::next` waits while something leaves.
 * Call `renderer.prepare_smoke(&gpu)?` during startup to precompile smoke pipelines before a plume becomes visible.
 * Set `Fog::dome_horizon = Some([-0.1, 0.065])` when a static `Frame::dome` should fade smoothly into horizon fog while `Frame::outside` is `None`.
 * Use `Swapchain::put_fit` to preserve aspect ratio with black bars when the window dimensions differ from the rendered image.

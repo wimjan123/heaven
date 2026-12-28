@@ -116,6 +116,9 @@ float3 glint(Frame *frame, Surface surface, float3 at, float3 flat, float3 view,
     return seen * weight * exp(-strands_between(frame, at, out, furthest, 1.0, dice));
 }
 
+// A changed surface may look unchanged to a reflected ray. Only reject light when its source changed.
+static bool changed_light = false;
+
 // What a ray brings back from where it lands. `learn` works it out also where the light is known already, so that the memory
 // follows what changes.
 float3 look_along(Frame *frame, float3 from, float3 to_unit, float spread, bool hair, bool learn, inout Dice dice, out float distance)
@@ -158,6 +161,13 @@ float3 look_along(Frame *frame, float3 from, float3 to_unit, float spread, bool 
     {
         cur_spot.near = false;
         Surface it = surface_of(frame, cur_hit, cur_spot);
+        bool earlier;
+        Material *previous = previous_paint(frame, cur_hit, earlier);
+        if (previous != nullptr)
+        {
+            Surface old = surface_at(previous, cur_spot);
+            changed_light = changed_light || any(abs(old.color - it.color) > 0.001) || any(abs(old.glow - it.glow) * frame.exposure > 0.001);
+        }
         if (bounce == 1)
         {
             light += 1.0 / SEE * unpack_cell_mean(frame.cell_means[far_slot]).rgb * it.color * diffuse_of(surface);

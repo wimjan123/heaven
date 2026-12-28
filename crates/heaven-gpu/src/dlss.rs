@@ -115,8 +115,10 @@ unsafe extern "C" {
         library: *const Letter,
         error: *mut u32,
     ) -> *mut c_void;
-    fn heaven_dlss_size(it: *mut c_void, commands: u64, width: u32, height: u32, out_width: u32, out_height: u32, quality: i32, preset: u32) -> u32;
-    fn heaven_dlss_run(it: *mut c_void, commands: u64, eval: *const Eval) -> u32;
+    fn heaven_dlss_size(it: *mut c_void, which: u32, commands: u64, width: u32, height: u32, out_width: u32, out_height: u32, quality: i32, preset: u32)
+    -> u32;
+    fn heaven_dlss_run(it: *mut c_void, which: u32, commands: u64, eval: *const Eval) -> u32;
+    fn heaven_dlss_drop(it: *mut c_void, which: u32);
     fn heaven_dlss_close(it: *mut c_void);
 }
 
@@ -136,24 +138,33 @@ mod absent {
     ) -> *mut c_void {
         std::ptr::null_mut()
     }
-    pub unsafe fn heaven_dlss_size(_: *mut c_void, _: u64, _: u32, _: u32, _: u32, _: u32, _: i32, _: u32) -> u32 {
+    pub unsafe fn heaven_dlss_size(_: *mut c_void, _: u32, _: u64, _: u32, _: u32, _: u32, _: u32, _: i32, _: u32) -> u32 {
         0
     }
-    pub unsafe fn heaven_dlss_run(_: *mut c_void, _: u64, _: *const Eval) -> u32 {
+    pub unsafe fn heaven_dlss_run(_: *mut c_void, _: u32, _: u64, _: *const Eval) -> u32 {
         0
     }
+    pub unsafe fn heaven_dlss_drop(_: *mut c_void, _: u32) {}
     pub unsafe fn heaven_dlss_close(_: *mut c_void) {}
 }
 #[cfg(not(dlss))]
 use absent::*;
 
+/// What the network remembers of one camera.
+#[derive(Clone, Copy, Default)]
+struct Past {
+    made: Option<([u32; 4], Quality)>,
+    bytes: u64,
+}
+
 pub struct Dlss {
     raw: *mut c_void,
-    made: Option<([u32; 4], Quality)>,
-    /// The network to use: 0 for its own choice, 4 to 6 for D, E and F.
+    pasts: [Past; 2],
+    /// Which of the two [`Dlss::run`] goes on with.
+    front: usize,
+    /// The network to use, for both cameras: 0 for its own choice, 4 to 6 for D, E and F.
     pub preset: u32,
     init_bytes: u64,
-    feature_bytes: u64,
 }
 
 // SAFETY: the library asks that one thread at a time calls it, not which one, and every call goes through whoever owns this.
@@ -207,26 +218,52 @@ impl Dlss {
             bail!("this card or driver has no DLSS Ray Reconstruction ({error:#x})");
         }
         let init_bytes = gpu.memory().saturating_sub(before);
-        Ok(Self { raw, made: None, preset: 0, init_bytes, feature_bytes: 0 })
+        Ok(Self { raw, pasts: Default::default(), front: 0, preset: 0, init_bytes })
     }
 
-    /// Bytes DLSS holds on the card, measured across init and feature creation (`init + feature`).
+    /// Bytes DLSS holds on the card, measured across init and feature creation (`init + features`).
     pub fn memory(&self) -> u64 {
-        self.init_bytes + self.feature_bytes
+        self.init_bytes + self.pasts.iter().map(|it| it.bytes).sum::<u64>()
     }
 
     pub fn run(&mut self, cmd: &Cmd, inputs: &Inputs, quality: Quality) -> Result<()> {
+        self.run_on(self.front, cmd, inputs, quality)
+    }
+
+    /// The same for a second camera, which has a history of its own. That one is made on its first picture.
+    pub fn run_aside(&mut self, cmd: &Cmd, inputs: &Inputs, quality: Quality) -> Result<()> {
+        self.run_on(1 - self.front, cmd, inputs, quality)
+    }
+
+    /// The two cameras trade histories.
+    pub fn swap(&mut self) {
+        self.front = 1 - self.front;
+    }
+
+    /// Give back the memory of the second camera. Waits for the card.
+    pub fn drop_aside(&mut self, gpu: &Gpu) {
+        let which = 1 - self.front;
+        if self.pasts[which].made.take().is_some() {
+            gpu.idle();
+            self.pasts[which].bytes = 0;
+            // SAFETY: nothing uses it, because the card is idle.
+            unsafe { heaven_dlss_drop(self.raw, which as u32) };
+        }
+    }
+
+    fn run_on(&mut self, which: usize, cmd: &Cmd, inputs: &Inputs, quality: Quality) -> Result<()> {
         let size = [inputs.color.width(), inputs.color.height(), inputs.output.width(), inputs.output.height()];
-        if self.made != Some((size, quality)) {
-            cmd.gpu.core.raw_idle();
-            let base = cmd.gpu.memory().saturating_sub(self.feature_bytes);
+        let past = &mut self.pasts[which];
+        if past.made != Some((size, quality)) {
+            if past.made.is_some() {
+                cmd.gpu.core.raw_idle();
+            }
+            let base = cmd.gpu.memory().saturating_sub(past.bytes);
             // The old one goes first, so when the new one is refused there is none.
-            self.made = None;
-            self.feature_bytes = 0;
+            *past = Past::default();
             // SAFETY: the old network is not in use, because the card is idle.
-            check(unsafe { heaven_dlss_size(self.raw, cmd.raw.as_raw(), size[0], size[1], size[2], size[3], quality.code(), self.preset) })?;
-            self.feature_bytes = cmd.gpu.memory().saturating_sub(base);
-            self.made = Some((size, quality));
+            check(unsafe { heaven_dlss_size(self.raw, which as u32, cmd.raw.as_raw(), size[0], size[1], size[2], size[3], quality.code(), self.preset) })?;
+            *past = Past { made: Some((size, quality)), bytes: cmd.gpu.memory().saturating_sub(base) };
         }
         let see = |image: &Image, written: bool| Picture {
             view: image.view.as_raw(),
@@ -260,7 +297,7 @@ impl Dlss {
         let (general, reading) = (vk::ImageLayout::GENERAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         cmd.layout(&read, general, reading);
         // SAFETY: the pictures live until this one is finished.
-        let code = unsafe { heaven_dlss_run(self.raw, cmd.raw.as_raw(), &eval) };
+        let code = unsafe { heaven_dlss_run(self.raw, which as u32, cmd.raw.as_raw(), &eval) };
         cmd.layout(&read, reading, general);
         // NGX binds sets of its own.
         cmd.bind();

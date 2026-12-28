@@ -21,7 +21,7 @@ impl Renderer {
             self.textures.remove(name);
             self.sharpener.forget(name);
         }
-        self.stale_materials = true;
+        self.stale_textures.extend(textures.iter().cloned());
     }
 
     pub fn texture_names(&self) -> impl Iterator<Item = &str> {
@@ -49,7 +49,7 @@ impl Renderer {
             self.textures.remove(name);
             self.sharpener.forget(name);
         }
-        self.stale_materials |= !names.is_empty();
+        self.stale_textures.extend(names.iter().cloned());
     }
 
     pub fn forget_hair(&mut self, id: HairId) {

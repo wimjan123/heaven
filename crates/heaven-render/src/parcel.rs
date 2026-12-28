@@ -68,7 +68,7 @@ impl Renderer {
             self.sharpener.add(name, file, self.sharpest.min(most), least, self.number)?;
             self.textures.insert(name.into(), cargo.image.clone());
             self.truck.take_texture(cargo);
-            self.stale_materials = true;
+            self.stale_textures.insert(name.into());
         }
         Ok(())
     }

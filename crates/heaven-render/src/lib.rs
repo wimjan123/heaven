@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod again;
+mod aside;
 mod bed;
 mod blocks;
 mod flakes;
@@ -47,7 +48,8 @@ use blocks::{Blocks, Eye};
 pub use flakes::Flakes;
 pub use flesh::{FIRM, Firm, Flesh, cores, firm};
 pub use frame::{
-    Base, Bend, Camera, Curve, Dust, Finish, Fog, Frame, Haze, Lamp, LampKind, Lens, MaterialId, MeshId, Rain, Scene, ShaderId, ShapeId, Thing, Unlit, WRINKLES,
+    Base, Bend, Camera, Curve, Dust, Finish, Fog, Frame, Haze, Lamp, LampKind, Lens, MaterialId, MeshId, Next, Rain, Scene, ShaderId, ShapeId, Thing, Unlit,
+    WRINKLES,
 };
 use glam::{Affine3A, Vec2, Vec3};
 use hair::Hairs;
@@ -70,6 +72,17 @@ pub use words::{
     Blending, Border, Canvas, Clip, DARK, Eyes, Fill, FontId, Fonts, Glyph, Gradient, Hand, ImageId, Ink, Line, Mix, Part, PassId, Photo, Picture, Place,
     Plane, Rect, Row, Sign, Stroke,
 };
+
+/// DLSS Ray Reconstruction model requested when the first traced picture opens the network.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DlssPreset {
+    /// Let the driver choose.
+    #[default]
+    Default,
+    D = 4,
+    E = 5,
+    F = 6,
+}
 
 /// How the noise goes away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +207,8 @@ struct Passes {
     gather: Arc<Compute>,
     shade: Arc<Compute>,
     hung: Arc<Compute>,
+    leave: Arc<Compute>,
+    repaint: Arc<Compute>,
     add: Arc<Compute>,
     bloom: Arc<Compute>,
     lens: [Arc<Compute>; 5],
@@ -394,9 +409,15 @@ pub struct Renderer {
     /// Numbers of shapes that were let go.
     empty: Vec<u32>,
     materials: Vec<pack::Material>,
-    material_bytes: Vec<[u8; looks::BYTES]>,
+    /// Original paint until a trace succeeds. Repainting twice, even across a kept picture, is one change.
+    repainted: HashMap<MaterialId, pack::Material>,
+    /// For DLSS, the paint before the latest change and how many traces it stays. The network can bring old colour back from
+    /// its own history after the change itself.
+    recent: HashMap<MaterialId, (pack::Material, u8)>,
     material_buffer: Option<Buffer>,
-    stale_materials: bool,
+    /// What the card does not know yet: materials that are new or changed, and names that stand for another texture now.
+    stale_materials: HashSet<MaterialId>,
+    stale_textures: HashSet<String>,
     kinds: Kinds,
     followed: Followed,
     textures: HashMap<String, Arc<Image>>,
@@ -421,6 +442,7 @@ pub struct Renderer {
     /// Only loaded for whoever needs it.
     own: Option<own::Own>,
     pub settle: Settle,
+    dlss_preset: DlssPreset,
     /// Only light that comes straight from a lamp, to tell it from what bounces.
     pub straight: bool,
     out: Image,
@@ -430,12 +452,20 @@ pub struct Renderer {
     /// The second of the last picture.
     seconds: f32,
     fresh: bool,
+    /// This picture begins anew, because of [`Frame::cut`] and without a history that was waiting for it.
+    cut: bool,
+    /// The camera of [`Frame::next`].
+    aside: aside::Aside,
+    /// The picture that this one builds on when a cut just went to that camera.
+    turned: Option<u64>,
+    /// Paint from before the picture in `turned`, of what was repainted since then. The history of that camera never saw the change.
+    missed: HashMap<MaterialId, pack::Material>,
     /// How much darker the last picture was made for an eye in daylight.
     dims: f32,
     /// [`Frame::jumps`] of the last picture.
     jumps: u32,
-    /// Pictures in a row without a sky of its own, and without smoke.
-    idle: [u32; 2],
+    /// Pictures in a row without a sky of its own, without smoke, and without a next shot or things that leave.
+    idle: [u32; 3],
     words: Writer,
     unlit: unlit::Scenes,
     /// Empty until a consumer installs a ring with [`Readbacks::new`] or [`Readbacks::new_nv12`].
@@ -458,6 +488,34 @@ enum Draw {
     /// Over all of the others, in a picture of its own.
     Veil,
     Never,
+}
+
+/// A thing in a picture: its number, its shape, how each part is drawn, and whether it is on somebody one looks through.
+type Shown = (u32, ShapeId, Vec<Draw>, bool);
+
+/// What one camera sees of the things in a picture.
+struct Sight<'a> {
+    view: shared::View,
+    eye: Eye,
+    fades: &'a [(std::ops::Range<u64>, f32)],
+    /// Which things it draws, by how much of them has left.
+    only: std::ops::Range<u32>,
+    draws: Vec<Shown>,
+    batches: Vec<blocks::Batch>,
+}
+
+impl<'a> Sight<'a> {
+    fn new(view: shared::View, eye: Eye, fades: &'a [(std::ops::Range<u64>, f32)], only: std::ops::Range<u32>) -> Self {
+        Self { view, eye, fades, only, draws: Vec::new(), batches: Vec::new() }
+    }
+
+    fn gone(&self, id: u64) -> u32 {
+        frame::gone(self.fades, id)
+    }
+
+    fn veiled(&self) -> bool {
+        self.draws.iter().any(|(_, _, ways, _)| ways.contains(&Draw::Veil))
+    }
 }
 
 /// Which looks the large shaders are compiled with: all of them, as in a packed game, so that no scene waits for a build because of
@@ -541,6 +599,8 @@ fn compile(gpu: &Gpu, shaders: &mut Shaders) -> Result<Passes> {
             ("cluster.slang", "mesh", &[("GLASS", "1")]),
             ("cluster.slang", "fragment", &[("GLASS", "1")]),
             ("veils.slang", "veils", &[]),
+            ("repaint.slang", "correct", &[]),
+            ("leave.slang", "leave", &[]),
             ("add.slang", "add", &[]),
             ("lens.slang", "remember", &[]),
             ("lens.slang", "prepare", &[]),
@@ -584,6 +644,8 @@ fn compile(gpu: &Gpu, shaders: &mut Shaders) -> Result<Passes> {
         gather: shaders.compute_lazy(gpu, "gather.slang", "gather", &[])?,
         shade: shaders.compute_lazy(gpu, "shade.slang", "shade", &[])?,
         hung: compute(shaders, "veils.slang", "veils")?,
+        repaint: compute(shaders, "repaint.slang", "correct")?,
+        leave: compute(shaders, "leave.slang", "leave")?,
         add: compute(shaders, "add.slang", "add")?,
         bloom: shaders.compute(gpu, "bloom.slang", "bloom", &[])?,
         lens: [
@@ -741,9 +803,12 @@ impl Renderer {
             shapes: Vec::new(),
             empty: Vec::new(),
             materials: Vec::new(),
-            material_bytes: Vec::new(),
+            repainted: HashMap::new(),
+            recent: HashMap::new(),
+            dlss_preset: DlssPreset::Default,
             material_buffer: None,
-            stale_materials: true,
+            stale_materials: HashSet::new(),
+            stale_textures: HashSet::new(),
             kinds: Kinds::new(packed().is_none() && std::env::var_os("HEAVEN_PRUNE_KINDS").is_some()),
             followed: Followed::default(),
             textures: HashMap::new(),
@@ -768,9 +833,13 @@ impl Renderer {
             view: None,
             seconds: 0.0,
             fresh: true,
+            cut: false,
+            aside: Default::default(),
+            turned: None,
+            missed: HashMap::new(),
             dims: 1.0,
             jumps: 0,
-            idle: [0; 2],
+            idle: [0; 3],
             words,
             unlit: Default::default(),
             readbacks: Default::default(),
@@ -782,6 +851,14 @@ impl Renderer {
         })
     }
 
+    /// Choose a Ray Reconstruction preset before the first network trace. The default leaves
+    /// the choice to the driver. Preset E is useful for rapidly changing colours.
+    pub fn set_dlss_preset(&mut self, preset: DlssPreset) -> Result<()> {
+        ensure!(self.network.is_none(), "choose the DLSS preset before the first network trace");
+        self.dlss_preset = preset;
+        Ok(())
+    }
+
     /// Whether DLSS has opened successfully. Checked on the first trace requesting the network.
     pub fn has_network(&self) -> bool {
         self.network.is_some()
@@ -790,6 +867,15 @@ impl Renderer {
     /// Bytes DLSS holds on the card, or 0 when DLSS is not active.
     pub fn dlss_memory(&self) -> u64 {
         self.network.as_ref().map_or(0, dlss::Dlss::memory)
+    }
+
+    /// Give back what [`Frame::next`] holds on the card, when no cuts come for a long time. The next shot that is said makes it again, and
+    /// that picture takes tens of milliseconds longer.
+    pub fn forget_next(&mut self, gpu: &Gpu) {
+        self.aside.rest();
+        if let Some(network) = &mut self.network {
+            network.drop_aside(gpu);
+        }
     }
 
     /// Summary of renderer-side state for memory diagnostics:
@@ -829,6 +915,7 @@ impl Renderer {
         self.saved = None;
         self.view = None;
         self.fresh = true;
+        self.aside.rest();
         if let Some(trace) = &mut self.tracing {
             // Even two output sizes that round to the same input size need different targets.
             trace.pictures.size = [0, 0];
@@ -846,7 +933,7 @@ impl Renderer {
             let most = self.sharpener.add(name, file.clone(), self.sharpest.min(most), sharpen::BASE, self.number)?;
             let image = self.truck.texture(gpu, name, &file, most)?;
             self.textures.insert(name.into(), image);
-            self.stale_materials = true;
+            self.stale_textures.insert(name.into());
             self.unload_when_full(gpu)?;
         }
         Ok(())
@@ -856,22 +943,31 @@ impl Renderer {
     pub fn material(&mut self, material: pack::Material) -> MaterialId {
         self.kinds.wear(&material.kind);
         self.materials.push(material);
-        self.stale_materials = true;
-        MaterialId(self.materials.len() as u32 - 1)
+        let id = MaterialId(self.materials.len() as u32 - 1);
+        self.stale_materials.insert(id);
+        id
     }
 
     pub fn painted(&self, id: MaterialId) -> &pack::Material {
         &self.materials[id.0 as usize]
     }
 
-    /// Change how something looks while it stands there.
+    /// Change how something looks while it stands there. The next trace rejects the old
+    /// colour locally, even if a kept picture or an overlay intervenes. No cut is needed.
     pub fn repaint(&mut self, id: MaterialId, material: pack::Material) {
         self.kinds.wear(&material.kind);
-        self.materials[id.0 as usize] = material;
+        let current = &mut self.materials[id.0 as usize];
+        if *current == material {
+            return;
+        }
+        let previous = std::mem::replace(current, material);
+        if *self.repainted.entry(id).or_insert(previous) == *current {
+            self.repainted.remove(&id);
+        }
         if let Some(it) = self.placed.get_mut(id.0 as usize) {
             *it = false;
         }
-        self.stale_materials = true;
+        self.stale_materials.insert(id);
     }
 
     /// `materials` has one for each part of the mesh.
@@ -1033,9 +1129,6 @@ impl Renderer {
                 }
             }
         }
-        if self.stale_materials {
-            self.dress(gpu)?;
-        }
         if let Some(names) = self.kinds.defines() {
             let mut defs: Vec<(&str, &str)> = names.iter().map(|it| (it.as_str(), "1")).collect();
             passes.gather.set_defines(&defs);
@@ -1047,21 +1140,47 @@ impl Renderer {
         Ok(())
     }
 
-    /// Tell the card what every material is now.
-    fn dress(&mut self, gpu: &Gpu) -> Result<()> {
-        self.stale_materials = false;
-        self.material_bytes.clear();
-        for material in &self.materials {
+    fn stale(&self) -> bool {
+        !self.stale_materials.is_empty() || !self.stale_textures.is_empty()
+    }
+
+    /// The bytes of `all` materials, or only of those that the card does not know yet.
+    fn packed_materials(&self, all: bool) -> Result<Vec<(usize, [u8; looks::BYTES])>> {
+        let stale = |index: usize, it: &pack::Material| {
+            self.stale_materials.contains(&MaterialId(index as u32)) || it.textures.values().any(|name| self.stale_textures.contains(name))
+        };
+        let mut out = Vec::new();
+        for (index, material) in self.materials.iter().enumerate().filter(|(index, it)| all || stale(*index, it)) {
             let (bytes, strange) = self.looks.bytes(material, |name| self.textures.get(name).map(|it| it.sampled))?;
             if !strange.is_empty() && cfg!(debug_assertions) {
                 eprintln!("the look {} does not know {}", material.kind, strange.join(", "));
             }
-            self.material_bytes.push(bytes);
+            out.push((index, bytes));
         }
-        let bytes = self.material_bytes.as_flattened();
-        let mut buffer = gpu.buffer("materials", bytes.len() as u64, Reach::Write)?;
-        buffer.write(0, bytes);
+        Ok(out)
+    }
+
+    /// Tell the card what changed about the materials. They stay in one buffer until it is too small. It changes between two
+    /// pictures on the card itself, because the last one may still read it.
+    fn dress(&mut self, cmd: &mut Cmd) -> Result<()> {
+        if self.material_buffer.is_some() && !self.stale() {
+            return Ok(());
+        }
+        // When something goes wrong halfway there is no buffer, and the next picture tells the card everything again.
+        let kept = self.material_buffer.take().filter(|it| (self.materials.len() * looks::BYTES) as u64 <= it.size);
+        let packed = self.packed_materials(kept.is_none())?;
+        let buffer = match kept {
+            Some(it) => it,
+            None => cmd.gpu.buffer("materials", (self.materials.len().next_power_of_two() * looks::BYTES) as u64, Reach::Card)?,
+        };
+        for run in packed.chunk_by(|a, b| a.0 + 1 == b.0) {
+            let bytes: Vec<_> = run.iter().map(|it| it.1).collect();
+            cmd.write(bytes.as_flattened(), &buffer, (run[0].0 * looks::BYTES) as u64)?;
+        }
+        cmd.after();
         self.material_buffer = Some(buffer);
+        self.stale_materials.clear();
+        self.stale_textures.clear();
         Ok(())
     }
 
@@ -1074,12 +1193,12 @@ impl Renderer {
                 write_kinds(dir, &looks)?;
             }
             self.looks = looks;
-            self.stale_materials = true;
+            self.stale_materials.extend((0..self.materials.len() as u32).map(MaterialId));
         }
         let changed = self.shaders.refresh(gpu);
         // Somebody can write all of it while the shaders compile, and then this program has the wrong ones already.
         self.foreign = own(&self.folder).is_err();
-        Ok(changed? || (self.tracing.is_some() && self.stale_materials))
+        Ok(changed? || (self.tracing.is_some() && self.stale()))
     }
 
     /// Create the pipelines ahead of a visible plume, without reserving the volume textures.
@@ -1145,9 +1264,7 @@ impl Renderer {
     /// Give its memory back. A stroke that still asks for it shows nothing, and so does a material that wears it.
     pub fn drop_image(&mut self, id: ImageId) {
         if let Some(image) = self.words.found(id) {
-            let count = self.textures.len();
-            self.textures.retain(|_, it| !Arc::ptr_eq(it, image));
-            self.stale_materials |= self.textures.len() != count;
+            self.stale_textures.extend(self.textures.extract_if(|_, it| Arc::ptr_eq(it, image)).map(|(name, _)| name));
         }
         self.words.drop_image(id);
     }
@@ -1158,7 +1275,7 @@ impl Renderer {
         ensure!(image.kind.format == vk::Format::R8G8B8A8_SRGB, "materials need RGBA");
         self.sharpener.forget(name);
         self.textures.insert(name.into(), image.clone());
-        self.stale_materials = true;
+        self.stale_textures.insert(name.into());
         Ok(())
     }
 
@@ -1325,24 +1442,36 @@ impl Renderer {
     fn trace(&mut self, gpu: &mut Gpu, frame: &Frame, trace: &mut Tracing) -> Result<Vec<Timing>> {
         if matches!(self.settle, Settle::Network(_)) && self.network.is_none() && self.alone.is_none() {
             match dlss::Dlss::new(gpu) {
-                Ok(network) => self.network = Some(network),
+                Ok(mut network) => {
+                    network.preset = self.dlss_preset as u32;
+                    // The first repaint can be in the middle of a shot. Compile its pass at startup.
+                    trace.passes.repaint.ensure(gpu)?;
+                    self.network = Some(network);
+                }
                 Err(why) => self.alone = Some(format!("{why:#}")),
             }
         }
-        self.arrive(gpu, &trace.passes, frame.cut || self.fresh)?;
+        self.turned = self.turn_to(frame);
+        self.cut = frame.cut && self.turned.is_none();
+        self.arrive(gpu, &trace.passes, self.cut || self.fresh)?;
         // Another hour at once is a cut for the light: the sky, everything that bounced, and what the eye got used to.
         self.fresh |= std::mem::replace(&mut self.jumps, frame.jumps) != frame.jumps;
-        self.idle =
-            [if frame.outside.is_some() { 0 } else { self.idle[0].saturating_add(1) }, if frame.smoke.is_empty() { self.idle[1].saturating_add(1) } else { 0 }];
+        let used = [frame.outside.is_some(), !frame.smoke.is_empty(), frame.next.is_some() || !frame.leaving.is_empty()];
+        for (idle, used) in self.idle.iter_mut().zip(used) {
+            *idle = if used { 0 } else { idle.saturating_add(1) };
+        }
         if self.idle[0] == RESTS {
             self.skies.rest();
         }
         if self.idle[1] == RESTS {
             self.smokes.rest();
         }
-        let begins = frame.cut || self.fresh;
+        if self.idle[2] == RESTS {
+            self.aside.rest();
+        }
+        let begins = self.cut || self.fresh;
         let jumps = begins || self.leaps(&frame.camera);
-        if jumps || self.number % LOOK_ROUND == 0 {
+        if jumps || self.turned.is_some() || self.number % LOOK_ROUND == 0 {
             self.look_round(frame);
         }
         if jumps {
@@ -1354,13 +1483,11 @@ impl Renderer {
             self.heed(gpu, frame, trace, false)?;
             let (sharpener, textures) = (&mut self.sharpener, &mut self.textures);
             let number = self.number;
-            if gpu.once(|cmd| {
+            self.stale_textures.extend(gpu.once(|cmd| {
                 let new = sharpener.arrive(cmd, number, true, textures)?;
                 cmd.after();
                 Ok(new)
-            })? {
-                self.dress(gpu)?;
-            }
+            })?);
             self.blocks.blind();
             self.bring(gpu, frame)?;
             let way = match self.settle {
@@ -1374,13 +1501,11 @@ impl Renderer {
             self.blocks.forget_the_last();
             let (sharpener, textures) = (&mut self.sharpener, &mut self.textures);
             let number = self.number;
-            if gpu.once(|cmd| {
+            self.stale_textures.extend(gpu.once(|cmd| {
                 let new = sharpener.arrive(cmd, number, true, textures)?;
                 cmd.after();
                 Ok(new)
-            })? {
-                self.dress(gpu)?;
-            }
+            })?);
             // The next one begins again as well. From one shot to the next the light in the room stays, see `looks_new`.
             self.fresh = begins;
             self.view = before;
@@ -1400,6 +1525,22 @@ impl Renderer {
                 timings
             }
         };
+        // The history that is not on the screen hears of every change later, also of one that a cut hides here.
+        self.aside.note(self.number, &self.repainted);
+        if !jumps && matches!(self.settle, Settle::Network(_)) && self.network.is_some() {
+            self.recent.retain(|_, (_, left)| {
+                *left -= 1;
+                *left > 0
+            });
+            // What the history missed is older than what changed now, so that comes last and stays.
+            for (id, paint) in self.repainted.drain().chain(self.missed.drain()) {
+                self.recent.insert(id, (paint, 7));
+            }
+        } else {
+            self.recent.clear();
+            self.repainted.clear();
+            self.missed.clear();
+        }
         Ok(timings)
     }
 
@@ -1483,22 +1624,45 @@ impl Renderer {
         }
     }
 
-    fn eye(&self, frame: &Frame) -> Eye {
-        Eye { at: frame.camera.eye, pixel: 2.0 * (frame.camera.width / 2.0).tan() / self.size[0] as f32 }
+    fn eye(&self, camera: &Camera) -> Eye {
+        Eye { at: camera.eye, pixel: 2.0 * (camera.width / 2.0).tan() / self.size[0] as f32 }
+    }
+
+    /// The next shot, when this renderer can get ready for it. In the open the eye has to get used to the light there first, and only a
+    /// cut that begins anew sees to that. The patches of soft ground are chosen for one eye.
+    fn next<'a>(&self, frame: &'a Frame) -> Option<&'a Next> {
+        frame.next.as_ref().filter(|_| matches!(self.settle, Settle::Network(_)) && self.network.is_some() && frame.outside.is_none() && frame.soft.is_empty())
+    }
+
+    /// Go on with the history of the other camera, when that stands where this picture suddenly is. Returns the last picture in it.
+    fn turn_to(&mut self, frame: &Frame) -> Option<u64> {
+        let stays = !self.fresh && self.jumps == frame.jumps && matches!(self.settle, Settle::Network(_)) && frame.outside.is_none() && frame.soft.is_empty();
+        if !stays || !(frame.cut || self.leaps(&frame.camera)) {
+            return None;
+        }
+        let network = self.network.as_mut()?;
+        let shown = self.view.map(|view| aside::Past { view, number: self.number });
+        let (past, missed) = self.aside.turn_to(&frame.camera, self.number + 1, shown)?;
+        network.swap();
+        self.missed = missed;
+        self.view = Some(past.view);
+        Some(past.number)
     }
 
     /// See to it that every block has what this picture needs. After a cut that is worth a wait, and so is something of which
     /// there is nothing yet. Else it comes when it comes.
     fn bring(&mut self, gpu: &mut Gpu, frame: &Frame) -> Result<()> {
-        let eye = self.eye(frame);
+        let eyes = [Some(&frame.camera), self.next(frame).map(|it| &it.camera)].map(|it| it.map(|it| self.eye(it)));
         // A cut also hides the moment it takes to bring what is seen from the new place.
-        let mut patient = frame.cut || self.fresh || self.leaps(&frame.camera);
+        let mut patient = self.cut || self.fresh || self.leaps(&frame.camera);
         let number = self.number + 1;
         loop {
             for thing in &frame.things {
                 if let Some(Some(Entry { kind: Kind::Blocks(index), .. })) = self.shapes.get(thing.shape.0 as usize) {
                     let over = |min, max| !frame.soft.is_empty() && bed::Beds::is_over(&frame.soft, thing.id, &thing.place, min, max);
-                    patient |= self.blocks.want(*index, &thing.place, &eye, number, over);
+                    for eye in eyes.iter().flatten() {
+                        patient |= self.blocks.want(*index, &thing.place, eye, number, over);
+                    }
                 }
             }
             self.blocks.short = false;
@@ -1525,10 +1689,7 @@ impl Renderer {
     /// Whether the camera is suddenly somewhere else, as at a cut from one shot to the next. Nobody walks, rides or turns that
     /// far from one picture to the next, and what the last one saw says nothing about this one.
     fn leaps(&self, camera: &Camera) -> bool {
-        let Some(last) = self.view else { return false };
-        let (eye, ahead, right) = (Vec3::from(last.eye), Vec3::from(last.ahead), Vec3::from(last.right).length());
-        let wide = (camera.width / 2.0).tan();
-        eye.distance(camera.eye) > 1.5 || ahead.dot(camera.turn * Vec3::Y) < 0.6 || !(0.7..1.4).contains(&(wide / right))
+        self.view.is_some_and(|it| far_from(&it, camera))
     }
 
     fn once(&mut self, gpu: &mut Gpu, frame: &Frame, trace: &mut Tracing, way: Way, canvases: &[Canvas], probe: bool) -> Result<Vec<Timing>> {
@@ -1537,8 +1698,10 @@ impl Renderer {
             Way::Patience(turn, count) => (1.0, Some((turn, count))),
         };
         let small = self.size.map(|it| ((it as f32 * share).round() as u32).max(8));
-        let want_lens = Tracing::uses_lens(&frame.camera, self.size);
-        let drop_lens = !want_lens && trace.lens.is_some() && (frame.cut || self.fresh || self.leaps(&frame.camera));
+        // Room for the lens of the next shot comes before the cut, and not in it.
+        let next = self.next(frame).filter(|_| !probe);
+        let want_lens = [Some(&frame.camera), next.map(|it| &it.camera)].into_iter().flatten().any(|it| Tracing::uses_lens(it, self.size));
+        let drop_lens = !want_lens && trace.lens.is_some() && (self.cut || self.fresh || self.leaps(&frame.camera));
         if trace.pictures.size != small || (want_lens && trace.lens.is_none()) || drop_lens {
             let resized = trace.pictures.size != small;
             let (pictures, clean, bloom, smoke_half, lens) = transient(gpu, small, self.size, want_lens)?;
@@ -1560,30 +1723,59 @@ impl Renderer {
         }
         self.number += 1;
         let number = self.number;
-        let cut = frame.cut || self.fresh;
+        let cut = self.cut || self.fresh;
         let again = patience.is_some_and(|(turn, _)| turn > 0);
         // The light in the room stays what it was, and only what belongs to one view begins again.
         let looks_new = !again && (cut || self.leaps(&frame.camera));
+        let repaint = !looks_new && patience.is_none() && !(self.repainted.is_empty() && self.missed.is_empty() && self.recent.is_empty());
         // Two pictures of the same second, or a jump in the story, say nothing about how fast it goes.
         let passed = Some(frame.seconds - self.seconds).filter(|it| (0.001..0.1).contains(it)).unwrap_or(1.0 / 60.0);
         self.seconds = frame.seconds;
 
         let camera = &frame.camera;
         let wide = (camera.width / 2.0).tan();
-        let tall = wide * self.size[1] as f32 / self.size[0] as f32;
         // More different places for a smaller picture, because every pixel of the large one has to be seen at some point.
         let round = if patience.is_some() { u32::MAX } else { ((8.0 / (share * share)).ceil() as u32).max(16) };
-        let step = (number % u64::from(round)) as u32 + 1;
-        let jitter = Vec2::new(halton(step, 2) - 0.5, halton(step, 3) - 0.5);
-        let axis = |side: Vec3, size: f32| (camera.turn * side * size).to_array();
-        let view = shared::View {
-            eye: camera.eye.to_array(),
-            near: NEAR,
-            right: axis(Vec3::X, wide),
-            up: axis(Vec3::Z, tall),
-            ahead: axis(Vec3::Y, 1.0),
-            jitter: [jitter.x / small[0] as f32, jitter.y / small[1] as f32],
+        let jitter = |sample: u64| {
+            let step = (sample % u64::from(round)) as u32 + 1;
+            Vec2::new(halton(step, 2) - 0.5, halton(step, 3) - 0.5)
         };
+        // Things on their way out of the picture are a layer of their own. Without the network nothing would take the noise out of that.
+        let fades: Vec<_>;
+        let (fades, leaving) = if matches!(way, Way::Network(_)) {
+            (&frame.fades, &frame.leaving[..])
+        } else if frame.leaving.is_empty() {
+            (&frame.fades, &[][..])
+        } else {
+            fades = frame.leaving.iter().chain(&frame.fades).cloned().collect();
+            (&fades, &[][..])
+        };
+        let layered = leaving.iter().any(|it| (1..255).contains(&frame::share(it.1)));
+        let step = match next {
+            // The other camera waits for that layer, because there is room for one of them.
+            Some(_) if layered => {
+                self.aside.lend();
+                None
+            }
+            Some(next) => {
+                if cut {
+                    self.aside.forget();
+                }
+                Some(self.aside.step(&next.camera, number))
+            }
+            None => None,
+        };
+        let drawn = match (&step, next) {
+            (Some(aside::Step::Draw), Some(next)) => {
+                self.aside.samples = self.aside.samples.wrapping_add(1);
+                let jitter = jitter(self.aside.samples.into());
+                let since = self.aside.past().map(|it| number - it.number);
+                Some(aside::Drawn { camera: next.camera, view: view_of(&next.camera, self.size, small, jitter), jitter, number, since })
+            }
+            _ => None,
+        };
+        let jitter = jitter(number);
+        let view = view_of(camera, self.size, small, jitter);
         let before = self.view.filter(|_| !looks_new).unwrap_or(view);
         self.view = Some(view);
 
@@ -1621,6 +1813,9 @@ impl Renderer {
         // happens also when something goes wrong halfway.
         let written = (|| {
             self.truck.ride(&mut cmd);
+            if step.is_some() || layered {
+                self.aside.fit(&mut cmd, small)?;
+            }
             if !again {
                 self.begin_picture(&mut cmd, frame, canvases)?;
             }
@@ -1643,7 +1838,6 @@ impl Renderer {
             let mut things = vec![shared::Thing::default(); self.hairs.count(&frame.hair)];
             ensure!(things.len() <= hair::MOST_HAIRS, "{} pieces of hair are more than {}", things.len(), hair::MOST_HAIRS);
             let mut skins = HashMap::new();
-            let mut draws = Vec::new();
             let mut parts = Vec::new();
             let mut standing = Vec::with_capacity(frame.things.len());
             let mut moved = Vec::new();
@@ -1659,13 +1853,19 @@ impl Renderer {
             // Who came last, in how many pictures rays follow her once, and in which of those.
             let (mut who, mut turns, mut followed) = ((u64::MAX, 1, 0), turns::Turns::default(), Followed::default());
             let mut keeps = Vec::new();
-            let mut batches = Vec::new();
-            let eye = self.eye(frame);
-            self.blocks.arrive(&mut cmd, number, false)?;
-            if self.sharpener.arrive(&cmd, number, false, &mut self.textures)? {
-                cmd.after();
-                self.dress(cmd.gpu)?;
+            let eye = self.eye(camera);
+            let mut sights = vec![Sight::new(view, eye, fades, 0..1)];
+            if let Some((drawn, next)) = drawn.as_ref().zip(next) {
+                sights.push(Sight::new(drawn.view, self.eye(&next.camera), &next.fades, 0..256));
             }
+            if layered {
+                sights.push(Sight::new(view, eye, fades, 1..255));
+            }
+            // How much of a thing is gone for the next shot, where that is not as much as in this one.
+            let mut other_fades = Vec::new();
+            self.blocks.arrive(&mut cmd, number, false)?;
+            self.stale_textures.extend(self.sharpener.arrive(&cmd, number, false, &mut self.textures)?);
+            self.dress(&mut cmd)?;
             let wishes = trace.wishes.begin(&cmd);
             for thing in &frame.things {
                 let Some(entry) = self.shapes.get(thing.shape.0 as usize).and_then(Option::as_ref) else { continue };
@@ -1685,8 +1885,9 @@ impl Renderer {
                     Kind::Shape(shape) => shape,
                     Kind::Blocks(index) => {
                         // Her earrings go with her.
-                        let gone = (frame.gone(thing.id) * 255.0) as u32;
-                        let fades = if gone > 0 { gone << shared::GONE | shared::HOLES } else { 0 };
+                        let mut fades = sights.iter().map(|it| it.gone(thing.id)).map(|gone| if gone > 0 { gone << shared::GONE | shared::HOLES } else { 0 });
+                        let (fades, other) = (fades.next().unwrap_or(0), fades.next());
+                        let left = frame::gone(leaving, thing.id);
                         let like = shared::Thing {
                             place: rows(&thing.place),
                             before: rows(&old),
@@ -1709,7 +1910,7 @@ impl Renderer {
                         } else {
                             Vec::new()
                         };
-                        self.blocks.stand(*index, &thing.place, &eye, &like, materials, &under, kind, |mut it, some, [accel, panes], (min, max), clusters| {
+                        self.blocks.stand(*index, &thing.place, &like, materials, &under, kind, |mut it, some, [accel, panes], (min, max), clusters| {
                             let index = things.len() as u32;
                             let middle = thing.place.transform_point3((min + max) / 2.0);
                             let radius = (max - min).length() / 2.0 * blocks::stretch(&thing.place);
@@ -1721,12 +1922,15 @@ impl Renderer {
                             if panes != 0 && thing.seen && frame.rain.is_some() {
                                 standing.push(instance(panes, it.place, index, shared::ROOFS));
                             }
-                            it.flags |= fades;
+                            if let Some(other) = other.filter(|it| *it != fades) {
+                                other_fades.push((index, it.flags | other));
+                            }
+                            it.flags |= fades | left << shared::LEAVES;
                             it.parts = parts.len() as u64;
                             parts.extend(some);
                             things.push(it);
-                            if thing.seen && inside(&view, middle, radius) {
-                                blocks::batches(index, clusters, &mut batches);
+                            for sight in sights.iter_mut().filter(|it| thing.seen && it.only.contains(&left) && inside(&it.view, middle, radius)) {
+                                blocks::batches(index, clusters(&sight.eye), &mut sight.batches);
                             }
                         });
                         continue;
@@ -1752,8 +1956,6 @@ impl Renderer {
                     hair: 0,
                     ..Default::default()
                 };
-                let gone = (frame.gone(thing.id) * 255.0) as u32;
-                it.flags |= gone << shared::GONE;
                 let gives = if self.bends(thing) { self.beds.gives(thing.id, &thing.place) } else { None };
                 let bends = thing.bend.or(gives.is_some().then_some(Bend { first: 0, cage: None, wrinkles: None }));
                 let accel = if let Some(bend) = bends {
@@ -1900,7 +2102,13 @@ impl Renderer {
                     first: part.first,
                     material: material.0,
                     rays: part.met(solid)[0],
+                    previous: 0,
                 }));
+                if let Some(other) = sights.get(1).filter(|other| other.gone(thing.id) != sights[0].gone(thing.id)) {
+                    other_fades.push((index, it.flags | other.gone(thing.id) << shared::GONE));
+                }
+                let left = frame::gone(leaving, thing.id);
+                it.flags |= sights[0].gone(thing.id) << shared::GONE | left << shared::LEAVES;
                 if thing.seen {
                     let far = thing
                         .place
@@ -1908,8 +2116,12 @@ impl Renderer {
                         .length()
                         .max(thing.place.transform_vector3(Vec3::Y).length())
                         .max(thing.place.transform_vector3(Vec3::Z).length());
-                    if thing.bend.is_some() || inside(&view, thing.place.transform_point3(shape.middle), shape.radius * far) {
-                        draws.push((
+                    let middle = thing.place.transform_point3(shape.middle);
+                    for sight in
+                        sights.iter_mut().filter(|it| it.only.contains(&left) && (thing.bend.is_some() || inside(&it.view, middle, shape.radius * far)))
+                    {
+                        let gone = sight.gone(thing.id);
+                        sight.draws.push((
                             index,
                             thing.shape,
                             materials
@@ -1958,6 +2170,12 @@ impl Renderer {
                 |id| skins.get(&id).copied(),
                 |id, place| self.before.insert(id, (place, number)).filter(|(_, last)| last + 1 == number && !cut || again).map_or(place, |(old, _)| old),
             )?;
+            let [changed, slots] = if repaint {
+                let fresh = self.missed.iter().chain(&self.repainted).map(|(id, paint)| (*id, paint, false));
+                self.mark(&mut cmd, &mut parts, fresh.chain(self.recent.iter().map(|(id, (paint, _))| (*id, paint, true))))?
+            } else {
+                [0; 2]
+            };
             let parts_at = cmd.give(&parts)?;
             for thing in &mut things {
                 thing.parts = parts_at + thing.parts * size_of::<shared::Part>() as u64;
@@ -2051,15 +2269,16 @@ impl Renderer {
                 .collect();
             let ripples_at = ripples::ready(&mut cmd, frame.ripples.as_ref())?;
             let p = &trace.pictures;
-            let veiled = draws.iter().any(|(_, _, ways, _)| ways.contains(&Draw::Veil));
+            let veiled = sights[0].veiled();
             let [matte_out, shine_out, air_out, way_out, gleam_out] = self.own.as_ref().map_or([0; 5], own::Own::targets);
+            let things_at = cmd.give(&things)?;
             let data = shared::Frame {
                 now: view,
                 before,
                 size: small,
                 number: number as u32,
                 seconds: frame.seconds,
-                things: cmd.give(&things)?,
+                things: things_at,
                 materials: self.material_buffer.as_ref().context("no materials")?.address,
                 lamps: cmd.give(&lamps)?,
                 lamp_count: lamps.len() as u32,
@@ -2075,7 +2294,8 @@ impl Renderer {
                 flags: if cut && !again { shared::FRESH } else { 0 }
                     | if self.straight { shared::NO_BOUNCE } else { 0 }
                     | if looks_new { shared::LEAPS } else { 0 }
-                    | if matches!(way, Way::Own(_)) { shared::ALL_GLASS } else { 0 },
+                    | if matches!(way, Way::Own(_)) { shared::ALL_GLASS } else { 0 }
+                    | if frame.stationary { shared::STATIONARY } else { 0 },
                 visible: p.visible.sampled,
                 depth: p.depth.sampled,
                 surface: p.surface.sampled,
@@ -2115,6 +2335,10 @@ impl Renderer {
                 powder: frame.powder.clamp(0.0, 1.0),
                 fog_dome_horizon: frame.fog.and_then(|it| it.dome_horizon).unwrap_or([0.0, 0.0]),
                 softs: self.beds.address(),
+                changed,
+                slots,
+                pace: self.turned.filter(|_| !probe).map_or(1.0, |it| (number - it) as f32),
+                spare: 0,
             };
             let at = cmd.give(&[data])?;
             if let Some(outside) = &outside {
@@ -2130,177 +2354,96 @@ impl Renderer {
             self.hairs.fill(&mut cmd, at, &ready)?;
             cmd.mark("hair cloud");
 
+            let glass = things.iter().any(|it| it.flags & shared::PANES != 0);
+            if let Some(aside::Step::Settle(drawn)) = &step {
+                // The network needs a place for the picture that nobody sees, and this one is free until the light of the shown one is ready.
+                cmd.ready(&trace.clean);
+                self.aside.trade(&mut trace.pictures)?;
+                let milliseconds = passed * drawn.since.unwrap_or(1) as f32 * 1000.0;
+                let inputs = network_inputs(&trace.pictures, &trace.clean, &drawn.camera, self.size, drawn.jitter, milliseconds, drawn.since.is_none());
+                let Way::Network(quality) = way else { unreachable!("only the network has a second camera") };
+                let run = self.network.as_mut().context("no network")?.run_aside(&cmd, &inputs, quality);
+                self.aside.trade(&mut trace.pictures)?;
+                run?;
+                cmd.after();
+                cmd.mark("next shot");
+            }
+            if let Some((drawn, sight)) = drawn.as_ref().zip(sights.get(1)) {
+                // Its history has not seen what was repainted since its own last picture, and that is not the last one on the screen.
+                let old = if drawn.since.is_some() { self.aside.paints(&self.repainted) } else { Vec::new() };
+                let [changed, slots] =
+                    if old.is_empty() { [0; 2] } else { self.mark(&mut cmd, &mut parts, old.into_iter().map(|(id, paint)| (id, paint, false)))? };
+                if changed != 0 {
+                    let own_parts = cmd.give(&parts)?;
+                    for thing in &mut things {
+                        thing.parts = thing.parts - parts_at + own_parts;
+                    }
+                }
+                for (index, flags) in &other_fades {
+                    things[*index as usize].flags = *flags;
+                }
+                let things = if other_fades.is_empty() && changed == 0 { things_at } else { cmd.give(&things)? };
+                self.aside.trade(&mut trace.pictures)?;
+                let p = &trace.pictures;
+                let data = shared::Frame {
+                    now: drawn.view,
+                    before: self.aside.past().map_or(drawn.view, |it| it.view),
+                    // Its own count, because the card turns by this number through the pixels that say what they would like to have.
+                    number: self.aside.samples,
+                    things,
+                    spread: self.spread(&drawn.camera),
+                    loose: sight.eye.pixel * self.blocks.coarse * blocks::PIXELS,
+                    flags: data.flags & !(shared::FRESH | shared::LEAPS) | if drawn.since.is_none() { shared::LEAPS } else { 0 },
+                    pace: drawn.since.unwrap_or(1) as f32,
+                    veil: if sight.veiled() { p.veil.sampled } else { u32::MAX },
+                    changed,
+                    slots,
+                    ..data.into(p)
+                };
+                let seen = cmd.give(&[data]).and_then(|at| {
+                    self.see(&mut cmd, trace, at, sight, &ready, way, glass, false)?;
+                    if changed != 0 {
+                        correct(&mut cmd, trace, at, None);
+                    }
+                    Ok(())
+                });
+                self.aside.trade(&mut trace.pictures)?;
+                seen?;
+                self.aside.drew(*drawn);
+                cmd.mark("next shot");
+            }
+            self.see(&mut cmd, trace, at, &sights[0], &ready, way, glass, true)?;
+            if wishes != 0 {
+                trace.wishes.count(&cmd, &trace.cluster_args);
+            }
+            if let Some(sight) = sights.get(1).filter(|_| layered) {
+                self.aside.trade(&mut trace.pictures)?;
+                let p = &trace.pictures;
+                let data = shared::Frame { veil: if sight.veiled() { p.veil.sampled } else { u32::MAX }, ..data.into(p) };
+                let seen = cmd.give(&[data]).and_then(|at| self.see(&mut cmd, trace, at, sight, &Default::default(), way, false, false).map(|()| at));
+                self.aside.trade(&mut trace.pictures)?;
+                self.lay_over(&mut cmd, trace, seen?, sight, glass);
+                cmd.mark("leaving");
+            }
+
             let passes = &trace.passes;
-            let shapes = &self.shapes;
-            let lists = [0, 1, 2].map(|it| trace.clusters.address + it * u64::from(MOST_CLUSTERS) * 8);
-            let args = [0, 1, 2].map(|it| trace.cluster_args.address + it * 16);
-            cmd.set(&trace.cluster_args, &[1024, 0, 1, 0, 1024, 0, 1, 0, 1024, 0, 1, 0]);
-            if !batches.is_empty() {
-                #[repr(C)]
-                #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-                struct Choose {
-                    frame: u64,
-                    batches: u64,
-                    lists: u64,
-                    args: u64,
-                    least_error: f32,
-                    room: u32,
-                    count: u32,
-                    spare: u32,
-                }
-                let count = batches.len() as u32;
-                let push = Choose {
-                    frame: at,
-                    batches: cmd.give(&batches)?,
-                    lists: lists[0],
-                    args: args[0],
-                    least_error: eye.pixel * self.blocks.coarse * blocks::PIXELS,
-                    room: MOST_CLUSTERS,
-                    count,
-                    spare: 0,
-                };
-                cmd.after();
-                cmd.compute(&passes.choose, &push, [count.min(1024), count.div_ceil(1024), 1]);
-                cmd.after();
-                cmd.mark("choose");
-            }
-            let patches_drawn = self.beds.draws().len();
-            let patches_at = if patches_drawn > 0 { cmd.give(self.beds.draws())? } else { 0 };
-            let some = |drawing: &mut Drawing, wanted: Draw, pipeline: &Raster| {
-                let mut bound = false;
-                // Many of one shape behind each other, such as clods, are one draw.
-                let same = |a: &(u32, ShapeId, Vec<Draw>, bool), b: &(u32, ShapeId, Vec<Draw>, bool)| {
-                    a.0 + 1 == b.0 && a.1 == b.1 && a.2.len() == 1 && a.2 == b.2 && a.3 == b.3
-                };
-                for row in draws.chunk_by(same) {
-                    let (index, shape, ways, viewer) = &row[0];
-                    let Some(shape) = shapes[shape.0 as usize].as_ref().and_then(Entry::shape) else { continue };
-                    let mut here = false;
-                    for (number, (part, way)) in shape.parts.iter().zip(ways).enumerate() {
-                        let count = if *viewer { part.count - part.around } else { part.count };
-                        if *way != wanted || count == 0 {
-                            continue;
-                        }
-                        #[repr(C)]
-                        #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-                        struct Push {
-                            frame: u64,
-                            thing: u32,
-                            part: u32,
-                        }
-                        let push = Push { frame: at, thing: *index, part: number as u32 };
-                        if bound {
-                            drawing.push(&push);
-                        } else {
-                            drawing.with(pipeline, &push);
-                            bound = true;
-                        }
-                        if !here {
-                            drawing.indices(&shape.buffer, shape.index_at);
-                            here = true;
-                        }
-                        drawing.indexed(part.first, count, row.len() as u32, 0);
-                    }
-                }
-            };
-            cmd.layout(
-                &[&p.visible, &p.veil, &p.surface, &p.color, &p.normal, &p.diffuse, &p.specular, &p.distance],
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::GENERAL,
-            );
-            cmd.draw(
-                small[0],
-                small[1],
-                &[Target { image: &p.visible, clear: Some([0.0; 4]) }],
-                Some(Depth { image: &p.depth, clear: Some(0.0) }),
-                |drawing| {
-                    if !batches.is_empty() {
-                        for (kind, pipeline) in [&passes.solid_clusters, &passes.holed_clusters].into_iter().enumerate() {
-                            drawing
-                                .with(pipeline, &[at, lists[kind], args[kind], u64::from(MOST_CLUSTERS)])
-                                .meshes_indirect(&trace.cluster_args, kind as u64 * 16);
-                        }
-                    }
-                    some(drawing, Draw::Solid, &passes.solid);
-                    some(drawing, Draw::Holes, &passes.holes);
-                    if patches_at != 0 {
-                        for first in (0..patches_drawn).step_by(ROW_OF_GROUPS) {
-                            let push = [at, patches_at + first as u64 * 4];
-                            drawing.with(&passes.patches, &push).meshes((patches_drawn - first).min(ROW_OF_GROUPS) as u32);
-                        }
-                    }
-                },
-            );
-            cmd.after();
-            cmd.mark("visible");
-            self.hairs.draw(&mut cmd, at, &ready, &p.visible, &p.depth)?;
-            cmd.mark("hair");
-            if veiled {
-                cmd.draw(small[0], small[1], &[Target { image: &p.veil, clear: Some([0.0; 4]) }], Some(Depth { image: &p.depth, clear: None }), |drawing| {
-                    some(drawing, Draw::Veil, &passes.veils)
-                });
-                cmd.after();
-                cmd.mark("veils");
-            }
-            let (gather, shade) = match (way, &self.own) {
-                (Way::Own(_), Some(own)) => (own.gather(), own.shade()),
-                _ => (&*passes.gather, &*passes.shade),
-            };
-            cmd.pixels(gather, &at, small[0], small[1]);
-            cmd.after();
-            cmd.mark("gather");
-            cmd.pixels(shade, &at, small[0], small[1]);
-            cmd.after();
-            cmd.mark("shade");
-            if let (Way::Own(_), Some(own)) = (way, &mut self.own) {
-                own.calm(&mut cmd, at, &trace.pictures)?;
-            }
-            if veiled {
-                let behind = match (way, &self.own) {
-                    (Way::Own(_), Some(own)) => own.lit().context("nothing behind the cloth")?,
-                    _ => &p.color,
-                };
-                cmd.pixels(&passes.hung, &[at, u64::from(behind.storage[0])], small[0], small[1]);
-                cmd.after();
-                cmd.mark("hung");
-            }
-            // The list of what to draw is only made when something is in view.
-            if !batches.is_empty() && things.iter().any(|it| it.flags & shared::PANES != 0) {
-                let behind = match (way, &self.own) {
-                    (Way::Own(_), Some(own)) => own.lit().context("nothing behind the glass")?,
-                    _ => &p.color,
-                };
-                cmd.draw(small[0], small[1], &[Target { image: behind, clear: None }], Some(Depth { image: &p.depth, clear: None }), |drawing| {
-                    drawing.with(&passes.panes, &[at, lists[2], args[2], u64::from(MOST_CLUSTERS)]).meshes_indirect(&trace.cluster_args, 32);
-                });
-                cmd.after();
-                cmd.mark("glass");
-            }
+            let p = &trace.pictures;
 
             cmd.ready(&trace.clean);
             match way {
                 Way::Own(_) => self.own.as_ref().context("its own way")?.grow(&mut cmd, at, &trace.pictures, &trace.clean)?,
                 Way::Network(quality) => {
-                    let (r, u, a, e) = (camera.turn * Vec3::X, camera.turn * Vec3::Z, camera.turn * Vec3::Y, camera.eye);
-                    let inputs = dlss::Inputs {
-                        color: &p.color,
-                        output: &trace.clean,
-                        depth: &p.far,
-                        motion: &p.motion,
-                        diffuse: &p.diffuse,
-                        specular: &p.specular,
-                        normal: &p.normal,
-                        distance: &p.distance,
-                        scatter: None,
-                        // Against 300 stacked pictures, fine detail correlates 0.74 with this sign and 0.65 with the other.
-                        jitter: (-jitter).to_array(),
-                        world_to_view: [r.x, u.x, a.x, 0.0, r.y, u.y, a.y, 0.0, r.z, u.z, a.z, 0.0, -e.dot(r), -e.dot(u), -e.dot(a), 1.0],
-                        view_to_clip: [1.0 / wide, 0.0, 0.0, 0.0, 0.0, 1.0 / tall, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, NEAR, 0.0],
-                        milliseconds: passed * 1000.0,
-                        reset: looks_new,
-                    };
+                    // Before the network: drop history inside surfaces repainted since its last picture. After it: limit the old colour.
+                    if repaint && !(self.repainted.is_empty() && self.missed.is_empty()) {
+                        correct(&mut cmd, trace, at, None);
+                    }
+                    let milliseconds = passed * self.turned.map_or(1, |it| number - it) as f32 * 1000.0;
+                    let inputs = network_inputs(p, &trace.clean, camera, self.size, jitter, milliseconds, looks_new);
                     self.network.as_mut().context("no network")?.run(&cmd, &inputs, quality)?;
                     cmd.after();
+                    if repaint {
+                        correct(&mut cmd, trace, at, Some(self.size));
+                    }
                 }
                 Way::Patience(turn, _) => {
                     #[repr(C)]
@@ -2333,7 +2476,7 @@ impl Renderer {
                 cmd.mark("smoke");
             }
             // The rays of the smoke were the last that say what they met.
-            let round = if wishes == 0 { None } else { trace.wishes.end(&cmd, &trace.cluster_args) };
+            let round = if wishes == 0 { None } else { trace.wishes.end(&cmd) };
             #[repr(C)]
             #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
             struct Wet {
@@ -2465,7 +2608,7 @@ impl Renderer {
                         sharp,
                         trace.pictures.far.sampled,
                         trace.pictures.motion.sampled,
-                        looks_new,
+                        looks_new || self.turned.is_some(),
                     ),
                     _ => sharp,
                 };
@@ -2485,6 +2628,7 @@ impl Renderer {
             Ok(round) => round,
             Err(error) => {
                 self.fresh = true;
+                self.aside.forget();
                 return Err(error);
             }
         };
@@ -2497,6 +2641,194 @@ impl Renderer {
             self.bent.retain(|_, it| it.last + 60 > number);
         }
         Ok(timings)
+    }
+
+    /// Draw what one camera sees, up to its light with all of the noise. Only the one that is `shown` tells how long each step took.
+    #[allow(clippy::too_many_arguments)]
+    fn see(&mut self, cmd: &mut Cmd, trace: &Tracing, at: u64, sight: &Sight, hair: &hair::Ready, way: Way, glass: bool, shown: bool) -> Result<()> {
+        let passes = &trace.passes;
+        let shapes = &self.shapes;
+        let p = &trace.pictures;
+        let small = p.size;
+        let Sight { eye, draws, batches, .. } = sight;
+        let veiled = sight.veiled();
+        let mark = |cmd: &mut Cmd, name| {
+            if shown {
+                cmd.mark(name);
+            }
+        };
+        let lists = [0, 1, 2].map(|it| trace.clusters.address + it * u64::from(MOST_CLUSTERS) * 8);
+        let args = [0, 1, 2].map(|it| trace.cluster_args.address + it * 16);
+        cmd.set(&trace.cluster_args, &[1024, 0, 1, 0, 1024, 0, 1, 0, 1024, 0, 1, 0]);
+        if !batches.is_empty() {
+            #[repr(C)]
+            #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+            struct Choose {
+                frame: u64,
+                batches: u64,
+                lists: u64,
+                args: u64,
+                least_error: f32,
+                room: u32,
+                count: u32,
+                spare: u32,
+            }
+            let count = batches.len() as u32;
+            let push = Choose {
+                frame: at,
+                batches: cmd.give(batches)?,
+                lists: lists[0],
+                args: args[0],
+                least_error: eye.pixel * self.blocks.coarse * blocks::PIXELS,
+                room: MOST_CLUSTERS,
+                count,
+                spare: 0,
+            };
+            cmd.after();
+            cmd.compute(&passes.choose, &push, [count.min(1024), count.div_ceil(1024), 1]);
+            cmd.after();
+            mark(cmd, "choose");
+        }
+        // Soft ground never leaves.
+        let patches_drawn = if sight.only.start == 0 { self.beds.draws().len() } else { 0 };
+        let patches_at = if patches_drawn > 0 { cmd.give(self.beds.draws())? } else { 0 };
+        let some = |drawing: &mut Drawing, wanted: Draw, pipeline: &Raster| {
+            let mut bound = false;
+            // Many of one shape behind each other, such as clods, are one draw.
+            let same = |a: &Shown, b: &Shown| a.0 + 1 == b.0 && a.1 == b.1 && a.2.len() == 1 && a.2 == b.2 && a.3 == b.3;
+            for row in draws.chunk_by(same) {
+                let (index, shape, ways, viewer) = &row[0];
+                let Some(shape) = shapes[shape.0 as usize].as_ref().and_then(Entry::shape) else { continue };
+                let mut here = false;
+                for (number, (part, way)) in shape.parts.iter().zip(ways).enumerate() {
+                    let count = if *viewer { part.count - part.around } else { part.count };
+                    if *way != wanted || count == 0 {
+                        continue;
+                    }
+                    #[repr(C)]
+                    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+                    struct Push {
+                        frame: u64,
+                        thing: u32,
+                        part: u32,
+                    }
+                    let push = Push { frame: at, thing: *index, part: number as u32 };
+                    if bound {
+                        drawing.push(&push);
+                    } else {
+                        drawing.with(pipeline, &push);
+                        bound = true;
+                    }
+                    if !here {
+                        drawing.indices(&shape.buffer, shape.index_at);
+                        here = true;
+                    }
+                    drawing.indexed(part.first, count, row.len() as u32, 0);
+                }
+            }
+        };
+        // Things that leave lie over a view that is there already, and only show where they are in front of it.
+        let clear = (sight.only.start == 0).then_some(0.0);
+        cmd.layout(
+            &[&p.visible, &p.veil, &p.surface, &p.color, &p.normal, &p.diffuse, &p.specular, &p.distance],
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::GENERAL,
+        );
+        cmd.draw(small[0], small[1], &[Target { image: &p.visible, clear: Some([0.0; 4]) }], Some(Depth { image: &p.depth, clear }), |drawing| {
+            if !batches.is_empty() {
+                for (kind, pipeline) in [&passes.solid_clusters, &passes.holed_clusters].into_iter().enumerate() {
+                    drawing.with(pipeline, &[at, lists[kind], args[kind], u64::from(MOST_CLUSTERS)]).meshes_indirect(&trace.cluster_args, kind as u64 * 16);
+                }
+            }
+            some(drawing, Draw::Solid, &passes.solid);
+            some(drawing, Draw::Holes, &passes.holes);
+            if patches_at != 0 {
+                for first in (0..patches_drawn).step_by(ROW_OF_GROUPS) {
+                    let push = [at, patches_at + first as u64 * 4];
+                    drawing.with(&passes.patches, &push).meshes((patches_drawn - first).min(ROW_OF_GROUPS) as u32);
+                }
+            }
+        });
+        cmd.after();
+        mark(cmd, "visible");
+        self.hairs.draw(cmd, at, hair, &p.visible, &p.depth)?;
+        mark(cmd, "hair");
+        if veiled {
+            cmd.draw(small[0], small[1], &[Target { image: &p.veil, clear: Some([0.0; 4]) }], Some(Depth { image: &p.depth, clear: None }), |drawing| {
+                some(drawing, Draw::Veil, &passes.veils)
+            });
+            cmd.after();
+            mark(cmd, "veils");
+        }
+        let (gather, shade) = match (way, &self.own) {
+            (Way::Own(_), Some(own)) => (own.gather(), own.shade()),
+            _ => (&*passes.gather, &*passes.shade),
+        };
+        cmd.pixels(gather, &at, small[0], small[1]);
+        cmd.after();
+        mark(cmd, "gather");
+        cmd.pixels(shade, &at, small[0], small[1]);
+        cmd.after();
+        mark(cmd, "shade");
+        if let (Way::Own(_), Some(own)) = (way, &mut self.own) {
+            own.calm(cmd, at, &trace.pictures)?;
+        }
+        if veiled {
+            let behind = match (way, &self.own) {
+                (Way::Own(_), Some(own)) => own.lit().context("nothing behind the cloth")?,
+                _ => &p.color,
+            };
+            cmd.pixels(&passes.hung, &[at, u64::from(behind.storage[0])], small[0], small[1]);
+            cmd.after();
+            mark(cmd, "hung");
+        }
+        // The list of what to draw is only made when something is in view.
+        if !batches.is_empty() && glass {
+            let behind = match (way, &self.own) {
+                (Way::Own(_), Some(own)) => own.lit().context("nothing behind the glass")?,
+                _ => &p.color,
+            };
+            draw_panes(cmd, trace, at, behind);
+            mark(cmd, "glass");
+        }
+        Ok(())
+    }
+
+    /// Mix the things that leave into the view behind them. `at` is the frame that they were drawn with.
+    fn lay_over(&self, cmd: &mut Cmd, trace: &Tracing, at: u64, sight: &Sight, glass: bool) {
+        #[repr(C)]
+        #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+        struct Push {
+            frame: u64,
+            onto: [u32; 7],
+            spare: u32,
+        }
+        let p = &trace.pictures;
+        let onto = [&p.color, &p.normal, &p.diffuse, &p.specular, &p.distance, &p.motion, &p.far].map(|it| it.storage[0]);
+        cmd.pixels(&trace.passes.leave, &Push { frame: at, onto, spare: 0 }, p.size[0], p.size[1]);
+        cmd.after();
+        if glass && !sight.batches.is_empty() {
+            draw_panes(cmd, trace, at, &p.color);
+        }
+    }
+
+    /// Tell every part where the paint is that it wore before. `old` says of each paint whether it changed in
+    /// an earlier trace, and of one material the first counts. Returns where those paints are, and the slot of every material.
+    fn mark<'a>(&self, cmd: &mut Cmd, parts: &mut [shared::Part], old: impl Iterator<Item = (MaterialId, &'a pack::Material, bool)>) -> Result<[u64; 2]> {
+        let mut slots = vec![0u32; self.materials.len()];
+        let mut paints = Vec::new();
+        for (id, paint, earlier) in old {
+            let slot = &mut slots[id.0 as usize];
+            if *slot == 0 {
+                paints.push(self.looks.bytes(paint, |name| self.textures.get(name).map(|it| it.sampled))?.0);
+                *slot = paints.len() as u32 | if earlier { shared::EARLIER } else { 0 };
+            }
+        }
+        // Beside the number of the material, so that whoever reads that has both. Only ground that gives way asks the list.
+        for part in parts {
+            part.previous = slots[part.material as usize];
+        }
+        Ok([cmd.give(paints.as_flattened())?, cmd.give(&slots)?])
     }
 
     /// Whether it needs points of its own: it has bones, or it is ground that gives way with triangles fine enough to show that.
@@ -2806,6 +3138,98 @@ fn lamp(from: &Lamp) -> shared::Lamp {
     }
 }
 
+fn far_from(last: &shared::View, camera: &Camera) -> bool {
+    let (eye, ahead, right) = (Vec3::from(last.eye), Vec3::from(last.ahead), Vec3::from(last.right).length());
+    let wide = (camera.width / 2.0).tan();
+    eye.distance(camera.eye) > 1.5 || ahead.dot(camera.turn * Vec3::Y) < 0.6 || !(0.7..1.4).contains(&(wide / right))
+}
+
+/// How a camera looks at a picture of `size`, a little beside the middle of every pixel.
+fn view_of(camera: &Camera, size: [u32; 2], small: [u32; 2], jitter: Vec2) -> shared::View {
+    let wide = (camera.width / 2.0).tan();
+    let tall = wide * size[1] as f32 / size[0] as f32;
+    let axis = |side: Vec3, size: f32| (camera.turn * side * size).to_array();
+    shared::View {
+        eye: camera.eye.to_array(),
+        near: NEAR,
+        right: axis(Vec3::X, wide),
+        up: axis(Vec3::Z, tall),
+        ahead: axis(Vec3::Y, 1.0),
+        jitter: [jitter.x / small[0] as f32, jitter.y / small[1] as f32],
+    }
+}
+
+impl shared::Frame {
+    /// The same for a view that is drawn into other pictures.
+    fn into(self, p: &Pictures) -> Self {
+        Self {
+            color_out: p.color.storage[0],
+            normal_out: p.normal.storage[0],
+            diffuse_out: p.diffuse.storage[0],
+            specular_out: p.specular.storage[0],
+            motion_out: p.motion.storage[0],
+            distance_out: p.distance.storage[0],
+            far: p.far.sampled,
+            far_out: p.far.storage[0],
+            ..self
+        }
+    }
+}
+
+/// What the network reads of one view.
+fn network_inputs<'a>(p: &'a Pictures, output: &'a Image, camera: &Camera, size: [u32; 2], jitter: Vec2, milliseconds: f32, reset: bool) -> dlss::Inputs<'a> {
+    let wide = (camera.width / 2.0).tan();
+    let tall = wide * size[1] as f32 / size[0] as f32;
+    let (r, u, a, e) = (camera.turn * Vec3::X, camera.turn * Vec3::Z, camera.turn * Vec3::Y, camera.eye);
+    dlss::Inputs {
+        color: &p.color,
+        output,
+        depth: &p.far,
+        motion: &p.motion,
+        diffuse: &p.diffuse,
+        specular: &p.specular,
+        normal: &p.normal,
+        distance: &p.distance,
+        scatter: None,
+        // Against 300 stacked pictures, fine detail correlates 0.74 with this sign and 0.65 with the other.
+        jitter: (-jitter).to_array(),
+        world_to_view: [r.x, u.x, a.x, 0.0, r.y, u.y, a.y, 0.0, r.z, u.z, a.z, 0.0, -e.dot(r), -e.dot(u), -e.dot(a), 1.0],
+        view_to_clip: [1.0 / wide, 0.0, 0.0, 0.0, 0.0, 1.0 / tall, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, NEAR, 0.0],
+        milliseconds,
+        reset,
+    }
+}
+
+/// Take the old colour of repainted materials away, see repaint.slang. First per input pixel out of what the network is about to read, and
+/// after it with `size` out of the finished picture.
+fn correct(cmd: &mut Cmd, trace: &Tracing, at: u64, size: Option<[u32; 2]>) {
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct Push {
+        frame: u64,
+        diffuse: u32,
+        color: u32,
+        out: u32,
+        motion: u32,
+        size: [u32; 2],
+    }
+    let p = &trace.pictures;
+    let out = if size.is_some() { trace.clean.storage[0] } else { u32::MAX };
+    let size = size.unwrap_or(p.size);
+    let push = Push { frame: at, diffuse: p.diffuse.sampled, color: p.color.sampled, out, motion: p.motion.sampled, size };
+    cmd.pixels(&trace.passes.repaint, &push, size[0], size[1]);
+    cmd.after();
+}
+
+/// The glass among the clusters that were chosen last, over what is behind it.
+fn draw_panes(cmd: &mut Cmd, trace: &Tracing, at: u64, behind: &Image) {
+    let (p, clusters, args) = (&trace.pictures, trace.clusters.address + 2 * u64::from(MOST_CLUSTERS) * 8, trace.cluster_args.address + 32);
+    cmd.draw(p.size[0], p.size[1], &[Target { image: behind, clear: None }], Some(Depth { image: &p.depth, clear: None }), |drawing| {
+        drawing.with(&trace.passes.panes, &[at, clusters, args, u64::from(MOST_CLUSTERS)]).meshes_indirect(&trace.cluster_args, 32);
+    });
+    cmd.after();
+}
+
 /// The same as [`instance`], but rays ask at each triangle whether it is there, because patches of ground that gives way lie over it.
 fn asks(accel: u64, rows: [[f32; 4]; 3], index: u32, mask: u8) -> vk::AccelerationStructureInstanceKHR {
     let flags = vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE | vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE;
@@ -2834,6 +3258,8 @@ fn inside(view: &shared::View, at: Vec3, radius: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
@@ -2854,5 +3280,68 @@ mod tests {
         assert_eq!(kinds.defines().unwrap(), ["PRUNE_KINDS", "KIND_plain", "KIND_skin"]);
         kinds.wear("skin");
         assert_eq!(kinds.defines(), None, "nothing new");
+    }
+
+    /// On a machine without a graphics card set HEAVEN_NO_CARD=1.
+    #[test]
+    fn only_materials_that_changed_go_to_the_card_again() {
+        if std::env::var_os("HEAVEN_NO_CARD").is_some() {
+            return;
+        }
+        let mut gpu = Gpu::new(None).unwrap();
+        let mut renderer = Renderer::new(&mut gpu, &engine_shaders_dir(), [64, 64], Settle::Patience(1)).unwrap();
+        let plain = |bright: f32| pack::Material { kind: "plain".into(), values: BTreeMap::from([("color".into(), vec![bright; 3])]), ..Default::default() };
+        let mut wears = plain(0.5);
+        wears.textures.insert("color_map".into(), "sign".into());
+        let ids = [plain(0.1), wears, plain(0.2), plain(0.3)].map(|it| renderer.material(it));
+        let frame = Frame { camera: Camera::looking(Vec3::new(0.0, -3.0, 1.0), Vec3::ZERO, 0.4), ..Default::default() };
+        // Draws, and says where the materials are after a look at whether the card knows all of them.
+        let draw = |gpu: &mut Gpu, renderer: &mut Renderer| {
+            renderer.draw(gpu, &frame).unwrap();
+            assert!(renderer.packed_materials(false).unwrap().is_empty(), "nothing is left to tell");
+            let wanted: Vec<_> = renderer.packed_materials(true).unwrap().into_iter().map(|it| it.1).collect();
+            let size = wanted.as_flattened().len();
+            let back = gpu.buffer("back", size as u64, Reach::Read).unwrap();
+            let buffer = renderer.material_buffer.as_ref().unwrap();
+            gpu.once(|cmd| {
+                cmd.copy(buffer, 0, &back, 0, size as u64);
+                cmd.after();
+                Ok(())
+            })
+            .unwrap();
+            assert!(back.read()[..size] == *wanted.as_flattened(), "the card knows every material as it is");
+            buffer.address
+        };
+        let stale = |renderer: &Renderer| renderer.packed_materials(false).unwrap().into_iter().map(|it| it.0).collect::<Vec<_>>();
+
+        let first = draw(&mut gpu, &mut renderer);
+        renderer.repaint(ids[0], plain(0.9));
+        renderer.repaint(ids[2], plain(0.8));
+        renderer.repaint(ids[3], plain(0.7));
+        assert_eq!(stale(&renderer), [0, 2, 3], "only what was painted");
+        assert_eq!(draw(&mut gpu, &mut renderer), first, "the buffer stays");
+
+        let sign = renderer.canvas(&gpu, [4, 4]).unwrap();
+        renderer.name_image("sign", sign).unwrap();
+        assert_eq!(stale(&renderer), [1], "only who wears the texture");
+        assert_eq!(draw(&mut gpu, &mut renderer), first, "the buffer stays");
+        renderer.drop_image(sign);
+        assert_eq!(stale(&renderer), [1], "it is gone for who wore it");
+        assert_eq!(draw(&mut gpu, &mut renderer), first, "the buffer stays");
+
+        renderer.repaint(ids[2], pack::Material { kind: "nothing".into(), ..Default::default() });
+        for _ in 0..2 {
+            assert!(renderer.draw(&mut gpu, &frame).is_err(), "a look that is not there is told until somebody repairs it");
+        }
+        renderer.repaint(ids[2], plain(0.6));
+        draw(&mut gpu, &mut renderer);
+
+        // One more than there is room for, and then one that fits again.
+        renderer.material(plain(0.4));
+        let larger = draw(&mut gpu, &mut renderer);
+        renderer.material(plain(0.45));
+        assert_eq!(stale(&renderer), [5]);
+        assert_eq!(draw(&mut gpu, &mut renderer), larger, "there is room for more");
+        renderer.close(&gpu);
     }
 }

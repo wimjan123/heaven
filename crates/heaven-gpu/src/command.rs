@@ -431,6 +431,13 @@ impl Cmd<'_> {
         unsafe { self.device().cmd_copy_buffer(self.raw, from.raw, to.raw, &[vk::BufferCopy { src_offset: from_at, dst_offset: to_at, size }]) };
     }
 
+    /// New bytes for a part of a buffer that the pictures before may still read. What comes next sees them after [`Cmd::after`].
+    pub fn write<T: bytemuck::NoUninit>(&mut self, data: &[T], to: &Buffer, at: u64) -> Result<()> {
+        let (block, from) = self.keep(data)?;
+        self.copy(&self.gpu.slots[self.gpu.slot].scratch[block], from as u64, to, at, size_of_val(data) as u64);
+        Ok(())
+    }
+
     pub fn fill(&self, buffer: &Buffer, value: u32) {
         // SAFETY: as in `copy`.
         unsafe { self.device().cmd_fill_buffer(self.raw, buffer.raw, 0, vk::WHOLE_SIZE, value) };

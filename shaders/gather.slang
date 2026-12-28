@@ -18,6 +18,7 @@ struct Push { Frame *frame; }
 // a step out of the picture tells the network so.
 float2 moved(Frame *frame, float3 at, float3 old)
 {
+    if (frame.pace > 1) old = at + (old - at) * frame.pace;
     float3 is = frame.now.see(at), was = frame.before.see(old);
     if (!(was.z > frame.before.near)) return 2.0 * frame.size;
     return clamp((was.xy - is.xy) * frame.size, -2.0 * float2(frame.size), 2.0 * float2(frame.size));
@@ -169,11 +170,27 @@ void gather(uint3 id : SV_DispatchThreadID)
     }
     Surface surface = Surface.of(spot);
     Surface film_top = surface;
+    float changed = 0;
     // One surface_of call site keeps the compiler and driver from duplicating every look.
     for (uint layer = 0; layer < 5 + SHEETS; layer++)
     {
         Surface it = surface_of(frame, cur, cur_spot);
         if (hers && layer == 0 && frame.powder > 0) it = powdered(frame, it, cur_spot, (thing.flags & HAIR) != 0);
+        bool earlier;
+        Material *previous = previous_paint(frame, cur, earlier);
+        if (previous != nullptr)
+        {
+            Surface prior = surface_at(previous, cur_spot);
+            // The same snow lies on both.
+            if (hers && layer == 0 && frame.powder > 0) prior = powdered(frame, prior, cur_spot, (thing.flags & HAIR) != 0);
+            float3 step = max(abs(it.color - prior.color), abs(it.glow - prior.glow) * frame.exposure);
+            float amount = max(step.x, max(step.y, step.z));
+            if (any(pack(it).xzw != pack(prior).xzw) || it.rough != prior.rough) amount = 1;
+            // Up to 1 for a change in this picture and above that for an earlier one, also after this is rounded to 16 bits.
+            amount = min(amount, 1);
+            if (amount > 0.0005 && earlier) amount = 1 + max(amount, 0.002);
+            changed = max(changed, amount);
+        }
         if (!based)
         {
             if (layer == 0)
@@ -241,7 +258,12 @@ void gather(uint3 id : SV_DispatchThreadID)
         uint2 told = hang_up(hung, hung_way);
         if (hers) told.y |= UNDER_THIN;
         written_numbers[frame.veil_out][pixel] = uint4(told, 0, 0);
-        if (empty) { nothing(frame, pixel, ray); return; }
+        if (empty)
+        {
+            nothing(frame, pixel, ray);
+            if (changed > 0) images[frame.diffuse_out][pixel].a = 1 + changed;
+            return;
+        }
     }
 
     float3 is = frame.now.see(spot.at);
@@ -259,7 +281,8 @@ void gather(uint3 id : SV_DispatchThreadID)
 #ifndef SPLIT
     matte = matte * (1.0 - hung.a) + hung.rgb;
 #endif
-    images[frame.diffuse_out][pixel] = float4(matte, 1);
+    // Alpha carries repaint coverage through shade to the reconstruction filter.
+    images[frame.diffuse_out][pixel] = float4(matte, 1 + changed);
 #ifdef SPLIT
     // How far away this spot was in the last picture. Our own way finds somebody back by it who walks towards the lens.
     images[frame.specular_out][pixel] = float4(surface.model == STRAND ? 0.3 : mirror, frame.before.see(old).z);
