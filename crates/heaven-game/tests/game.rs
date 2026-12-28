@@ -1421,6 +1421,24 @@ fn beside(game: &mut Game, plan: &Plan, now: &mut f64, seconds: f64, feet: impl 
 }
 
 #[test]
+fn a_stand_in_closes_the_gap_when_the_guide_stops_inside_the_cue_radius() {
+    let (_folder, mut game, plan) = led("waits_near", &leads(), json!([])).unwrap();
+    let mut now = 0.0;
+    let stays = plan.stands(1.0)[0].1.at;
+    beside(&mut game, &plan, &mut now, 7.0, |_| stays);
+    let near = heaven_game::staging::Reach::Near { who: "Two".into(), within: 10.0 };
+    let at = game.play.story.now.as_ref().unwrap().at.clone();
+    Arc::make_mut(&mut game.staging).waits.insert(at, (near, 0.0));
+    let there = around(&plan, game.play.second(&plan));
+    assert_eq!(game.companion.pace(), 0.0);
+    assert!(game.waits_at(&there).is_some());
+    let stopped = game.play.second(&plan);
+    game.until(&plan, now + 0.75, &there);
+    assert!((game.play.second(&plan) - stopped).abs() < 1e-6, "a late picture must not move either foot");
+    assert!(!game.leads(&plan, None, &there, 1.0 / 30.0), "the guide still waits for him");
+}
+
+#[test]
 fn whoever_leads_waits_for_him_and_her_words_come_later_and_whole() {
     let (_folder, mut game, plan) = led("led", &leads(), json!([])).unwrap();
     let mut now = 0.0;

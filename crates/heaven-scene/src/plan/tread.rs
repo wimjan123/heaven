@@ -114,7 +114,8 @@ impl Plan {
     pub fn speaks(&self, seconds: Range<f64>) -> bool {
         let sounds = &self.file.sounds;
         let begun = &sounds[..sounds.partition_point(|it| it.at < seconds.end)];
-        begun.iter().any(|it| (!it.speaker.is_empty() || !it.who.is_empty() || it.seconds > WHOLE) && it.at + it.seconds > seconds.start)
+        // A step can have a source (`who`) as well. Only a spoken line has a speaker.
+        begun.iter().any(|it| (!it.speaker.is_empty() || it.seconds > WHOLE) && it.at + it.seconds > seconds.start)
     }
 }
 
@@ -157,7 +158,7 @@ mod tests {
             "cast": [{"name": "Anna", "class": "Anna.Anna_C", "present": [0, 90], "viewer": false, "stays": false, "clips": [body]}],
             "props": [{"name": "Ball", "mesh": "Ball", "material": "", "size": [1, 1, 1], "file": "Prop.bin"}],
             "touches": [{"who": "Anna", "part": "hand_l", "at": 15, "until": 20}],
-            "sounds": [{"asset": "Step", "at": 0.2, "seconds": 0.3}, {"asset": "Voice", "at": 1.0, "seconds": 0.5, "speaker": "Anna"}]
+            "sounds": [{"asset": "Step", "at": 0.2, "seconds": 0.3, "who": "Anna"}, {"asset": "Voice", "at": 1.0, "seconds": 0.5, "speaker": "Anna"}]
         });
         std::fs::write(folder.join("plan.json"), plan.to_string()).unwrap();
         let mut plan = Plan::open(&folder.join("plan.json"), |_| anyhow::bail!("nobody speaks")).unwrap();

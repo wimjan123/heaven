@@ -348,7 +348,11 @@ impl Mind {
             // Away from him first, and past his other side when there is no room.
             let own = if side > 0.0 { side - PASSES } else { side + PASSES };
             let other = if side > 0.0 { side + PASSES } else { side - PASSES };
-            self.aside = [own, other].into_iter().find(|it| it.abs() <= ASIDE && track.has_room(here, *it, sees.room)).unwrap_or(0.0);
+            self.aside = [own, other]
+                .into_iter()
+                .map(|by| by.clamp(-ASIDE, ASIDE))
+                .find(|by| (side - by).abs() >= ASIDE && track.has_room(here, *by, sees.room))
+                .unwrap_or(0.0);
         }
         self.aside == 0.0 && self.blocked < leads.yields
     }
@@ -364,7 +368,7 @@ impl Mind {
         }
         let glances = self.lags > 0.0 && !self.gone && self.lags % GLANCES.0 < GLANCES.1;
         // On a stair she looks where she goes.
-        self.looks = stands || (glances || self.answers > 0.0) && (self.pace == 0.0 || track.is_level(here, 0.7));
+        self.looks = (stands || glances || self.answers > 0.0) && (self.pace == 0.0 || track.is_level(here, 0.7));
     }
 
     fn goes(&mut self, leads: &Leads, track: &Track, here: f32, lag: f32, stands: bool, seconds: f32) -> f32 {
@@ -406,6 +410,12 @@ pub struct Companion {
 }
 
 impl Companion {
+    /// Two flights of a stair can be near one another across the rail and far apart on foot.
+    /// While she waits for him along the way, the stand-in must keep closing that gap.
+    pub(crate) fn reach(&self, who: &str, within: f32) -> f32 {
+        if self.mind.waits && self.reacts.as_ref().is_some_and(|it| it.who == who) { within.min(1.0) } else { within }
+    }
+
     /// She leads nobody now, and later she begins again.
     pub(crate) fn rests(&mut self) {
         (self.mind, self.reacts) = (Mind::default(), None);
@@ -445,20 +455,20 @@ impl Game {
         self.led_in(plan)?;
         let leads = self.staging.companion.as_ref()?;
         let at = around.people.iter().find(|it| it.0 == leads.who)?.1;
-        Some((at + Vec3::Z * HEAD, leads.near * 0.8))
+        Some((at + Vec3::Z * HEAD, self.companion.reach(&leads.who, leads.near * 0.8)))
     }
 
     /// Lets whoever leads him heed where he is, before the story goes on for so many seconds.
-    pub(crate) fn heeds(&mut self, plan: &Plan, around: &Around, seconds: f32) {
+    pub(crate) fn heeds(&mut self, plan: &Plan, around: &Around, now: f64, seconds: f32) {
         if self.staging.companion.is_none() {
             return;
         }
-        if self.heeded(plan, around, seconds).is_none() {
+        if self.heeded(plan, around, now, seconds).is_none() {
             self.companion.rests();
         }
     }
 
-    fn heeded(&mut self, plan: &Plan, around: &Around, seconds: f32) -> Option<()> {
+    fn heeded(&mut self, plan: &Plan, around: &Around, now: f64, seconds: f32) -> Option<()> {
         let staging = self.staging.clone();
         let leads = staging.companion.as_ref()?;
         let track = self.companion.track(plan, self.led_in(plan)?, &leads.who)?;
@@ -484,7 +494,10 @@ impl Game {
         let mind = &self.companion.mind;
         let reacts = Reacts { who: leads.who.clone(), looks: mind.looks.then_some(eye), aside: mind.aside, waits: mind.pace == 0.0 };
         self.companion.reacts = Some(reacts);
-        self.play.drifts(f64::from(seconds) - f64::from(went));
+        // A walk advances at most a quarter second per picture. When she stops, hold her
+        // feet for the whole time on the clock, even if a picture came later than that.
+        let elapsed = if mind.pace == 0.0 { (now - self.play.now()).max(0.0) } else { f64::from(seconds) };
+        self.play.drifts(elapsed - f64::from(went));
         Some(())
     }
 }
@@ -606,6 +619,27 @@ mod tests {
         go(&mut mind, &track, &mut frame, 0.5, false, |at| at + Vec3::Y * 3.0);
         go(&mut mind, &track, &mut frame, 3.0, false, |at| at + Vec3::Y * 1.2);
         assert!(mind.pace > 0.9, "{}", mind.pace);
+    }
+
+    #[test]
+    fn she_goes_around_somebody_exactly_in_the_middle_if_one_side_is_clear() {
+        let track = track(|_, _| (), 0..0);
+        for side in [-1.0, 1.0] {
+            let mut mind = Mind::default();
+            let sees = Sees { feet: track.at(130.0), attends: false, room: &|at| at.x * side > 0.0 };
+            mind.tick(&leads(), &track, 100.0, &sees, STEP);
+            assert!((mind.aside + ASIDE * side).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn she_watches_the_stairs_until_both_feet_are_down() {
+        let track = track(|frame, it| it.lies.at.z = -0.02 * frame as f32, 0..0);
+        let (mut mind, mut frame) = (Mind::default(), 100.0);
+        go(&mut mind, &track, &mut frame, STEP, false, |_| Vec3::Y * -5.0);
+        assert!(mind.pace > 0.0 && !mind.looks);
+        go(&mut mind, &track, &mut frame, 1.5, false, |_| Vec3::Y * -5.0);
+        assert!(mind.pace == 0.0 && mind.looks);
     }
 
     #[test]

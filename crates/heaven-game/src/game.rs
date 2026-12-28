@@ -519,7 +519,7 @@ impl Game {
         self.stands_in = false;
         self.play.asked();
         if !self.is_directed(plan) {
-            self.heeds(plan, around, seconds);
+            self.heeds(plan, around, now, seconds);
         }
         self.play.until(plan, now, &mut self.happened);
         self.look(around, plan);
@@ -675,7 +675,10 @@ impl Game {
                 let faces = spot.turned.then(|| spot.lies.at + spot.lies.ahead() * crate::staging::REACHES + Vec3::Z * 1.3);
                 Some((spot.lies.at + Vec3::Z * 1.3, spot.reach() * 0.6, faces))
             }
-            Reach::Near { who, within } => Some((around.people.iter().find(|it| it.0 == *who)?.1 + Vec3::Z * 1.55, within * 0.8, None)),
+            Reach::Near { who, within } => {
+                let at = around.people.iter().find(|it| it.0 == *who)?.1 + Vec3::Z * 1.55;
+                Some((at, self.companion.reach(who, within * 0.8), None))
+            }
         }
     }
 
