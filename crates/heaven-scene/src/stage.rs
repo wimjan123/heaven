@@ -21,6 +21,7 @@ use heaven_render::{Camera, Frame, Lamp, LampKind, Lens, Renderer, ShapeId, Thin
 
 use crate::{
     Cast, Climate, Library, Mood, Moods, Store,
+    air::Breath,
     atlas::Atlas,
     before::{at_lips, brought, follows},
     body::Body,
@@ -55,9 +56,9 @@ struct Prop {
 }
 
 /// Where somebody stands in a room, for each of these places in turn. None for a place of which nobody knows what is solid, and nothing
-/// for a scene without an hour or a weather: snow and haze come from above without any wind as well.
-fn sheltered<'a>(reel: &Reel, store: &Store, own: &Path, atlas: &Atlas, data: &Path, places: impl Iterator<Item = &'a str>) -> Vec<Option<(Ground, Shelter)>> {
-    if reel.is_empty() {
+/// for a scene without weather or visible breath.
+fn sheltered<'a>(needed: bool, store: &Store, own: &Path, atlas: &Atlas, data: &Path, places: impl Iterator<Item = &'a str>) -> Vec<Option<(Ground, Shelter)>> {
+    if !needed {
         return Vec::new();
     }
     let one = |name| match Ground::open(store, data, own, atlas, name) {
@@ -151,6 +152,10 @@ struct Next {
     actors: Vec<String>,
 }
 
+fn needs_shelter(reel: &Reel, place: &Place, next: &[Next]) -> bool {
+    !reel.is_empty() || place.air.has_breath() || next.iter().any(|it| it.place.air.has_breath())
+}
+
 pub struct Stage {
     pub plan: Plan,
     pub place: Place,
@@ -158,6 +163,7 @@ pub struct Stage {
     /// The place that the last picture was in.
     was: String,
     bodies: Vec<Option<Body>>,
+    breaths: Vec<Breath>,
     /// What everybody has on now, and what they change into later, whole and ready.
     closets: Vec<Closet>,
     props: Vec<Prop>,
@@ -180,7 +186,7 @@ pub struct Stage {
     fails: Option<String>,
     /// Goes up when somebody changed that in the data.
     pub round: u32,
-    /// Where somebody stands in a room, for each place in turn. Only for a scene that asks for an hour or a weather.
+    /// Where somebody stands in a room, for wind, snow and breath.
     shelters: Vec<Option<(Ground, Shelter)>>,
     /// Only lamps with one of these in their name burn, to see what each one does. All of them when it is empty.
     pub only: Vec<String>,
@@ -312,7 +318,7 @@ impl Stage {
             next.push(Next { name, place, lies, actors });
         }
         let maps = std::iter::once(plan.place_at(0.0)).chain(next.iter().map(|it: &Next| it.name.as_str()));
-        let shelters = sheltered(&reel, &store, &library.own, &atlas, &root.join("BuildData"), maps);
+        let shelters = sheltered(needs_shelter(&reel, &place, &next), &store, &library.own, &atlas, &root.join("BuildData"), maps);
         let staged: serde_json::Value = if trail::exists(&told) {
             serde_json::from_slice(&trail::read(&told)?).with_context(|| told.display().to_string())?
         } else {
@@ -413,6 +419,7 @@ impl Stage {
             next,
             was: String::new(),
             bodies,
+            breaths: Vec::new(),
             closets,
             props,
             moment: Moment::default(),
@@ -487,7 +494,10 @@ impl Stage {
         if let Some(next) = next {
             self.moment.go(&self.next[next].lies);
         }
-        frame.cut |= !self.was.is_empty() && self.was != here;
+        if !self.was.is_empty() && self.was != here {
+            frame.cut = true;
+            self.breaths.clear();
+        }
         self.was = here;
         for (who, lies) in &self.moves {
             let Some(index) = self.plan.cast().position(|it| it.name == *who) else { continue };
@@ -560,10 +570,17 @@ impl Stage {
         } else {
             Vec3::ZERO
         };
-        let shelter = self.shelters.get(next.map_or(0, |it| it + 1)).and_then(Option::as_ref).filter(|_| gust != Vec3::ZERO);
+        let breath = air.has_breath() && lit("Smoke");
+        if !breath || passed.is_none() {
+            self.breaths.clear();
+        }
+        if breath {
+            self.breaths.resize_with(self.bodies.len(), Breath::default);
+        }
+        let shelter = self.shelters.get(next.map_or(0, |it| it + 1)).and_then(Option::as_ref).filter(|_| breath || gust != Vec3::ZERO);
 
-        for ((body, person), who) in self.bodies.iter_mut().zip(&moment.people).zip(self.plan.cast()) {
-            let Some(body) = body.as_mut().filter(|_| {
+        for (index, ((body, person), who)) in self.bodies.iter_mut().zip(&moment.people).zip(self.plan.cast()).enumerate() {
+            let mouth = if let Some(body) = body.as_mut().filter(|_| {
                 person.present
                     && !person.body.is_empty()
                     && !(self.alone
@@ -571,18 +588,25 @@ impl Stage {
                         && self.carry.is_none()
                         && !self.stride.as_ref().is_some_and(Walks::is_on)
                         && !self.mounts.iter().any(|it| it.0 == who.name))
-            }) else {
-                continue;
+            }) {
+                let switches = worn.iter().filter(|it| it.who == who.name).filter_map(|it| Some((it.switch, it.state?))).collect();
+                let head = person.body[0].at + Vec3::Z * 1.4;
+                let indoors = shelter.is_some_and(|(ground, shelter)| {
+                    ground.solids.fetch(head, 9.0);
+                    shelter.is_indoors(&ground.solids, head)
+                });
+                frame.wind =
+                    shelter.filter(|_| !indoors && gust != Vec3::ZERO).map_or(Vec3::ZERO, |(ground, _)| gust * Shelter::lee(&ground.solids, head, gust));
+                // While somebody plays, his own camera is in the picture and not the staged one.
+                let lens = self.lens.or(moment.view.as_ref().filter(|_| !self.alone).map(|it| it.at));
+                body.stand(person, &switches, lens, passed, frame);
+                if breath && !indoors && body.shows_head(person, lens) { body.mouth() } else { None }
+            } else {
+                None
             };
-            let switches = worn.iter().filter(|it| it.who == who.name).filter_map(|it| Some((it.switch, it.state?))).collect();
-            let head = person.body[0].at + Vec3::Z * 1.4;
-            frame.wind = shelter.map_or(Vec3::ZERO, |(ground, shelter)| {
-                ground.solids.fetch(head, 9.0);
-                if shelter.is_indoors(&ground.solids, head) { Vec3::ZERO } else { gust * Shelter::lee(&ground.solids, head, gust) }
-            });
-            // While somebody plays, his own camera is in the picture and not the staged one.
-            let lens = self.lens.or(moment.view.as_ref().filter(|_| !self.alone).map(|it| it.at));
-            body.stand(person, &switches, lens, passed, frame);
+            if breath {
+                air.breathe_for(index as u64, &mut self.breaths[index], mouth, &climate, passed, frame);
+            }
         }
 
         let dances = 0.36 * (second * 35.2).sin() + 0.31 * (second * 57.0).cos() + 0.33 * (second * 18.0).sin();
@@ -999,11 +1023,6 @@ impl Stage {
     pub fn refresh(&mut self, gpu: &mut Gpu, renderer: &mut Renderer, library: &mut Library) -> Result<()> {
         if let Some((reel, moods)) = if live::is_on() { self.sky.take() } else { self.sky.now()? } {
             (self.reel, self.moods) = (reel, moods);
-            if self.shelters.is_empty() {
-                let data = library.root().join("BuildData");
-                let maps = std::iter::once(self.plan.place_at(0.0)).chain(self.next.iter().map(|it| it.name.as_str()));
-                self.shelters = sheltered(&self.reel, &library.store, &library.own, &Atlas::open(&data)?, &data, maps);
-            }
             self.round += 1;
         }
         if (if live::is_on() { self.grips.take() } else { self.grips.now()? }).is_some() {
@@ -1020,6 +1039,11 @@ impl Stage {
             if place.refresh(gpu, renderer, library)? {
                 self.prints.iter_mut().filter(|it| it.place == *name).for_each(|it| it.find(|names| place.numbers(names)));
             }
+        }
+        if self.shelters.is_empty() && needs_shelter(&self.reel, &self.place, &self.next) {
+            let data = library.root().join("BuildData");
+            let maps = std::iter::once(name.as_str()).chain(self.next.iter().map(|it| it.name.as_str()));
+            self.shelters = sheltered(true, &library.store, &library.own, &Atlas::open(&data)?, &data, maps);
         }
         Ok(())
     }
@@ -1160,7 +1184,7 @@ mod tests {
         let (store, atlas, sorts) = (Store::new(&folder), Atlas::open(&folder).unwrap(), Sorts::open(&folder).unwrap());
         let made = |climate: serde_json::Value| {
             let reel = Reel::new(sorts.clone(), climate::asked(&serde_json::json!({ "climate": climate })).unwrap()).unwrap();
-            sheltered(&reel, &store, &folder, &atlas, &folder, ["Hut", "Nowhere"].into_iter())
+            sheltered(!reel.is_empty(), &store, &folder, &atlas, &folder, ["Hut", "Nowhere"].into_iter())
         };
         let shelters = made(serde_json::json!({"weather": "snow"}));
         let nothing = made(serde_json::Value::Null);
