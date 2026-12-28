@@ -550,6 +550,11 @@ impl Playing {
         self.hold();
         // A picture is seen about one picture after it is drawn, so it shows what will sound then.
         let happened = !still && self.table.until(second + self.lead)?;
+        let active = !still && self.window.has_focus() && self.table.game.menu.pad.is_some() && self.walks();
+        if let Some(pads) = &mut self.pads {
+            let game = &self.table.game;
+            pads.rumble(game.ride.as_ref().filter(|_| active).map(|it| it.rumble()).unwrap_or_default());
+        }
         self.table.game.notes.drain(..).for_each(|it| tell::log(&it));
         if !self.table.game.menu.holds_back() {
             self.goes = self.goes.take().or(self.table.over(second)?.map(Goes::On));
@@ -844,8 +849,14 @@ impl Playing {
         let seconds = self.listened.elapsed().as_secs_f32().min(0.1);
         self.listened = Instant::now();
         let Some(pads) = &mut self.pads else { return Ok(true) };
+        let before = pads.active();
         let (news, make) = (pads.listen(), pads.make());
+        if pads.active() != before {
+            // Held buttons and the stick/trigger takeover latch belonged to the old device.
+            self.pad.rest();
+        }
         [self.pad.left, self.pad.right] = pads.sticks();
+        self.pad.triggers = pads.triggers();
         self.table.game.menu.can.pad = make;
         // Somebody who does something else on his computer does not play.
         if !self.window.has_focus() {

@@ -43,7 +43,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use ash::vk;
-pub use bed::{Pressed, Soft, clod, dust, scatter};
+pub use bed::{Pressed, Soft, clod, dust, scatter, trail_dust};
 use blocks::{Blocks, Eye};
 pub use flakes::Flakes;
 pub use flesh::{FIRM, Firm, Flesh, cores, firm};

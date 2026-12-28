@@ -148,6 +148,8 @@ pub struct Pad {
     /// As it says so itself, to the right and up.
     pub left: Vec2,
     pub right: Vec2,
+    /// Left and right trigger travel, zero to one. The menu still sees button presses.
+    pub triggers: [f32; 2],
     /// He pulls the trigger to run, or pressed the stick and runs until he stands still.
     pub pulls: bool,
     pub runs: bool,
@@ -259,8 +261,9 @@ impl Pad {
     /// takes nothing over from the mouse.
     pub fn takes(&mut self) -> bool {
         let far = self.left.length().max(self.right.length());
+        let pull = self.triggers[0].max(self.triggers[1]);
         let was = self.out;
-        self.out = far > if was { RESTS } else { TIPS };
+        self.out = far > if was { RESTS } else { TIPS } || pull > if was { 0.1 } else { 0.2 };
         self.out && !was
     }
 

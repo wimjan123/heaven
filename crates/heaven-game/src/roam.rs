@@ -27,6 +27,8 @@ pub struct Held {
     pub uses: bool,
     /// Where a stick goes, to the right and ahead.
     pub way: Vec2,
+    /// Pressure on the left and right triggers, independent of movement and of each other.
+    pub triggers: [f32; 2],
 }
 
 impl Held {
@@ -40,6 +42,7 @@ impl Held {
     pub fn with(self, pad: Option<&Pad>) -> Self {
         Self {
             way: pad.map_or(Vec2::ZERO, Pad::way),
+            triggers: pad.map_or([0.0; 2], |it| it.triggers),
             hurries: self.hurries || pad.is_some_and(Pad::hurries),
             uses: self.uses || pad.is_some_and(|it| it.uses),
             ..self
@@ -567,6 +570,8 @@ pub(crate) mod tests {
         let mut pad = Pad::default();
         pad.left = vec2(0.0, 1.0);
         pad.press(crate::pad::Button::LeftTrigger, true);
+        pad.triggers = [0.27, 0.8];
+        assert_eq!(Held::default().with(Some(&pad)).triggers, [0.27, 0.8]);
         let keys = Held { left: true, ..Default::default() };
         assert!(keys.with(Some(&pad)).goes().y > 0.5);
         assert_eq!(keys.with(None).goes(), vec2(-1.0, 0.0), "a controller that lies there does nothing");

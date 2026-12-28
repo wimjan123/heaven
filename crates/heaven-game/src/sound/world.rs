@@ -58,7 +58,7 @@ pub struct World {
     /// Which recording of a sound comes next.
     turns: HashMap<String, usize>,
     /// Every sound that goes on, with its number.
-    going: HashMap<String, u64>,
+    going: HashMap<(String, usize), u64>,
     keys: u64,
     room: Option<String>,
     /// The background of every place that is heard or dies away: its number, its sound, and how much of it is there.
@@ -197,24 +197,29 @@ impl World {
             let tone = Tone { at: sound.at, loud: loud * sound.loud * self.rides, near: 1.5, reach: 30.0, echo: 1.0, ..Tone::default() };
             out.push(Order::Once { key: self.key(), wave, tone, from: 0, wait: 0 });
         }
-        for hum in heard.hums {
-            let known = self.going.get(&hum.name).copied();
+        // The same recording can play at several contacts. Keep its sources in
+        // emission order, counting quiet ones so the next voice never changes hands.
+        for (i, hum) in heard.hums.iter().enumerate() {
+            let nth = heard.hums[..i].iter().filter(|other| other.name == hum.name).count();
+            let source = (hum.name.clone(), nth);
+            let known = self.going.get(&source).copied();
             if known.is_none() && hum.loud < 1e-3 {
                 continue;
             }
             // A loop is one recording, so asking for it again gives the same.
             let Some((wave, loud)) = self.wave(&hum.name) else { continue };
             let key = known.unwrap_or_else(|| self.key());
-            self.going.insert(hum.name.clone(), key);
+            self.going.insert(source, key);
             let tone = Tone { at: hum.at, loud: loud * hum.loud * self.rides, pitch: hum.pitch, near: 2.0, reach: 60.0, echo: 0.6, ..Tone::default() };
             out.push(Order::Goes { key, wave, tone, from: 0 });
         }
-        let over: Vec<_> =
-            self.going.iter().filter(|(name, _)| !heard.hums.iter().any(|it| it.name == **name)).map(|(name, key)| (name.clone(), *key)).collect();
-        for (name, key) in over {
-            self.going.remove(&name);
-            out.push(Order::Ends { key });
-        }
+        self.going.retain(|(name, nth), &mut key| {
+            let keep = heard.hums.iter().filter(|it| it.name == *name).nth(*nth).is_some();
+            if !keep {
+                out.push(Order::Ends { key });
+            }
+            keep
+        });
     }
 
     /// Lets the background of this place come up, and every other one die away.
@@ -325,6 +330,51 @@ mod tests {
         assert!((loud(Some(2.0)) - 1.0).abs() < 1e-6);
         assert!((loud(Some(0.5)) - 0.5).abs() < 1e-6, "a quarter of the snow is half as loud");
         assert!((loud(None) - 1.0).abs() < 1e-6);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn two_sources_of_one_loop_can_stop_independently() {
+        let root = std::env::temp_dir().join(format!("heaven-sources-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("BuildData")).unwrap();
+        std::fs::create_dir_all(root.join("assets/audio/foley")).unwrap();
+        std::fs::write(root.join("BuildData/Sounds.json"), r#"{"sounds":{"Wheel":{"files":["Roll"],"loops":true}}}"#).unwrap();
+        crate::sound::write(&root.join("assets/audio/foley/Roll.wav"), &[[0.1, 0.2]; 4800]).unwrap();
+        let mut world = World::open(&root).unwrap();
+        let ear = Camera::looking(Vec3::ZERO, Vec3::Y, 1.0);
+        let wheels = [-Vec3::X, Vec3::X].map(|at| Hums { name: "Wheel".into(), loud: 0.5, pitch: 1.0, at: Some(at) });
+        let mut heard = Heard {
+            ear: &ear,
+            feet: Vec3::ZERO,
+            place: "Field",
+            mood: "",
+            said: None,
+            loops: &[],
+            passed: 0.1,
+            steps: &[],
+            shoe: None,
+            hums: &wheels,
+            sounds: &[],
+            talks: false,
+            rain: None,
+        };
+        let mut out = Vec::new();
+        world.tell(&heard, &mut out);
+        let keys: Vec<_> = out.iter().filter_map(|it| if let Order::Goes { key, .. } = it { Some(*key) } else { None }).collect();
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[0], keys[1]);
+        out.clear();
+        let mut quiet = wheels.clone();
+        quiet[0].loud = 0.0;
+        heard.hums = &quiet;
+        world.tell(&heard, &mut out);
+        assert!(out.iter().any(|it| matches!(it, Order::Goes { key, tone, .. } if *key == keys[0] && tone.loud == 0.0)));
+        assert!(out.iter().any(|it| matches!(it, Order::Goes { key, tone, .. } if *key == keys[1] && tone.at == Some(Vec3::X))));
+        out.clear();
+        heard.hums = &wheels[..1];
+        world.tell(&heard, &mut out);
+        assert!(out.iter().any(|it| matches!(it,Order::Goes {key,..} if *key == keys[0])));
+        assert!(out.iter().any(|it| matches!(it,Order::Ends {key} if *key == keys[1])));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

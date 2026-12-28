@@ -455,6 +455,10 @@ impl Table {
             self.glides = (gone < whole).then_some((from, whole, gone + passed));
         }
         self.frame.words.clear();
+        if let Some((puffs, color)) = game.ride.as_ref().filter(|_| !directed).and_then(|it| it.dust()).filter(|(puffs, _)| !puffs.is_empty()) {
+            open.renderer.prepare_smoke(open.gpu)?;
+            heaven_render::trail_dust(&mut self.frame, puffs, color);
+        }
         open.weather(second, passed, &mut self.frame)?;
         if let Some(settles) = open.settles() {
             game.traces.weather = settles;

@@ -44,6 +44,7 @@ pub use ground::Ground;
 /// Somebody whom a vehicle carries.
 pub use heaven_anim::{
     Place as Stands,
+    grasp::Shape as FingerShape,
     mount::{Fist, Holds, Mount},
 };
 /// The player who walks himself, for the body that goes with him.

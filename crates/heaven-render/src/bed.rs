@@ -1159,16 +1159,27 @@ pub fn scatter(frame: &mut Frame, grains: &[Grain], shape: ShapeId, height: u32)
 
 /// Puts breaths of dust into a picture, all that came up at one moment as one or two plumes. `color` is that of the ground, and snow is white.
 pub fn dust(frame: &mut Frame, puffs: &[Puff], color: Vec3) {
+    plumes(frame, puffs, color, false);
+}
+
+/// A trail joins successive points in time, even where it bends back on itself.
+pub fn trail_dust(frame: &mut Frame, puffs: &[Puff], color: Vec3) {
+    plumes(frame, puffs, color, true);
+}
+
+fn plumes(frame: &mut Frame, puffs: &[Puff], color: Vec3, trail: bool) {
     // What came off one contact has the same number but for its last bits.
     for one in puffs.chunk_by(|a, b| a.id >> 10 == b.id >> 10) {
         let mut one: Vec<&Puff> = one.iter().filter(|it| it.radius > 1e-4 && it.thick > 0.0).collect();
         if one.is_empty() {
             continue;
         }
-        // A plume goes from each ball to the next, so they stand around the print in a row.
-        let middle = one.iter().map(|it| it.at).sum::<Vec3>() / one.len() as f32;
-        let around = |it: &Puff| (it.at.y - middle.y).atan2(it.at.x - middle.x);
-        one.sort_by(|a, b| around(a).total_cmp(&around(b)).then(a.id.cmp(&b.id)));
+        if !trail {
+            // A plume goes from each ball to the next, so they stand around the print in a row.
+            let middle = one.iter().map(|it| it.at).sum::<Vec3>() / one.len() as f32;
+            let around = |it: &Puff| (it.at.y - middle.y).atan2(it.at.x - middle.x);
+            one.sort_by(|a, b| around(a).total_cmp(&around(b)).then(a.id.cmp(&b.id)));
+        }
         for (index, some) in one.chunks(one.len().div_ceil(one.len().div_ceil(NODES))).enumerate() {
             let mut balls: Vec<Ball> = some.iter().map(|it| Ball { at: it.at, radius: it.radius, thick: it.thick, gone: it.gone, age: it.age }).collect();
             if let [only] = balls[..] {
@@ -1202,6 +1213,16 @@ mod tests {
         let mut dents = vec![Dent::default(); TILE * TILE];
         dents[(at.y * TILE as i32 + at.x) as usize] = Dent { high, packed: 0.5 };
         heaven_asset::Tile { first: first * TILE as i32, dents: dents.into(), version: 7 }
+    }
+
+    #[test]
+    fn trails_follow_the_source_around_a_bend() {
+        let path = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+        let puffs: Vec<_> = path.iter().enumerate().map(|(i, &at)| Puff { id: i as u64, at, radius: 0.1, thick: 1.0, gone: 0.1, age: 0.2 }).collect();
+        let mut frame = Frame::default();
+        trail_dust(&mut frame, &puffs, Vec3::ONE);
+        let Billow::Plume(balls) = &frame.smoke[0].billow else { panic!("expected a plume") };
+        assert_eq!(balls.iter().map(|it| it.at).collect::<Vec<_>>(), path);
     }
 
     #[test]
