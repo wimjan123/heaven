@@ -85,6 +85,28 @@ class VerifyGpuTriggerTest(unittest.TestCase):
         self.assertFalse(self.needs_gpu(repo, "--full", no_card=True))
         self.assertFalse(self.needs_gpu(repo, "--cpu"))
 
+    def test_rename_out_of_shaders_still_triggers_gpu(self):
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        for commit_rename in (False, True):
+            with self.subTest(committed=commit_rename):
+                repo = self.make_repo()
+                (repo / "shaders").mkdir()
+                (repo / "docs").mkdir()
+                (repo / "shaders/add.slang").write_text("float f() { return 1.0; }\n")
+                subprocess.run(["git", "add", "shaders/add.slang"], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-m", "add shader"], cwd=repo, env=env, check=True, stdout=subprocess.DEVNULL)
+                subprocess.run(["git", "update-ref", "refs/remotes/origin/master", "HEAD"], cwd=repo, check=True)
+                subprocess.run(["git", "mv", "shaders/add.slang", "docs/add.slang"], cwd=repo, check=True)
+                if commit_rename:
+                    subprocess.run(["git", "commit", "-m", "move shader"], cwd=repo, env=env, check=True, stdout=subprocess.DEVNULL)
+                self.assertTrue(self.needs_gpu(repo))
+
 
 if __name__ == "__main__":
     unittest.main()

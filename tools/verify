@@ -41,9 +41,9 @@ wants_gpu() {
         return 0
     fi
     changed="$({
-        git diff --name-only "$base" 2>/dev/null || true
-        git diff --name-only --cached 2>/dev/null || true
-        git diff --name-only 2>/dev/null || true
+        git diff --no-renames --name-only "$base" 2>/dev/null || true
+        git diff --no-renames --name-only --cached 2>/dev/null || true
+        git diff --no-renames --name-only 2>/dev/null || true
         git ls-files --others --exclude-standard 2>/dev/null || true
     } | sed '/^$/d' | sort -u)"
     if [[ -z "$changed" ]]; then
