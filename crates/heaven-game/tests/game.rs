@@ -1374,3 +1374,160 @@ fn he_sees_the_notice_over_the_picture_and_the_page_draws_with_its_two_rows() {
     game.menu.stops("Harbour has no plan");
     assert!(game.menu.notice().is_none() && strokes(&mut game) > before);
 }
+
+/// Seconds that somebody leads him in her cue, and that she then speaks.
+const LED: u32 = 10;
+const SAID: u32 = 4;
+
+/// The second scene, in which Two walks ten seconds along +Y from a spot behind the start, at a metre and a half a second with a short stand
+/// in every half second, and then says something. `companion` is what the staging has under that name.
+fn led(name: &str, companion: &Value, directs: Value) -> Result<(Folder, Game, Plan)> {
+    let (folder, mut game, _) = game(name)?;
+    let mut staging = json!({"starts": {"after": "First"}, "player": {"at": "start"}, "cues": {"she_waits": {"take": LED}}});
+    if !companion.is_null() {
+        staging["companion"] = companion.clone();
+    }
+    folder.write("BuildData/Story/Second/montage.json", staging.to_string());
+    folder.plan("Second", &[("she_waits", "Cue", LED, None, -1), ("second_a", "Line", SAID, None, 0)], directs);
+    let frames = 30 * (LED + SAID);
+    let rows = (0..=frames).flat_map(|frame| {
+        let walks = frame.min(30 * LED);
+        let y = -5.0 + 0.75 * (walks / 15) as f32 + 0.0625 * (walks % 15).min(12) as f32;
+        [0.0, -100.0 * y, 0.0, 0.0, 0.0, 90.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    });
+    folder.write("Saved/Scenes/Second/Two.bin", rows.flat_map(f32::to_le_bytes).collect::<Vec<_>>());
+    let path = folder.0.join("Saved/Scenes/Second/plan.json");
+    let mut plan: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let body = json!({"asset": "A", "part": "Body", "file": "Two.bin", "start": 0, "frames": frames, "fps": 30, "names": ["root", "pelvis"], "offsets": [[0, 0, 0], [0, 0, 90]]});
+    plan["cast"] = json!([{"name": "Two", "class": "Two.Two_C", "present": [0, frames], "viewer": false, "stays": false, "clips": [body]}]);
+    plan["sounds"] = json!([{"asset": "Voice", "at": LED, "seconds": SAID, "speaker": "Two"}]);
+    folder.write("Saved/Scenes/Second/plan.json", plan.to_string());
+    let plan = Plan::open(&path, |_| anyhow::bail!("no clips"))?;
+    game.enter("Second", Story::default(), 0.0)?;
+    Ok((folder, game, plan))
+}
+
+fn leads() -> Value {
+    json!({"who": "Two", "cues": ["she_waits"], "near": 2, "far": 5, "patience": 8})
+}
+
+/// Puts him somewhere for every picture of so many seconds, for where she is.
+fn beside(game: &mut Game, plan: &Plan, now: &mut f64, seconds: f64, feet: impl Fn(Vec3) -> Vec3) {
+    for _ in 0..(seconds * 60.0).round() as usize {
+        let she = plan.stands(game.play.second(plan))[0].1.at;
+        game.roam.as_mut().unwrap().walker.feet = feet(she);
+        go(game, plan, now, 1.0 / 60.0 + 1e-9);
+    }
+}
+
+#[test]
+fn whoever_leads_waits_for_him_and_her_words_come_later_and_whole() {
+    let (_folder, mut game, plan) = led("led", &leads(), json!([])).unwrap();
+    let mut now = 0.0;
+    beside(&mut game, &plan, &mut now, 3.0, |she| she - Vec3::Y);
+    assert!((game.play.second(&plan) - now).abs() < 0.02 && !game.play.drifted, "with him she goes as she was staged");
+    // He stays where he is, and she walks on until he is too far behind.
+    let stays = plan.stands(3.0)[0].1.at;
+    beside(&mut game, &plan, &mut now, 7.0, |_| stays);
+    let (stood, she) = (game.play.second(&plan), plan.stands(game.play.second(&plan))[0].1.at);
+    assert!(game.companion.pace() == 0.0 && (4.5..7.5).contains(&(she.y - stays.y)), "she waits at {she} for him at {stays}");
+    let reacts = game.companion.reacts.clone().unwrap();
+    assert!(reacts.who == "Two" && reacts.waits && reacts.looks.is_some_and(|it| it.distance(stays) < 2.0), "and looks back at him: {reacts:?}");
+    beside(&mut game, &plan, &mut now, 1.0, |_| stays);
+    assert!((game.play.second(&plan) - stood).abs() < 1e-5);
+    // He comes, and she goes on.
+    beside(&mut game, &plan, &mut now, 2.0, |she| she - Vec3::Y);
+    assert!(game.companion.pace() == 1.0 && game.play.second(&plan) > stood + 1.0);
+    let late = now - game.play.second(&plan);
+    while game.play.on(&plan) != Some("second_a") {
+        beside(&mut game, &plan, &mut now, 1.0 / 60.0, |she| she - Vec3::Y);
+        assert!(now < 30.0);
+    }
+    // He runs off in the middle of what she says, and that goes on at its own speed.
+    let said = now - (game.play.second(&plan) - f64::from(LED));
+    assert!((said - f64::from(LED) - late).abs() < 0.02, "{said} and {late}");
+    beside(&mut game, &plan, &mut now, 3.0, |she| she - Vec3::Y * 9.0);
+    assert!((game.play.second(&plan) - f64::from(LED) - (now - said)).abs() < 0.02 && !game.play.drifted);
+    assert_eq!(game.companion.reacts, None);
+    beside(&mut game, &plan, &mut now, 2.0, |she| she - Vec3::Y * 9.0);
+    assert!(game.play.is_over());
+}
+
+#[test]
+fn whoever_leads_holds_nobody_up_for_ever() {
+    let (_folder, mut game, plan) = led("left", &leads(), json!([])).unwrap();
+    let mut now = 0.0;
+    beside(&mut game, &plan, &mut now, 40.0, |_| Vec3::Y * -5.0);
+    assert!(game.play.is_over(), "he never comes, and she goes on after her patience");
+    assert!((f64::from(LED + SAID) + 7.0..f64::from(LED + SAID) + 14.0).contains(&game.play.ended().unwrap()), "{:?}", game.play.ended());
+}
+
+#[test]
+fn whoever_leads_goes_round_him_and_stands_where_there_is_no_room() {
+    let blocks = |name: &str, walls: bool| {
+        let (folder, mut game, plan) = led(name, &leads(), json!([])).unwrap();
+        if walls {
+            let wall = |x: f32| format!(r#"{{"at": [{x}, 0, 1], "size": [0.2, 20, 2]}}"#);
+            let place = format!(
+                r#"{{"spots": {{"start": {{"at": [0, 0, 0]}}, "door": {{"at": [0, 3, 0]}}}}, "boxes": [{{"at": [0, 0, -0.1], "size": [20, 20, 0.2]}}, {}, {}]}}"#,
+                wall(-0.6),
+                wall(0.6)
+            );
+            folder.write("BuildData/Places/Box.json", place);
+            game.atlas = heaven_scene::Atlas::open(&folder.0.join("BuildData")).unwrap();
+            game.forgets();
+            game.enter("Second", Story::default(), 0.0).unwrap();
+        }
+        let (mut now, mut aside, mut stood) = (0.0, 0.0_f32, 0.0);
+        while !game.play.is_over() {
+            beside(&mut game, &plan, &mut now, 1.0 / 60.0, |she| if she.y < 1.0 { Vec3::new(0.1, 0.0, 0.0) } else { she - Vec3::Y });
+            aside = aside.max(game.companion.reacts.as_ref().map_or(0.0, |it| it.aside.abs()));
+            stood += if game.companion.pace() == 0.0 { 1.0 / 60.0 } else { 0.0 };
+            assert!(now < 30.0, "he stands in her way for ever, and she gets by");
+        }
+        (aside, stood)
+    };
+    let (aside, stood) = blocks("open", false);
+    assert!((0.4..0.56).contains(&aside) && stood == 0.0, "{aside} and {stood}");
+    let (aside, stood) = blocks("narrow", true);
+    assert!(aside == 0.0 && (0.5..3.0).contains(&stood), "{aside} and {stood}");
+}
+
+#[test]
+fn nobody_heeds_him_unless_the_staging_asks_for_it_and_never_while_it_has_him() {
+    let run = |name: &str, companion: Value, directs: Value| {
+        let (_folder, mut game, plan) = led(name, &companion, directs).unwrap();
+        let (mut now, mut seconds) = (0.0, Vec::new());
+        while !game.play.is_over() {
+            beside(&mut game, &plan, &mut now, 1.0 / 60.0, |_| Vec3::Y * -5.0);
+            seconds.push(game.play.second(&plan));
+            assert!(!game.play.drifted && game.companion.reacts.is_none());
+        }
+        (seconds, game.happened.clone())
+    };
+    let plain = run("plain", Value::Null, json!([]));
+    assert!((plain.1.last().unwrap().at - f64::from(LED + SAID)).abs() < 1e-6);
+    assert_eq!(run("no_cue", json!({"who": "Two", "cues": []}), json!([])), plain);
+    assert_eq!(run("has_him", leads(), json!([[0, 30 * (LED + SAID)]])).1, plain.1);
+}
+
+#[test]
+fn a_kept_game_goes_on_with_whoever_leads() {
+    let (_folder, mut game, plan) = led("kept_led", &leads(), json!([])).unwrap();
+    let mut now = 0.0;
+    beside(&mut game, &plan, &mut now, 9.0, |_| Vec3::Y * -5.0);
+    assert_eq!(game.companion.pace(), 0.0);
+    let kept: heaven_game::saves::Saved = serde_json::from_str(&serde_json::to_string(&game.save()).unwrap()).unwrap();
+    game.enter("Second", kept.story.clone(), now).unwrap();
+    game.stands_again(&kept);
+    assert_eq!(game.companion.pace(), 1.0, "the cue begins again, and nobody waits yet");
+    let since = now;
+    beside(&mut game, &plan, &mut now, 2.0, |she| she - Vec3::Y);
+    assert!((game.play.second(&plan) - (now - since)).abs() < 0.04);
+}
+
+#[test]
+fn a_companion_who_is_not_there_is_said_when_the_scene_opens() {
+    let why = led("nobody", &json!({"who": "Three", "cues": ["she_waits"]}), json!([])).err().map(|it| format!("{it:#}"));
+    assert!(why.is_some_and(|it| it.contains("companion") && it.contains("Three")));
+}

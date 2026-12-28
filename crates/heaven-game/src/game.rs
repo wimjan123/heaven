@@ -18,7 +18,7 @@ use heaven_scene::{
 use serde_json::Value;
 
 use crate::{
-    About, Handles, Ride, Roam, captions,
+    About, Companion, Handles, Ride, Roam, captions,
     guide::Guide,
     handles::{Pressed, Tells},
     ink::{Pen, SILVER},
@@ -160,6 +160,8 @@ pub struct Game {
     /// What helps him when he does not know where to go.
     pub guide: Guide,
     glance: crate::glance::Glance,
+    /// Who leads him, in a scene that asks for it.
+    pub companion: Companion,
     /// The button that nobody has to press any more was offered in the picture before.
     eased: bool,
     /// The staging does already what the prompt asks for.
@@ -268,6 +270,7 @@ impl Game {
             walked: 0.0,
             guide: Guide::default(),
             glance: Default::default(),
+            companion: Companion::default(),
             eased: false,
             runs: false,
             cuts: None,
@@ -326,7 +329,7 @@ impl Game {
         self.staging = staging;
         self.text = Seen::of(&scene::file(&self.files.root, &name));
         (self.came, self.aims, self.walked, self.cuts) = (None, None, now, None);
-        self.guide = Guide::default();
+        (self.guide, self.companion) = (Guide::default(), Companion::default());
         // Whatever he drove belongs to the scene before, also when it is the same one again.
         let ride = self.ride.take();
         if let Some(before) = &mut self.before {
@@ -382,7 +385,7 @@ impl Game {
             roam
         });
         (self.play.cut, self.walked, self.cuts, self.aims) = (true, now, None, None);
-        self.guide = Guide::default();
+        (self.guide, self.companion) = (Guide::default(), Companion::default());
         self.looks.clear();
         let scene = self.play.scene.name.clone();
         self.takes_up(&scene, hands);
@@ -509,11 +512,15 @@ impl Game {
             self.leave(around);
         } else {
             self.play.there = f64::NEG_INFINITY;
+            self.companion.rests();
             self.guide.passes(seconds);
             self.cuts = None;
         }
         self.stands_in = false;
         self.play.asked();
+        if !self.is_directed(plan) {
+            self.heeds(plan, around, seconds);
+        }
         self.play.until(plan, now, &mut self.happened);
         self.look(around, plan);
     }
@@ -723,7 +730,7 @@ impl Game {
         // What his hands have to do goes before that: he presses the button now and then, and lets go of it again.
         let works = self.hands_offer().is_some() || self.handles.as_ref().is_some_and(|it| it.holds_him());
         let hands = self.hands_want().map(|(stand, aims)| (aims, stand));
-        let goal = look.or(hands.map(|(_, stand)| (stand + Vec3::Z * 1.3, 0.3))).or(waits);
+        let goal = look.or(hands.map(|(_, stand)| (stand + Vec3::Z * 1.3, 0.3))).or(waits).or_else(|| self.company(plan, around));
         let faces = hands.map(|it| it.0).or(faces);
         // What the prompt already offers him needs no other step.
         let offered = matches!(self.aims, Some(Aims::Thing(index)) if wants.is_some() && self.looks.get(index).map(|it| it.0.as_str()) == wants);
