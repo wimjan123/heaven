@@ -25,6 +25,7 @@ use crate::{
     before::{at_lips, brought, follows},
     body::Body,
     climate::{self, Leg, Reel, Sorts},
+    companion::{Frees, Reaction, Reacts},
     cushions::Cushions,
     ground::Ground,
     location::Location,
@@ -35,10 +36,14 @@ use crate::{
     prints::{Brought, Gives, Prints},
     shelter::Shelter,
     snow::{Snow, shape},
+    tracks::Tracks,
 };
 
 /// How wide a player who walks sees, in radians.
 const PLAYER: f32 = 74.0 * std::f32::consts::PI / 180.0;
+
+/// A foot that is faster than this on the strip is in the air. Metres a second.
+const LIFTS: f32 = 0.9;
 
 /// A thing that a scene moves.
 struct Prop {
@@ -188,16 +193,27 @@ pub struct Stage {
     /// Whoever a vehicle carries, and where it has her hips, hands and feet. What she holds goes with her. When she is the one whose eyes the
     /// camera is, she has a body here as well, without a head.
     pub mounts: Vec<(String, Mount)>,
+    /// How somebody who leads the player heeds him, on top of her strip.
+    pub reacts: Option<Reacts>,
+    reaction: Reaction,
+    /// The second of the strip in which she did so last.
+    reacted: f64,
     /// What is in his hands. Then he has a body here as well, without a head.
     pub carry: Option<Carry>,
     /// The body that he walks in, for a game that asked for one with [`Stage::embodies`].
-    walks: Option<Walks>,
+    stride: Option<Walks>,
     /// Somebody asked for that, also when it could not be made.
     embodied: bool,
     /// Somebody watches the one whose eyes the camera is from outside, so there she has a head.
     pub whole: bool,
     /// Where the picture is seen from, when that is on its way between the staged camera and his own eyes. Whoever it comes from behind has a head.
     pub lens: Option<Vec3>,
+    /// What somebody who plays left in the ground of a place, lent for a picture. It is only there in that place.
+    pub tracks: Option<Tracks>,
+    /// The eyes that he sees this picture with, when they are his own.
+    pub eyes: Option<Vec3>,
+    /// He walks by himself in this scene, so where the staging would have had him walk there are no prints.
+    pub walks: bool,
     /// How those are built, in the order of the cast, as soon as something carries them.
     built: Vec<Option<Built>>,
     people: Cast,
@@ -241,10 +257,14 @@ impl Stage {
         self.doors.clear();
         self.moves.clear();
         self.mounts.clear();
+        (self.reacts, self.reaction) = (None, Reaction::default());
         self.carry = None;
-        self.walks.iter_mut().for_each(Walks::cut);
+        self.stride.iter_mut().for_each(Walks::cut);
         self.whole = false;
         self.lens = None;
+        self.tracks = None;
+        self.eyes = None;
+        self.walks = false;
     }
 
     /// `root` is the checkout: BuildData beside Saved/Scenes with the plan.
@@ -412,11 +432,17 @@ impl Stage {
             doors: Vec::new(),
             moves: Vec::new(),
             mounts: Vec::new(),
+            reacts: None,
+            reaction: Reaction::default(),
+            reacted: 0.0,
             carry: None,
-            walks: None,
+            stride: None,
             embodied: false,
             whole: false,
             lens: None,
+            tracks: None,
+            eyes: None,
+            walks: false,
             built: Vec::new(),
             people,
             lit: Mood::default(),
@@ -481,6 +507,7 @@ impl Stage {
         self.carries();
         self.melt();
         self.rest();
+        self.react(second, passed);
         let way = self.played.clone().unwrap_or_else(|| self.plan.beat_at(second).map(|beat| self.plan.way(beat)).unwrap_or_default());
         let climate = self.climate(&way, second);
         self.climate = (!self.reel.is_empty()).then(|| climate.clone());
@@ -542,7 +569,7 @@ impl Stage {
                     && !(self.alone
                         && who.viewer
                         && self.carry.is_none()
-                        && !self.walks.as_ref().is_some_and(Walks::is_on)
+                        && !self.stride.as_ref().is_some_and(Walks::is_on)
                         && !self.mounts.iter().any(|it| it.0 == who.name))
             }) else {
                 continue;
@@ -595,10 +622,14 @@ impl Stage {
             frame.camera = Camera::looking(mark.at, near.map_or(mark.at + mark.turn * Vec3::X, |it| it.0), PLAYER);
         }
         frame.soft.clear();
+        let eye = self.eyes.unwrap_or(frame.camera.eye);
+        // Nobody waits for a picture that begins anew, or in which nothing goes on.
+        let all = frame.cut || self.passed.is_none_or(|it| it == 0.0);
+        let own = self.tracks.as_mut().filter(|it| it.place == self.was).map(|it| it.lay(eye, all)).unwrap_or_default();
         if let Some(prints) = self.prints.iter_mut().find(|it| it.place == self.was) {
             let mut way = way;
             way.extend(self.plan.beat_at(second).filter(|it| !way.contains(it)));
-            frame.soft.extend(prints.lay(&way, self.plan.behind(second), second, frame.camera.eye));
+            frame.soft.extend(prints.lay(&way, self.plan.behind(second), second, eye, &own, self.walks));
         }
         // A thing of the scene has a number of its own, and one that belongs to the place has that of the place where everybody is now.
         let (props, next) = (&self.props, next.map(|it| &self.next[it]));
@@ -652,13 +683,13 @@ impl Stage {
         let Some((index, who)) = self.plan.cast().enumerate().find(|(_, it)| it.viewer) else { return };
         self.built.resize_with(self.plan.cast().len(), || None);
         build(&mut self.built[index], who, &self.people);
-        self.walks = self.built[index].as_ref().map(|built| Walks::open(who, data, &self.people, &built.human));
+        self.stride = self.built[index].as_ref().map(|built| Walks::open(who, data, &self.people, &built.human));
     }
 
     /// Where he is in the next picture, or none when he does not walk himself. `ground` gives the height of what a foot stands on there. Say it
     /// for every picture after `passed` and `mounts`. Gives how his steps go.
     pub fn walks(&mut self, to: Option<&Goes>, ground: &dyn Fn(Vec2) -> f32) -> Option<Beat> {
-        let walks = self.walks.as_mut()?;
+        let walks = self.stride.as_mut()?;
         let (index, who) = self.plan.cast().enumerate().find(|(_, it)| it.viewer)?;
         let rides = self.mounts.iter().any(|it| it.0 == who.name && it.1.much >= 1.0);
         walks.step(to.filter(|_| !rides), ground, self.bodies[index].as_ref().map_or(0.0, Body::lift), self.passed);
@@ -677,7 +708,7 @@ impl Stage {
 
     /// Lays how he walks over how the staging has him. Whatever has its hands on him comes after this.
     fn strides(&mut self) {
-        let Some(walks) = self.walks.as_ref().filter(|it| self.alone && it.is_on()) else { return };
+        let Some(walks) = self.stride.as_ref().filter(|it| self.alone && it.is_on()) else { return };
         let Some((index, who)) = self.plan.cast().enumerate().find(|(_, it)| it.viewer) else { return };
         let held = self.held(&who.name);
         let person = &mut self.moment.people[index];
@@ -693,7 +724,7 @@ impl Stage {
     fn melt(&mut self) {
         let Some((index, who)) = self.plan.cast().enumerate().find(|(_, it)| it.viewer) else { return };
         let held = self.held(&who.name);
-        let (Some(walks), Some(Some(built))) = (&mut self.walks, self.built.get(index)) else { return };
+        let (Some(walks), Some(Some(built))) = (&mut self.stride, self.built.get(index)) else { return };
         if self.alone && self.carry.is_none() && !held.rides && !walks.is_on() {
             // Nobody sees anything of him, so there is nothing to come from.
             return walks.cut();
@@ -771,13 +802,13 @@ impl Stage {
                 lamp.place = lamp.place.within(&moved);
             }
             // Hands at something that has its place keep the body that belongs to them.
-            if let Some(walks) = self.walks.as_ref().filter(|_| !stays) {
+            if let Some(walks) = self.stride.as_ref().filter(|_| !stays) {
                 walks.steps_under(built, person);
             }
             return;
         }
         let rides = self.mounts.iter().any(|it| it.0 == about.name);
-        let walks = !rides && self.walks.as_ref().is_some_and(Walks::is_on);
+        let walks = !rides && self.stride.as_ref().is_some_and(Walks::is_on);
         if !rides && !walks {
             let lift = self.bodies[index].as_ref().map_or(0.0, Body::lift);
             heaven_anim::mount::mount(human, &mut pose, &mut posed, &standing(human, carry.feet, carry.eyes, carry.looks), lift);
@@ -804,7 +835,9 @@ impl Stage {
         for (mesh, place) in parts.filter(|it| snow.is_runner(it.0)) {
             let (scale, turn, at) = place.to_scale_rotation_translation();
             let was = heaven_anim::Place { at, turn, scale };
-            if let Some(lies) = snow.lay(mesh, was) {
+            if let Some(mut lies) = snow.lay(mesh, was) {
+                // Into the snow that fell since, as its track goes.
+                lies.at.z -= self.tracks.as_ref().filter(|it| it.place == snow.place).map_or(0.0, |it| it.deeper(&snow.ground.solids, lies.at));
                 *place = lies.matrix();
                 lain.push((was, lies));
             }
@@ -897,6 +930,44 @@ impl Stage {
             let lies = (shown(&self.moment.things, it) && !trod[it]).then_some(self.moment.things[it].place).and_then(|place| snow.lay(names[it], place));
             self.moment.things[it].place = lies.unwrap_or(self.moment.things[it].place);
         }
+    }
+
+    /// Lets whoever leads the player heed him. Nothing of her changes when the game asks for nothing.
+    fn react(&mut self, second: f64, passed: Option<f32>) {
+        let went = (second - std::mem::replace(&mut self.reacted, second)).clamp(0.0, 0.25) as f32;
+        let same = self.reacts.as_ref().is_none_or(|it| it.who == self.reaction.who);
+        if passed.is_none() || !same {
+            self.reaction = Reaction::of(self.reacts.as_ref().map(|it| it.who.clone()).unwrap_or_default());
+        }
+        if self.reacts.is_none() && self.reaction.is_over() {
+            return;
+        }
+        let asks = self.reacts.clone().unwrap_or_default();
+        let Some((index, about)) = self.plan.cast().enumerate().find(|(_, it)| it.name == self.reaction.who && !it.viewer) else { return };
+        // Whoever something carries is where that has her.
+        let rides = self.moves.iter().any(|it| it.0 == about.name) || self.mounts.iter().any(|it| it.0 == about.name);
+        let person = &mut self.moment.people[index];
+        if rides || !person.present || person.body.is_empty() {
+            return;
+        }
+        self.built.resize_with(self.plan.cast().len(), || None);
+        build(&mut self.built[index], about, &self.people);
+        let Some(built) = &self.built[index] else { return };
+        let holds = |by: &Option<String>| by.as_ref() == Some(&about.name);
+        let carries = self.moment.things.iter().zip(&self.holds).any(|(it, by)| it.visible && holds(by)) || self.shines.iter().any(|it| holds(&it.0));
+        let frame = second * self.plan.fps();
+        let feet = [frame - 0.5, frame + 0.5].map(|it| self.plan.ankles(index, it.clamp(0.0, f64::from(self.plan.frames()))));
+        let lifts = match feet {
+            [Some(from), Some(to)] => [0, 1].map(|side| from[side].distance(to[side]) * self.plan.fps() as f32 > LIFTS),
+            _ => [false; 2],
+        };
+        let frees = Frees { shoulders: !carries && person.busy == [0.0; 2], lifts, went };
+        let before = built.pose(&person.body);
+        let (mut pose, mut posed) = (before.clone(), built.human.place(&before));
+        let by = self.reaction.lay(&built.human, &mut pose, &mut posed, &asks, &frees, passed.unwrap_or(0.0));
+        built.put(&pose, &before, &mut person.body);
+        self.moment.things.iter_mut().zip(&self.holds).filter(|it| holds(it.1)).for_each(|(it, _)| it.place.at += by);
+        self.moment.lamps.iter_mut().zip(&self.shines).filter(|it| holds(&it.1.0)).for_each(|(it, _)| it.place.at += by);
     }
 
     /// The light at a second of the strip, after the beats that somebody came through.

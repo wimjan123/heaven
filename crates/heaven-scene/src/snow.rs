@@ -10,15 +10,27 @@ use heaven_anim::Place as Stands;
 use heaven_asset::trail;
 use serde::Deserialize;
 
-use crate::{Ground, prints::Gives};
+use crate::{Ground, prints::Gives, solid::Solids};
 
 /// The part of a shape that lies on the snow, on its own axes: +Y is ahead, and its base lies at Z 0.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Runner {
-    from: f32,
-    until: f32,
-    half: f32,
+pub(crate) struct Runner {
+    pub from: f32,
+    pub until: f32,
+    pub half: f32,
+}
+
+impl Runner {
+    pub fn middle(&self) -> f32 {
+        (self.from + self.until) / 2.0
+    }
+}
+
+/// Every shape that glides, by its name in BuildData/Runners.json.
+pub(crate) fn runners(data: &Path) -> Result<BTreeMap<String, Runner>> {
+    let path = data.join("Runners.json");
+    if trail::exists(&path) { serde_json::from_slice(&trail::read(&path)?).with_context(|| path.display().to_string()) } else { Ok(BTreeMap::new()) }
 }
 
 /// So many spots along a runner, on both of its sides.
@@ -51,59 +63,61 @@ fn eased([from, to]: [f32; 2], x: f32) -> f32 {
 
 impl Snow {
     pub fn new(data: &Path, kinds: &[Gives], ground: Ground) -> Result<Self> {
-        let path = data.join("Runners.json");
-        let runners =
-            if trail::exists(&path) { serde_json::from_slice(&trail::read(&path)?).with_context(|| path.display().to_string())? } else { BTreeMap::new() };
         let pressed = |name: &str| kinds.iter().find(|it| it.has(name)).map(|it| it.runners);
         let snow = (0..ground.solids.len()).map(|it| pressed(shape(ground.solids.name(it)))).collect();
-        Ok(Self { place: ground.name.clone(), ground, snow, runners })
+        Ok(Self { place: ground.name.clone(), ground, snow, runners: runners(data)? })
     }
 
     pub fn is_runner(&self, mesh: &str) -> bool {
         self.runners.contains_key(shape(mesh))
     }
 
-    /// How high a runner lies on the snow over or under a point.
-    fn high(&self, at: Vec3) -> Option<f32> {
-        let (up, down) = (0.5, 0.7);
-        let hit = self.ground.solids.ray(at + Vec3::Z * up, at - Vec3::Z * down, &|it| self.snow[it].is_none())?;
-        Some(at.z + up - hit.share * (up + down) - self.snow[hit.piece].unwrap_or_default())
-    }
-
     /// Where a runner lies when it rests on this snow. None when it does not lie there at all, such as a runner in a hand.
     pub fn lay(&self, mesh: &str, place: Stands) -> Option<Stands> {
         let runner = self.runners.get(shape(mesh))?;
-        if (place.turn * Vec3::Z).z < 0.7 {
-            return None;
-        }
-        self.ground.solids.fetch(place.at, 2.0);
-        let middle = (runner.from + runner.until) / 2.0;
-        let spots: Vec<Vec3> = (0..SPOTS)
-            .flat_map(|it| {
-                let along = runner.from + (runner.until - runner.from) * it as f32 / (SPOTS - 1) as f32;
-                [-runner.half, runner.half].map(|across| vec3(across, along, 0.0))
-            })
-            .collect();
-        // How far the snow is above each spot of the base.
-        let over = |place: &Stands| -> Vec<(Vec3, f32)> {
-            spots.iter().filter_map(|spot| Some((*spot, place.point(*spot))).and_then(|(spot, at)| Some((spot, self.high(at)? - at.z)))).collect()
-        };
-        let found = over(&place);
-        if found.len() < spots.len() * 2 / 3 {
-            return None;
-        }
-        let slope = |of: &dyn Fn(Vec3) -> f32| {
-            let mean = found.iter().map(|it| it.1).sum::<f32>() / found.len() as f32;
-            found.iter().map(|it| of(it.0) * (it.1 - mean)).sum::<f32>() / found.iter().map(|it| of(it.0).powi(2)).sum::<f32>().max(1e-6)
-        };
-        let pitch = slope(&|it| it.y - middle).clamp(-STEEP, STEEP);
-        let roll = Some(slope(&|it| it.x)).filter(|it| it.abs() < EDGED).unwrap_or(0.0);
-        let mut lies = Stands { turn: (place.turn * Quat::from_rotation_x(pitch.atan()) * Quat::from_rotation_y(-roll.atan())).normalize(), ..place };
-        let up = over(&lies).iter().map(|it| it.1).fold(f32::NEG_INFINITY, f32::max);
-        lies.at.z += up;
-        let share = 1.0 - eased(LIFTED, -up);
-        (share > 0.0).then(|| place.blend(&lies, share))
+        rests(&self.ground.solids, &|piece| self.snow[piece], runner, place).map(|it| it.0)
     }
+}
+
+/// Where a runner lies on snow, and how much of its weight that has: 1 when it rests there and less while it lifts. `deep` says how far it is
+/// pressed into a piece, and none for one that is no snow. None when it does not lie there at all.
+pub(crate) fn rests(solids: &Solids, deep: &dyn Fn(usize) -> Option<f32>, runner: &Runner, place: Stands) -> Option<(Stands, f32)> {
+    if (place.turn * Vec3::Z).z < 0.7 {
+        return None;
+    }
+    solids.fetch(place.at, 2.0);
+    // How high a runner lies on the snow over or under a point.
+    let high = |at: Vec3| {
+        let (up, down) = (0.5, 0.7);
+        let hit = solids.ray(at + Vec3::Z * up, at - Vec3::Z * down, &|it| deep(it).is_none())?;
+        Some(at.z + up - hit.share * (up + down) - deep(hit.piece).unwrap_or_default())
+    };
+    let middle = runner.middle();
+    let spots: Vec<Vec3> = (0..SPOTS)
+        .flat_map(|it| {
+            let along = runner.from + (runner.until - runner.from) * it as f32 / (SPOTS - 1) as f32;
+            [-runner.half, runner.half].map(|across| vec3(across, along, 0.0))
+        })
+        .collect();
+    // How far the snow is above each spot of the base.
+    let over = |place: &Stands| -> Vec<(Vec3, f32)> {
+        spots.iter().filter_map(|spot| Some((*spot, place.point(*spot))).and_then(|(spot, at)| Some((spot, high(at)? - at.z)))).collect()
+    };
+    let found = over(&place);
+    if found.len() < spots.len() * 2 / 3 {
+        return None;
+    }
+    let slope = |of: &dyn Fn(Vec3) -> f32| {
+        let mean = found.iter().map(|it| it.1).sum::<f32>() / found.len() as f32;
+        found.iter().map(|it| of(it.0) * (it.1 - mean)).sum::<f32>() / found.iter().map(|it| of(it.0).powi(2)).sum::<f32>().max(1e-6)
+    };
+    let pitch = slope(&|it| it.y - middle).clamp(-STEEP, STEEP);
+    let roll = Some(slope(&|it| it.x)).filter(|it| it.abs() < EDGED).unwrap_or(0.0);
+    let mut lies = Stands { turn: (place.turn * Quat::from_rotation_x(pitch.atan()) * Quat::from_rotation_y(-roll.atan())).normalize(), ..place };
+    let up = over(&lies).iter().map(|it| it.1).fold(f32::NEG_INFINITY, f32::max);
+    lies.at.z += up;
+    let share = 1.0 - eased(LIFTED, -up);
+    (share > 0.0).then(|| (place.blend(&lies, share), share))
 }
 
 #[cfg(test)]
@@ -113,7 +127,6 @@ mod tests {
     use glam::Affine3A;
 
     use super::*;
-    use crate::solid::Solids;
 
     /// Snow with a height for each spot, and a branch that hangs over it.
     fn snow(high: impl Fn(f32, f32) -> f32 + Send + Sync + 'static) -> Snow {

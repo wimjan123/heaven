@@ -6,12 +6,13 @@ use std::path::Path;
 use anyhow::Result;
 use glam::{Affine3A, Quat, Vec2, Vec3, Vec3Swizzles, vec2};
 use heaven_asset::Camera;
-use heaven_scene::{Atlas, Ground, Lies, Store, ground::Control, solid::Solids};
+use heaven_scene::{Atlas, Ground, Lies, Store, atlas::ahead, ground::Control, solid::Solids, tracks::Footfall};
 
 use crate::{
     About,
     pad::Pad,
-    walker::{EYES, Gait, Steer, Walker, course},
+    traces::{Ajar, Moved, is_sound},
+    walker::{EYES, Gait, STILL, Steer, Walker, around, course},
 };
 
 /// The keys that he holds down.
@@ -62,6 +63,11 @@ const WIDE: f32 = 170.0;
 /// Seconds in which a door that he keeps from opening swings back a little, and in which it then waits until he made room.
 const RECOILS: f32 = 0.25;
 const YIELDS: f32 = 0.9;
+/// Metres from the middle of him to that of each foot, in a walk and when he stands.
+const ASIDE: f32 = 0.09;
+/// Whoever stands sets his feet anew when he turned so far on the spot, in radians, or was moved so far, in metres.
+const TURNS: f32 = 0.7;
+const SHIFTS: f32 = 0.15;
 
 /// A door, and how far it is open from 0 to 1.
 #[derive(Clone, Debug, Default)]
@@ -109,11 +115,19 @@ pub struct Roam {
     doors: Vec<Door>,
     /// He put a foot down in the last step, and where.
     pub trod: Vec<Vec3>,
+    /// Where each foot came down in the last step, for the prints that he leaves. Whoever moves his legs may say it better, before [`crate::Game`]
+    /// takes them.
+    pub feet: Vec<Footfall>,
+    /// Where he set both feet when he came to a stand.
+    rests: Option<(Vec3, f32)>,
     /// The middle of a door that wants to open and cannot, because he stands where it goes.
     pub jams: Option<Vec3>,
     fetched: Vec3,
     /// Where the map has each loose thing that a scene has now.
     homes: Vec<Option<Affine3A>>,
+    /// Where the map itself has each of them, and where he put it.
+    mapped: Vec<Affine3A>,
+    put: Vec<Option<Affine3A>>,
 }
 
 impl Roam {
@@ -128,10 +142,15 @@ impl Roam {
             look: Vec2::ZERO,
             doors,
             trod: Vec::new(),
+            feet: Vec::new(),
+            rests: None,
             jams: None,
             fetched: Vec3::INFINITY,
             homes: Vec::new(),
+            mapped: Vec::new(),
+            put: Vec::new(),
         };
+        made.maps();
         made.put(start);
         Ok(made)
     }
@@ -142,6 +161,66 @@ impl Roam {
         self.fetched = lies.at;
         let feet = free(self, lies.at);
         self.walker.put(Lies::new(feet, lies.yaw));
+        self.rests = None;
+    }
+
+    /// Remembers where the map has what may move.
+    fn maps(&mut self) {
+        self.mapped = self.ground.loose.iter().map(|it| self.ground.solids.place(it.2)).collect();
+        self.put.resize(self.mapped.len(), None);
+    }
+
+    /// Puts a loose thing of the place elsewhere, by the name of its actor. False when there is none, or when nothing can stand like that. While a
+    /// scene has it, it goes there when that lets go of it.
+    pub fn moves(&mut self, name: &str, to: Affine3A) -> bool {
+        let Some(index) = self.ground.loose.iter().position(|it| it.0 == name).filter(|_| is_sound(&to)) else { return false };
+        self.moves_to(index, to);
+        true
+    }
+
+    fn moves_to(&mut self, index: usize, to: Affine3A) {
+        self.put[index] = Some(to).filter(|it| *it != self.mapped[index]);
+        match self.homes.get_mut(index).and_then(Option::as_mut) {
+            Some(home) => *home = to,
+            None => self.ground.solids.shift(self.ground.loose[index].2, to),
+        }
+    }
+
+    /// Everything that he left elsewhere than the map has it.
+    pub fn left(&self) -> Vec<Moved> {
+        let doors = self.ground.controls.iter().zip(&self.doors).filter(|it| it.1.open > 0.0 || it.1.wants);
+        let doors = doors.map(|(control, door)| {
+            let ajar = Ajar { open: door.open, wants: door.wants, other: door.other, pushed: door.pushed };
+            Moved::new(&control.name, control.place, door.stands(control, door.open), Some(ajar))
+        });
+        let things = self.ground.loose.iter().zip(&self.mapped).zip(&self.put);
+        doors.chain(things.filter_map(|((thing, from), to)| Some(Moved::new(&thing.0, *from, (*to)?, None)))).collect()
+    }
+
+    /// Everything stands as he left it, and the rest as the map has it. He stands free of it.
+    pub fn restores(&mut self, left: &[Moved]) {
+        for (door, control) in self.doors.iter_mut().zip(&self.ground.controls) {
+            let ajar = left.iter().find(|it| it.is(&control.name, control.place)).and_then(|it| it.door);
+            if ajar.is_none() && door.open == 0.0 && !door.wants {
+                continue;
+            }
+            let Ajar { open, wants, other, pushed } = ajar.unwrap_or_default();
+            (door.open, door.wants, door.other, door.pushed, door.from, door.yields) = (open, wants, other, pushed, open, 0.0);
+            if !door.staged {
+                let place = door.stands(control, open);
+                door.pieces.iter().for_each(|(piece, on)| self.ground.solids.shift(*piece, place * *on));
+            }
+        }
+        for index in 0..self.ground.loose.len() {
+            let from = self.mapped.get(index).copied().unwrap_or_default();
+            let to = left.iter().find(|it| it.door.is_none() && it.is(&self.ground.loose[index].0, from)).map(Moved::place);
+            if to.is_some() || self.put[index].is_some() {
+                self.moves_to(index, to.unwrap_or(from));
+            }
+        }
+        if !left.is_empty() {
+            self.put(Lies::new(self.walker.feet, self.walker.yaw));
+        }
     }
 
     /// Goes on from the eyes of a camera that had him until now.
@@ -162,16 +241,48 @@ impl Roam {
             self.ground.solids.fetch(self.fetched, AROUND);
         }
         self.trod.clear();
+        self.feet.clear();
         self.swing(others, seconds);
         let parts = (seconds / STEP).ceil().max(1.0);
         for part in 0..parts as usize {
             let look = if part == 0 { std::mem::take(&mut self.look) } else { Vec2::ZERO };
             let steer = Steer { way: self.held.goes(), look, hurries: self.held.hurries, faces: None };
-            if self.walker.step(&self.ground.solids, others, &steer, seconds / parts) {
+            let flew = self.walker.on.is_none();
+            let falls = self.walker.step(&self.ground.solids, others, &steer, seconds / parts);
+            if falls {
                 self.trod.push(self.walker.feet);
             }
+            self.sets(falls, flew);
         }
         self.pushes(seconds);
+    }
+
+    /// Where his feet come down: one of them in a step, and both when he lands or comes to a stand.
+    fn sets(&mut self, falls: bool, flew: bool) {
+        let walker = &self.walker;
+        if walker.on.is_none() {
+            self.rests = None;
+            return;
+        }
+        let (at, yaw) = (walker.feet, walker.faces());
+        let foot = |side: f32| Footfall { at: at + ahead(yaw + std::f32::consts::FRAC_PI_2) * side * ASIDE, yaw };
+        let both = if walker.pace() < STILL {
+            let again = self.rests.is_none_or(|(was, faced)| was.distance(at) > SHIFTS || around(yaw - faced).abs() > TURNS);
+            if again {
+                self.rests = Some((at, yaw));
+            }
+            again
+        } else {
+            self.rests = None;
+            flew
+        };
+        if both {
+            self.feet.extend([foot(1.0), foot(-1.0)]);
+        } else if falls {
+            // The left one lands at every whole pair, and the right one halfway.
+            let left = (walker.paces * 2.0).floor().rem_euclid(2.0) == 0.0;
+            self.feet.push(foot(if left { 1.0 } else { -1.0 }));
+        }
     }
 
     /// Whoever walks against the leaf of an open door takes it along, so that no leaf ever shuts him in.
@@ -261,10 +372,12 @@ impl Roam {
         }
     }
 
-    /// Every door that stands elsewhere than its map has it, for whoever draws it.
+    /// Every door and thing that stands elsewhere than its map has it, for whoever draws it.
     pub fn moved(&self) -> Vec<(String, Affine3A)> {
         let doors = self.ground.controls.iter().zip(&self.doors).filter(|(_, door)| door.open > 0.0 && !door.staged);
-        self.ground.arranged.iter().cloned().chain(doors.map(|(control, door)| (control.name.clone(), door.stands(control, door.open)))).collect()
+        let doors = doors.map(|(control, door)| (control.name.clone(), door.stands(control, door.open)));
+        let things = self.ground.loose.iter().zip(&self.put).filter_map(|(thing, to)| Some((thing.0.clone(), (*to)?)));
+        self.ground.arranged.iter().cloned().chain(doors).chain(things).collect()
     }
 
     /// Where a scene has the things of this place, by the names of their actors. Nobody walks through them, and he leaves its doors alone.

@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
+    companion::Leads,
     guide::Aim,
     scene::{Scene, Step},
 };
@@ -102,6 +103,8 @@ pub struct Staging {
     pub player: Option<Lies>,
     /// He is put there, also when he walked in from the same place.
     pub moves: bool,
+    /// Who leads him in some of the cues and heeds where he is. None in a scene that does not ask for it.
+    pub companion: Option<Leads>,
 }
 
 #[derive(Default, Deserialize)]
@@ -115,6 +118,7 @@ struct File {
     props: BTreeMap<String, Value>,
     mark: Option<Value>,
     player: Value,
+    companion: Option<Leads>,
 }
 
 /// Whether a vehicle has something for him to do in a cue with this under `vehicle`: he drives it, takes steps with it, looks at something
@@ -260,6 +264,9 @@ impl Staging {
                 }
             }
         }
+        if let Some(leads) = &file.companion {
+            leads.check(scene)?;
+        }
         // His eyes are where the staging has them, and he stands under those.
         let place = |it: &Value| -> Option<Lies> {
             let yaw = bearing(number(&it["bearing"], 0.0));
@@ -273,7 +280,18 @@ impl Staging {
                 }
             }
         };
-        Ok(Self { aims: BTreeMap::new(), begins, leave, waits, hands, looks, vehicles, player: place(&file.player), moves: file.player["moved"] == true })
+        Ok(Self {
+            aims: BTreeMap::new(),
+            begins,
+            leave,
+            waits,
+            hands,
+            looks,
+            vehicles,
+            player: place(&file.player),
+            moves: file.player["moved"] == true,
+            companion: file.companion.clone(),
+        })
     }
 }
 

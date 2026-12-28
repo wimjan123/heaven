@@ -87,6 +87,8 @@ pub struct Play {
     asks: bool,
     /// The cue that is on just began, and `there` is still about the step before it.
     unasked: bool,
+    /// The strip went on slower or faster than the clock since [`Self::asked`], so the sound has to hear again what is ahead.
+    pub drifted: bool,
 }
 
 /// The strip waits for him in front of a cue.
@@ -137,6 +139,7 @@ impl Play {
             held: None,
             asks: false,
             unasked: false,
+            drifted: false,
         }
     }
 
@@ -161,6 +164,7 @@ impl Play {
             held: None,
             asks: false,
             unasked: false,
+            drifted: false,
         }
     }
 
@@ -223,7 +227,16 @@ impl Play {
 
     /// The game has set [`Self::there`] for the step that is on. From now on every cue waits until it did.
     pub fn asked(&mut self) {
-        (self.asks, self.unasked) = (true, false);
+        (self.asks, self.unasked, self.drifted) = (true, false, false);
+    }
+
+    /// The strip stays this many seconds behind the clock from now on, or less than nothing ahead of it. Say so before the time passes in
+    /// which it does, and never more than that time.
+    pub fn drifts(&mut self, by: f64) {
+        if let Some(moment) = self.story.now.as_mut().filter(|_| by != 0.0) {
+            moment.since += by;
+            self.drifted = true;
+        }
     }
 
     /// The story went on by itself or with an answer.

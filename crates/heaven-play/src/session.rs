@@ -9,7 +9,7 @@ use heaven_asset::{
 };
 use heaven_gpu::Gpu;
 use heaven_render::{Frame, Renderer, Settle};
-use heaven_scene::{Library, Stage, place::Place};
+use heaven_scene::{Library, Stage, place::Place, tracks::Settles};
 
 use crate::{Host, Now, Shot, Weathers};
 
@@ -56,6 +56,11 @@ pub struct Open<'a> {
 }
 
 impl Open<'_> {
+    /// What the weather of the last picture does to soft ground, when the game says so.
+    pub fn settles(&self) -> Option<Settles> {
+        self.weather.as_ref()?.settles(self.stage.climate.as_ref())
+    }
+
     /// The weather over a frame that is ready but for its words.
     pub fn weather(&mut self, seconds: f64, passed: f32, frame: &mut Frame) -> Result<()> {
         let Some(weather) = &mut self.weather else { return Ok(()) };

@@ -4,7 +4,7 @@
 use anyhow::Result;
 use heaven_gpu::Gpu;
 use heaven_render::{Frame, Renderer};
-use heaven_scene::Climate;
+use heaven_scene::{Climate, tracks::Settles};
 
 /// The picture that is about to be drawn.
 pub struct Now<'a> {
@@ -25,6 +25,13 @@ pub struct Now<'a> {
 }
 
 pub trait Weathers: Send {
+    /// What this weather does to soft ground from now on, in metres an hour: whether marks in it fill, or melt. It holds for all places at once, and a
+    /// roof keeps out what falls. It is asked for every picture. None leaves it to `game.traces.weather`, which is dry until somebody says
+    /// otherwise, so ground stays as it is for a game that knows nothing of this.
+    fn settles(&self, _climate: Option<&Climate>) -> Option<Settles> {
+        None
+    }
+
     /// Adds to a picture. Its camera, its lamps and its light are there already, and its words are empty.
     fn fill(&mut self, now: &Now, gpu: &mut Gpu, renderer: &mut Renderer, frame: &mut Frame) -> Result<()>;
 }
