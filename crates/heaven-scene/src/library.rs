@@ -120,6 +120,8 @@ pub struct Worn {
     pub cloth: Option<pack::Cloth>,
     /// Metres of its lowest point under the bare soles of her skeleton. Zero for a jewel.
     pub low: f32,
+    /// The same for something hard that hangs from a bone, such as the shell of a boot. Her skeleton knows nothing of that one.
+    pub hard: f32,
 }
 
 /// One hairstyle of a person, brows and lashes too.
@@ -161,6 +163,11 @@ impl Person {
     /// clothes of BuildData.
     pub fn lift(&self) -> f32 {
         self.worn.iter().filter(|it| it.visible).map(|it| it.low).fold(0.0, f32::max)
+    }
+
+    /// Metres from her bare soles down to what she really has on the ground, hard shells included.
+    pub fn sole(&self) -> f32 {
+        self.worn.iter().filter(|it| it.visible).map(|it| it.hard).fold(self.lift(), f32::max)
     }
 }
 
@@ -413,6 +420,7 @@ impl Library {
                 back,
                 cloth,
                 low: -mesh.min[2],
+                hard: 0.0,
                 shape: ShapeId(0),
                 materials: Vec::new(),
                 hangs: None,

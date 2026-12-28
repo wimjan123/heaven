@@ -1,5 +1,6 @@
-//! What somebody who plays leaves in soft ground: his footsteps, and the tracks of runners that he glides on. [`crate::plan::Plan`] knows
-//! nothing of those, because nobody staged them.
+//! What goes into soft ground while somebody plays: his footsteps, the tracks of the runners that he glides on, and the holes of his poles.
+//! [`crate::plan::Plan`] knows nothing of those, because nobody staged them. It does not work out what the runners and poles of a staging leave
+//! either, nor the feet of somebody whom a vehicle carries, so those go in here as well.
 //!
 //! What counts is a list of [`Marks`]: where something pressed, how deep and when. It is short enough for a saved game. The ground itself is
 //! worked out from it with [`Bed::press`], block by block and only around whoever looks. So a place that he comes back to, or that a kept game
@@ -25,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     prints::{CELL, FAR, Gives, LEAST, SOLES, UNDER, material},
-    snow::{Runner, rests, runners, shape},
+    snow::{Point, Points, Runner, Under, rests, shape, shapes},
     solid::Solids,
 };
 
@@ -38,7 +39,7 @@ const BLOCK: f32 = TILES as f32 * TILE as f32 * CELL;
 /// A mark changes the ground no further from its edge than this, with everything that slides there. In metres.
 const RIM: f32 = 0.35;
 /// The longest half of a runner. With [`RIM`] it never reaches past the next block.
-const LONG: f32 = 2.0;
+pub(crate) const LONG: f32 = 2.0;
 /// A mark under this depth is gone, in metres.
 const GONE: f32 = 0.002;
 /// Marks are pressed anew when one of them is this much shallower than it lies, and somebody looks whether that is so this often.
@@ -52,6 +53,20 @@ const OLD: usize = 2;
 const SHOWN: usize = 1024;
 /// A runner leaves its next mark after this share of its own length, so nobody sees where one ends.
 const APART: f32 = 0.7;
+/// A track begins when its runner is drawn no further than the first over the ground, so nothing gives way under one that somebody is still
+/// putting down. It goes on until its runner is drawn the second over it. In metres.
+const TOUCHES: f32 = 0.004;
+const OFF: f32 = 0.02;
+/// The most that a runner leans over in its print, in metres for each metre, and how far to both sides somebody looks how the ground slopes there.
+const LEANS: f32 = 0.3;
+const BESIDE: f32 = 0.04;
+/// The tip of a pole goes into the ground where it is slower than this, in metres a second and for a picture that takes no time. In passing it
+/// does not catch.
+const HELD: f32 = 1.2;
+const STILL: f32 = 0.004;
+/// It leaves another mark when it is this much deeper than its last one, and slower than this it came to rest and leaves its last.
+const DEEPER: f32 = 0.008;
+const COMES: f32 = 0.01;
 /// Faster than this nothing glides, in metres a second. It was put there.
 const PUT: f32 = 60.0;
 /// More marks than this one runner never leaves at once.
@@ -120,8 +135,10 @@ struct Mark {
     /// Millimetres, and thousandths of a radian from +Y towards -X.
     at: [i32; 3],
     yaw: i32,
-    /// Half its size in millimetres for a runner, and nothing for a foot.
+    /// Half its size in millimetres for a runner, half of how wide it is and nothing for something round, and nothing at all for a foot.
     half: [i32; 2],
+    /// How far it leans over to its own +X against the ground, in millimetres for each metre. A runner on its edge cuts in deeper there.
+    lean: i32,
     /// Tenths of a millimetre: how deep it was, and how much had filled or melted here by then.
     deep: i32,
     lost: i64,
@@ -147,9 +164,15 @@ impl Mark {
         ((f64::from(self.deep) - gone).max(0.0) / TENTHS * back) as f32
     }
 
+    /// Half the size of whatever is no foot.
+    fn half(&self) -> Vec2 {
+        let [wide, long] = self.half.map(|it| it as f32 / 1000.0);
+        vec2(wide, if self.half[1] == 0 { wide } else { long })
+    }
+
     /// How far it goes from its middle, along X and Y.
     fn reach(&self) -> Vec2 {
-        let half = if self.half == [0; 2] { vec2(0.05, 0.16) } else { vec2(self.half[0] as f32, self.half[1] as f32) / 1000.0 };
+        let half = if self.half == [0; 2] { vec2(0.05, 0.16) } else { self.half() };
         let across = Vec2::from_angle(self.yaw as f32 / 1000.0);
         across.abs() * half.x + across.perp().abs() * half.y
     }
@@ -165,11 +188,14 @@ impl Mark {
     /// What it does to the ground when it is this deep, as [`Bed::press`] takes it. `second` only says what came first.
     fn presses(&self, deep: f32, second: f32) -> impl Iterator<Item = Contact> {
         let (at, yaw) = (self.at(), self.yaw as f32 / 1000.0);
+        // What filled by half leans over half as much.
+        let lean = self.lean as f32 / 1000.0 * (deep * TENTHS as f32 / self.deep as f32).min(1.0);
+        let normal = (Vec2::from_angle(yaw) * lean).extend(1.0).normalize();
         let press = move |ahead: f32, half: Vec2, oval: bool| Contact {
             from: second,
             seconds: 0.0,
             at: at + Quat::from_rotation_z(yaw) * Vec3::Y * ahead,
-            normal: Vec3::Z,
+            normal,
             impulse: Vec3::NEG_Z,
             print: Print { half, yaw, oval },
             slip: Vec3::NEG_Z * deep,
@@ -179,26 +205,33 @@ impl Mark {
         let foot = self.half == [0; 2];
         // The parts of a sole count from the ankle, and a mark from the middle of the sole.
         let soles = SOLES.into_iter().filter(move |_| foot).map(move |(ahead, half)| press(ahead - 0.07, half, true));
-        let own = vec2(self.half[0] as f32, self.half[1] as f32) / 1000.0;
-        soles.chain((!foot).then(|| press(0.0, own, false)))
+        soles.chain((!foot).then(|| press(0.0, self.half(), self.half[1] == 0)))
     }
 
     fn write(&self) -> String {
-        let Self { kind, open, at: [x, y, z], yaw, half: [wide, long], deep, lost, since } = self;
-        format!("{kind} {} {x} {y} {z} {yaw} {wide} {long} {deep} {lost} {since}", u8::from(*open))
+        let Self { kind, open, at: [x, y, z], yaw, half: [wide, long], lean, deep, lost, since } = self;
+        // Most of them stand upright, and those have a number less.
+        let lean = if *lean == 0 { String::new() } else { format!(" {lean}") };
+        format!("{kind} {} {x} {y} {z} {yaw} {wide} {long} {deep} {lost} {since}{lean}", u8::from(*open))
     }
 
     fn read(text: &str) -> Option<Self> {
         let all: Vec<i64> = text.split_whitespace().map(|it| it.parse().ok()).collect::<Option<_>>()?;
-        let &[kind, open, x, y, z, yaw, wide, long, deep, lost, since] = &all[..] else { return None };
+        let (&[kind, open, x, y, z, yaw, wide, long, deep, lost, since], rest) = all.split_first_chunk()?;
+        let lean = match rest {
+            [] => 0,
+            [lean] => *lean,
+            _ => return None,
+        };
         let within = |it: i64, most: i64| i32::try_from(it).ok().filter(|_| it.abs() <= most);
         let size = (LONG * 1000.0) as i64;
-        let runner = (1..=size).contains(&wide) && (1..=size).contains(&long);
-        let sound = (runner || [wide, long] == [0; 2]) && deep > 0 && lost >= 0 && since >= 0;
+        let other = (1..=size).contains(&wide) && (0..=size).contains(&long);
+        let sound = (other || [wide, long] == [0; 2]) && deep > 0 && lost >= 0 && since >= 0;
         // Nothing is further from the middle of a map, nor deeper.
         let at = [within(x, 100_000_000)?, within(y, 100_000_000)?, within(z, 100_000_000)?];
         let [yaw, wide, long, deep] = [within(yaw, 7000)?, within(wide, size)?, within(long, size)?, within(deep, 100_000)?];
-        sound.then_some(Self { kind: kind.try_into().ok()?, open: open != 0, at, yaw, half: [wide, long], deep, lost, since })
+        let lean = within(lean, (LEANS * 1000.0) as i64)?;
+        sound.then_some(Self { kind: kind.try_into().ok()?, open: open != 0, at, yaw, half: [wide, long], lean, deep, lost, since })
     }
 }
 
@@ -325,6 +358,8 @@ struct Work {
 struct Pose {
     at: Vec3,
     yaw: f32,
+    /// See [`Mark::lean`], in metres.
+    lean: f32,
 }
 
 /// The track that one runner is making.
@@ -336,13 +371,34 @@ struct Track {
     kind: usize,
 }
 
+/// Whose things a track is from: what he drives, and what the staging moves.
+const HIS: usize = 0;
+const STAGED: usize = 1;
+/// The part of a thing, by the name of that and its number.
+type Part = (String, usize);
+
+/// The tip of a pole in the ground.
+struct Tip {
+    at: Vec3,
+    /// Where it was when it left its last mark.
+    marked: Option<Vec3>,
+}
+
+/// Everything that one of both has on the ground now.
+#[derive(Default)]
+struct Gliding {
+    runners: BTreeMap<Part, Track>,
+    tips: BTreeMap<Part, Tip>,
+}
+
 /// The ground of one place with everything that somebody left in it while he played.
 pub struct Tracks {
     pub place: String,
     kinds: Vec<Kind>,
-    runners: BTreeMap<String, Runner>,
-    /// Which kind each piece of the ground is that somebody walks on, and of which ground that says something.
-    which: (u32, Vec<Option<usize>>),
+    shapes: BTreeMap<String, Under>,
+    /// Which kind each piece of a ground is, and of which ground that says something. The one that was asked for last comes first. There are two:
+    /// that which he walks on, and that which is drawn with all that the scene brings along.
+    which: Vec<(u32, Vec<Option<usize>>)>,
     sky: Sky,
     /// By the block whose ground they change, so one can be in several. The oldest first, with a number for each.
     blocks: HashMap<IVec2, VecDeque<(u64, Mark)>>,
@@ -353,7 +409,7 @@ pub struct Tracks {
     stale: Vec<IVec2>,
     work: Option<Work>,
     looked: Option<Sky>,
-    gliding: BTreeMap<(String, usize), Track>,
+    gliding: [Gliding; 2],
 }
 
 /// Which block has a spot.
@@ -386,11 +442,11 @@ fn is_open(solids: &Solids, at: Vec3) -> bool {
 impl Pose {
     fn of(lies: &Stands, runner: &Runner) -> Self {
         let ahead = lies.turn * Vec3::Y;
-        Self { at: lies.point(vec3(0.0, runner.middle(), 0.0)), yaw: (-ahead.x).atan2(ahead.y) }
+        Self { at: lies.point(vec3(0.0, runner.middle(), 0.0)), yaw: (-ahead.x).atan2(ahead.y), lean: 0.0 }
     }
 
     fn toward(&self, to: &Self, share: f32) -> Self {
-        Self { at: self.at.lerp(to.at, share), yaw: self.yaw + turned(self.yaw, to.yaw) * share }
+        Self { at: self.at.lerp(to.at, share), yaw: self.yaw + turned(self.yaw, to.yaw) * share, lean: self.lean + (to.lean - self.lean) * share }
     }
 
     /// How many marks lead from here to there. A runner that goes ahead needs few of them, and one that turns or skids aside more, because
@@ -412,12 +468,12 @@ impl Tracks {
             Ok(Kind { returns: ground.returns, ground: heaven_asset::Ground { returns: None, ..ground }, gives })
         });
         let kinds = kinds.collect::<Result<Vec<_>>>()?;
-        let runners = if kinds.is_empty() { BTreeMap::new() } else { runners(data)? };
+        let shapes = if kinds.is_empty() { BTreeMap::new() } else { shapes(data)? };
         let mut made = Self {
             place: place.into(),
             kinds,
-            runners,
-            which: (0, Vec::new()),
+            shapes,
+            which: Vec::new(),
             sky,
             blocks: HashMap::new(),
             next: 0,
@@ -426,7 +482,7 @@ impl Tracks {
             stale: Vec::new(),
             work: None,
             looked: None,
-            gliding: BTreeMap::new(),
+            gliding: Default::default(),
         };
         // The place can have fewer kinds than when this was kept.
         marks.0.iter().filter(|it| usize::from(it.kind) < made.kinds.len()).copied().collect::<Vec<_>>().into_iter().for_each(|it| made.put(it));
@@ -496,15 +552,19 @@ impl Tracks {
     /// on whatever can move: marks lie in the world and would not go along.
     fn under(&self, solids: &Solids, at: Vec3) -> Option<(f32, usize)> {
         let (high, piece) = crate::prints::high(solids, at)?;
-        let kind = self.which.1.get(piece).copied().flatten()?;
+        let kind = self.which.first()?.1.get(piece).copied().flatten()?;
         (self.kinds[kind].gives.fixed || !solids.moves(piece)).then_some((high, kind))
     }
 
-    /// Finds what gives way among the pieces of the ground that somebody walks on now.
+    /// Finds what gives way among the pieces of the ground that somebody asks with now.
     fn finds(&mut self, solids: &Solids) {
-        if self.which.0 != solids.id || self.which.1.len() != solids.len() {
-            let kind = |piece: usize| self.kinds.iter().position(|it| it.gives.has(shape(solids.name(piece))));
-            self.which = (solids.id, (0..solids.len()).map(kind).collect());
+        match self.which.iter().position(|it| it.0 == solids.id && it.1.len() == solids.len()) {
+            Some(at) => self.which.swap(0, at),
+            None => {
+                let kind = |piece: usize| self.kinds.iter().position(|it| it.gives.has(shape(solids.name(piece))));
+                self.which.insert(0, (solids.id, (0..solids.len()).map(kind).collect()));
+                self.which.truncate(2);
+            }
         }
     }
 
@@ -517,11 +577,11 @@ impl Tracks {
         gives.map_or(0.0, |it| self.sky.fresh.min(it.gives.deepest - it.gives.runners).max(0.0))
     }
 
-    /// Leaves a mark on the ground right there, if that gives way. `sinks` says how deep on each kind.
-    fn press(&mut self, solids: &Solids, pose: Pose, half: Vec2, least: f32, sinks: impl Fn(&Gives) -> f32) {
+    /// Leaves a mark on the ground right there, if that gives way. `sinks` says how deep on each kind, for ground that is this high.
+    fn press(&mut self, solids: &Solids, pose: Pose, half: Vec2, least: f32, sinks: impl Fn(&Gives, f32) -> f32) {
         let Some((high, kind)) = self.under(solids, pose.at) else { return };
         let gives = &self.kinds[kind].gives;
-        let usual = sinks(gives);
+        let usual = sinks(gives, high);
         if usual <= 0.0 {
             return;
         }
@@ -537,6 +597,7 @@ impl Tracks {
             at: pose.at.with_z(high).to_array().map(whole),
             yaw: whole(turned(0.0, pose.yaw)),
             half: half.to_array().map(whole),
+            lean: whole(pose.lean),
             deep: (f64::from(deep) * TENTHS).round() as i32,
             lost: (Mark::lost(open, &self.sky) * TENTHS).round() as i64,
             since: self.sky.second.round() as i64,
@@ -552,6 +613,10 @@ impl Tracks {
         if self.blocks.get(&block(mark.at().xy())).is_some_and(|marks| marks.iter().any(|it| it.1.kind == mark.kind && same(&it.1))) {
             return;
         }
+        // Where nothing lay before there is nothing to work out, so everybody sees this one at once.
+        for own in mark.blocks().filter(|it| !self.blocks.contains_key(it)) {
+            self.pressed.insert(own, Pressed::new(self.kinds.len()));
+        }
         self.put(mark);
         self.crowd();
     }
@@ -562,39 +627,89 @@ impl Tracks {
             return;
         }
         self.finds(solids);
-        self.press(solids, Pose { at: foot.at, yaw: foot.yaw }, Vec2::ZERO, LEAST, |it| it.sinks);
+        self.press(solids, Pose { at: foot.at, yaw: foot.yaw, lean: 0.0 }, Vec2::ZERO, LEAST, |it, _| it.sinks);
     }
 
-    /// Takes the tracks on to where everything that glides is now, `seconds` after the last time. `parts` are meshes with where they are, always in
-    /// the same order. Only shapes in BuildData/Runners.json leave anything, and only where they lie on the ground. One that lifts off or that
-    /// was put elsewhere begins another track there.
+    /// Takes the tracks on to where everything is now that he glides on or puts into the ground, `seconds` after the last time. `parts` are meshes
+    /// with where they are, always in the same order. Only shapes in BuildData/Runners.json leave anything, and only where they lie on the ground
+    /// or stand in it. One that lifts off or that was put elsewhere begins another track there.
     pub fn glides<'a>(&mut self, solids: &Solids, parts: impl Iterator<Item = (&'a str, Affine3A)>, seconds: f32) {
-        if self.runners.is_empty() {
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        let named = parts.map(|(mesh, place)| {
+            let number = seen.entry(shape(mesh)).or_default();
+            *number += 1;
+            (format!("{} {number}", shape(mesh)), mesh, place)
+        });
+        self.follows(HIS, solids, named, seconds);
+    }
+
+    /// The same for what the staging moves: the name of each thing, its mesh and where it is. `seconds` is none after a cut, because nothing went
+    /// from where it was to where it is then.
+    pub(crate) fn staged<'a>(&mut self, solids: &Solids, things: impl Iterator<Item = (&'a str, &'a str, Affine3A)>, seconds: Option<f32>) {
+        if seconds.is_none() {
+            self.gliding[STAGED] = Gliding::default();
+        }
+        self.follows(STAGED, solids, things.map(|it| (it.0.to_owned(), it.1, it.2)), seconds.unwrap_or(0.0));
+    }
+
+    fn follows<'a>(&mut self, whose: usize, solids: &Solids, things: impl Iterator<Item = (String, &'a str, Affine3A)>, seconds: f32) {
+        if self.shapes.is_empty() {
             return;
         }
         self.finds(solids);
-        let mut before = std::mem::take(&mut self.gliding);
-        let mut seen: HashMap<&str, usize> = HashMap::new();
-        for (mesh, place) in parts {
-            let Some(runner) = self.runners.get(shape(mesh)).copied().filter(|_| place.is_finite()) else { continue };
-            let number = seen.entry(shape(mesh)).or_default();
-            let name = (shape(mesh).to_owned(), *number);
-            *number += 1;
-            let track = before.remove(&name);
-            if let Some(track) = self.glide(solids, &runner, place, track, seconds) {
-                self.gliding.insert(name, track);
+        let mut before = std::mem::take(&mut self.gliding[whose]);
+        let mut now = Gliding::default();
+        for (name, mesh, place) in things {
+            match self.shapes.get(shape(mesh)).cloned().filter(|_| place.is_finite()) {
+                Some(Under::Runner(runner)) => {
+                    let track = before.runners.remove(&(name.clone(), 0));
+                    now.runners.extend(self.glide(solids, &runner, place, track, seconds).map(|it| ((name, 0), it)));
+                }
+                Some(Under::Points(Points { points })) => {
+                    for (piece, point) in points.iter().enumerate() {
+                        let part = (name.clone(), piece);
+                        let tip = before.tips.remove(&part);
+                        now.tips.extend(self.sticks(solids, point, place, tip, seconds).map(|it| (part, it)));
+                    }
+                }
+                None => {}
             }
         }
-        before.into_values().for_each(|it| self.ends(solids, &it));
+        before.runners.into_values().for_each(|it| self.ends(solids, &it));
+        self.gliding[whose] = now;
+    }
+
+    /// Something thin and round goes in as deep as it is, where it is held still.
+    fn sticks(&mut self, solids: &Solids, point: &Point, place: Affine3A, before: Option<Tip>, seconds: f32) -> Option<Tip> {
+        let at = place.transform_point3(point.at);
+        solids.fetch(at, 2.0);
+        let (high, _) = self.under(solids, at).filter(|it| it.0 - at.z >= LEAST)?;
+        let Some(Tip { at: last, mut marked }) = before else { return Some(Tip { at, marked: None }) };
+        let (went, seconds) = (last.distance(at), seconds.max(0.0));
+        if went <= HELD * seconds + STILL {
+            let deeper = if went <= COMES * seconds + 1e-4 { STEP } else { DEEPER };
+            if marked.is_none_or(|it| it.xy().distance(at.xy()) > point.half / 2.0 || it.z - at.z > deeper) {
+                self.press(solids, Pose { at: at.with_z(high), yaw: 0.0, lean: 0.0 }, vec2(point.half, 0.0), LEAST, |_, high| high - at.z);
+                marked = Some(at);
+            }
+        }
+        Some(Tip { at, marked })
     }
 
     fn glide(&mut self, solids: &Solids, runner: &Runner, place: Affine3A, track: Option<Track>, seconds: f32) -> Option<Track> {
         let (scale, turn, at) = place.to_scale_rotation_translation();
-        let (which, kinds) = (&self.which.1, &self.kinds);
+        let (which, kinds) = (&self.which.first()?.1, &self.kinds);
         let deep = |piece: usize| which.get(piece).copied().flatten().map(|it| kinds[it].gives.runners);
-        let lies = rests(solids, &deep, runner, Stands { at, turn, scale }).filter(|it| it.1 > 0.5).map(|it| Pose::of(&it.0, runner));
+        let lies = rests(solids, &deep, runner, Stands { at, turn, scale });
         // Its kind is that of the ground under its middle. Over a bare spot there is none, and the track goes on behind it.
-        let found = lies.and_then(|pose| Some((pose, self.under(solids, pose.at)?.1)));
+        let found = lies.and_then(|(lies, over)| {
+            let mut pose = Pose::of(&lies, runner);
+            let kind = self.under(solids, pose.at)?.1;
+            pose.lean = self.leans(solids, &lies, &pose);
+            // Where it rests it is pressed in, so it is drawn that much less over the ground.
+            let over = over - kinds[kind].gives.runners;
+            (over <= TOUCHES || track.is_some() && over < OFF).then_some((pose, kind))
+        });
         let Some((now, kind)) = found else {
             track.iter().for_each(|it| self.ends(solids, it));
             return None;
@@ -625,8 +740,16 @@ impl Tracks {
         Some(Track { marked, last: now, half, kind })
     }
 
+    /// How far a runner leans over sideways against the ground under its middle.
+    fn leans(&self, solids: &Solids, lies: &Stands, pose: &Pose) -> f32 {
+        let (up, beside) = (lies.turn * Vec3::Z, Vec2::from_angle(pose.yaw));
+        let high = |off: f32| self.under(solids, pose.at + (beside * off).extend(0.0)).map(|it| it.0);
+        let slope = high(BESIDE).zip(high(-BESIDE)).map_or(0.0, |(right, left)| (right - left) / (2.0 * BESIDE));
+        (up.xy().dot(beside) / up.z.max(0.1) + slope).clamp(-LEANS, LEANS)
+    }
+
     fn leaves(&mut self, solids: &Solids, pose: Pose, half: Vec2) {
-        self.press(solids, pose, half, GONE, |it| it.runners);
+        self.press(solids, pose, half, GONE, |it, _| it.runners);
     }
 
     /// A track ends where its runner lay last.
@@ -636,9 +759,9 @@ impl Tracks {
         }
     }
 
-    /// Whatever glides is somewhere else from now on, however near that is, so nothing leads there from where it was.
+    /// Whatever he glides on is somewhere else from now on, however near that is, so nothing leads there from where it was.
     pub fn lifts(&mut self) {
-        self.gliding.clear();
+        self.gliding[HIS] = Gliding::default();
     }
 
     /// What the weather did by now. Marks get as shallow as that makes them, and are gone in the end.
@@ -669,8 +792,8 @@ impl Tracks {
         }
     }
 
-    /// Works out the ground around an eye. `all` of it for a picture that begins anew, and otherwise a little for each picture: first what is new,
-    /// and then the nearest that nobody saw yet.
+    /// Works out the ground around an eye. `all` of it for a picture that begins anew, and otherwise a little for each picture: a share of what is
+    /// new, and some of the nearest that nobody saw yet. Neither waits for the other, because somebody can leave new marks in every picture.
     fn settle(&mut self, eye: Vec2, all: bool) {
         self.pressed.retain(|own, _| off(*own, eye) < FAR + BLOCK && self.blocks.contains_key(own));
         // What nobody has on the card needs no other version of it.
@@ -711,7 +834,6 @@ impl Tracks {
                 pressed.goes_on(own, &self.kinds, &self.sky, &self.blocks[&own], left);
                 left -= left.min(lacks);
             }
-            return;
         }
         let Some(mut work) = self.work.take().or_else(|| self.next_work(eye)) else { return };
         let marks = &self.blocks[&work.block];
@@ -812,7 +934,11 @@ mod tests {
                 Kind { returns: ground.returns, ground: heaven_asset::Ground { returns: None, ..ground }, gives }
             })
             .collect();
-        tracks.runners = BTreeMap::from([("Runner".into(), Runner { from: -0.6, until: 0.7, half: 0.04 })]);
+        let pole = Point { at: vec3(0.0, 0.0, -0.02), half: 0.036 };
+        tracks.shapes = BTreeMap::from([
+            ("Runner".into(), Under::Runner(Runner { from: -0.6, until: 0.7, half: 0.04 })),
+            ("Pole".into(), Under::Points(Points { points: vec![pole] })),
+        ]);
         let flat = |mesh: &str| {
             let (low, high) = match shape(mesh) {
                 "Road" => (vec3(-300.0, 6.0, 0.01), vec3(300.0, 9.0, 0.01)),
@@ -982,6 +1108,161 @@ mod tests {
         assert!(high(&mut tracks, 0.0, 2.0) > -0.01 && high(&mut tracks, 2.0, 2.0) == 0.0);
     }
 
+    const POLE: &str = "/Game/Gear/Meshes/Pole";
+
+    #[test]
+    fn a_pole_makes_a_round_hole_where_it_stands_and_none_in_passing() {
+        for pictures in [30.0, 60.0, 144.0] {
+            let (mut tracks, solids) = field(POWDER);
+            let mut goes = |x: f32| tracks.glides(&solids, [(POLE, at(x, 0.0, -0.02, 0.0))].into_iter(), 1.0 / pictures);
+            // Two and a half metres a second, however many pictures that is, and then it stands.
+            (0..8).for_each(|it| goes(it as f32 * 2.5 / pictures));
+            let there = 7.0 * 2.5 / pictures;
+            (0..50).for_each(|_| goes(there));
+            assert_eq!(tracks.len(), 1, "one hole, at {pictures}");
+            assert!((high(&mut tracks, there, 0.0) + 0.04).abs() < 0.01, "as deep as its tip: {}", high(&mut tracks, there, 0.0));
+            let around =
+                |far: f32| [0, 1, 2, 3, 4, 5, 6, 7].map(|it| tracks.high(vec2(there, 0.0) + Vec2::from_angle(it as f32 * std::f32::consts::FRAC_PI_4) * far));
+            let [near, rim] = [around(0.065), around(0.1)];
+            let differ = |all: [f32; 8]| all.into_iter().fold(f32::NEG_INFINITY, f32::max) - all.into_iter().fold(f32::INFINITY, f32::min);
+            assert!(differ(near) < 0.015 && rim.iter().all(|it| *it > -0.004), "and round: {near:?} {rim:?}");
+            let mut kept = again(&tracks, Sky::default());
+            assert!(kept.marks() == tracks.marks() && lies(&mut kept, Vec3::ZERO) == lies(&mut tracks, Vec3::ZERO), "a kept game has it as well");
+        }
+    }
+
+    #[test]
+    fn a_pole_over_the_ground_leaves_nothing_and_one_that_goes_in_makes_its_hole_deeper() {
+        let (mut tracks, solids) = field(POWDER);
+        let mut goes = |z: f32| tracks.glides(&solids, [(POLE, at(0.0, 0.0, z, 0.0))].into_iter(), 1.0 / 60.0);
+        (0..20).for_each(|_| goes(0.03));
+        (0..=20).for_each(|it| goes(0.03 - it as f32 * 0.004));
+        (0..20).for_each(|_| goes(-0.05));
+        assert!((2..=12).contains(&tracks.len()), "{} marks", tracks.len());
+        assert!((high(&mut tracks, 0.0, 0.0) + 0.07).abs() < 0.012, "{}", high(&mut tracks, 0.0, 0.0));
+    }
+
+    #[test]
+    fn nothing_gives_way_under_a_runner_before_it_is_down() {
+        for (runners, over) in [(0.004, 0.051), (0.03, 0.038), (0.05, 0.025)] {
+            let gives = format!(r#"[{{"ground": "powder_snow", "on": ["Snow"], "sinks": 0.05, "deepest": 0.12, "runners": {runners}}}]"#);
+            let (mut tracks, solids) = field(&gives);
+            let at = |x: f32, z: f32| at(x, 0.0, z, 0.0);
+            // Somebody lays it down from the side, and holds it a little over the ground for a while.
+            rides(&mut tracks, &solids, (0..=10).map(|it| at(0.5 - it as f32 * 0.05, 0.3 - it as f32 * (0.3 - over) / 10.0)));
+            rides(&mut tracks, &solids, (0..10).map(|_| at(0.0, over)));
+            assert!(tracks.is_empty(), "it is still in the air over {runners}");
+            rides(&mut tracks, &solids, (0..=10).map(|it| at(0.0, over * (1.0 - it as f32 / 10.0))));
+            assert_eq!(tracks.len(), 1, "{runners}");
+            // One that hovers as far over the ground while it glides does not lose its track, and one that lifts does.
+            rides(&mut tracks, &solids, (1..=10).map(|it| at(it as f32 * 0.05, over)));
+            let glided = tracks.len();
+            assert!(glided > 5, "{glided} marks over {runners}");
+            rides(&mut tracks, &solids, (11..=20).map(|it| at(it as f32 * 0.05, 0.1)));
+            assert!(tracks.len() <= glided + 1, "{runners}");
+        }
+        // Pressed in deep, it is still in the ground when it is a little higher than where it would rest.
+        let (mut tracks, solids) = field(r#"[{"ground": "powder_snow", "on": ["Snow"], "sinks": 0.05, "deepest": 0.12, "runners": 0.05}]"#);
+        rides(&mut tracks, &solids, [at(0.0, 0.0, 0.01, 0.0)].into_iter());
+        assert_eq!(tracks.len(), 1);
+    }
+
+    #[test]
+    fn everybody_sees_a_new_track_at_once_and_an_old_one_while_new_ones_come() {
+        let (mut tracks, solids) = field(POWDER);
+        for it in 0..60 {
+            tracks.steps(&solids, &Footfall { at: vec3(12.0, it as f32 * 0.4 - 24.0, 0.0), yaw: 0.0 });
+        }
+        let mut tracks = again(&tracks, Sky::default());
+        tracks.lay(Vec3::X * -100.0, true);
+        // Four of them skid with 9 m/s, so each leaves marks in every picture.
+        for it in 0..60 {
+            let y = it as f32 * 0.3 - 20.0;
+            let skids = [-3.0, -2.0, 2.0, 3.0].map(|x| (RUNNER, at(x, y, 0.0, 0.5)));
+            tracks.glides(&solids, skids.into_iter(), 1.0 / 30.0);
+            tracks.lay(vec3(0.0, y, 1.5), false);
+            let behind = vec2(-3.0, y - 1.5);
+            assert!(it < 10 || tracks.high(behind) < -0.02, "nothing lies behind them at {y}");
+        }
+        assert!(tracks.high(vec2(12.0, -3.91)) < -0.02, "the steps of another day are there as well");
+    }
+
+    #[test]
+    fn a_runner_on_its_edge_cuts_in_on_that_side_also_on_a_slope_and_in_a_kept_game() {
+        let (mut tracks, solids) = field(POWDER);
+        // It leans to its own right by a quarter, and goes on along Y and then along X.
+        let leans = |x: f32, y: f32, yaw: f32| at(x, y, 0.01, yaw) * Affine3A::from_rotation_y(0.25);
+        rides(&mut tracks, &solids, (0..=20).map(|it| leans(0.0, it as f32 * 0.2 - 4.0, 0.0)));
+        rides(&mut tracks, &solids, (0..=20).map(|it| leans(it as f32 * 0.2 - 12.0, -12.0, -std::f32::consts::FRAC_PI_2)));
+        let mut kept = again(&tracks, Sky::default());
+        assert_eq!(kept.marks(), tracks.marks());
+        for tracks in [&mut tracks, &mut kept] {
+            let [right, left] = [0.03, -0.03].map(|x| high(tracks, x, -2.0));
+            assert!(right < left - 0.008, "{right} on the right and {left} on the left");
+            let [right, left] = [-12.03, -11.97].map(|y| high(tracks, -10.0, y));
+            assert!(right < left - 0.008, "{right} on the right and {left} on the left");
+        }
+        // Whatever lies flat on a slope does not lean.
+        let slope = |x: f32| x * 0.2;
+        let flat = move |_: &str| {
+            let corner = |x: f32, y: f32| vec3(x, y, slope(x));
+            Some(vec![[corner(-9.0, -9.0), corner(9.0, -9.0), corner(9.0, 9.0)], [corner(-9.0, -9.0), corner(9.0, 9.0), corner(-9.0, 9.0)]])
+        };
+        let mut hill = Solids::new(Arc::new(flat));
+        hill.stand("/Game/Hill/Meshes/Snow", Affine3A::IDENTITY, (Vec3::splat(-9.0), Vec3::splat(9.0)), false);
+        hill.ready();
+        let (mut tracks, _) = field(POWDER);
+        for (y, lean) in [(-4.0, 0.0), (4.0, 0.15)] {
+            rides(&mut tracks, &hill, [at(1.0, y, slope(1.0), 0.0) * Affine3A::from_rotation_y(lean - 0.2_f32.atan())].into_iter());
+        }
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks.marks().0.iter().map(|it| it.lean).zip([0, 150]).all(|(it, right)| (it - right).abs() < 12), "{:?}", tracks.marks());
+    }
+
+    #[test]
+    fn each_thing_of_a_staging_goes_on_with_its_own_track_whatever_else_comes_or_goes() {
+        let (mut tracks, solids) = field(POWDER);
+        for it in 0..=60 {
+            let y = it as f32 * 0.1;
+            let left = ("Left", RUNNER, at(-1.0, y - 8.0, 0.0, 0.0));
+            let right = ("Right", RUNNER, at(1.0, y - 8.0, 0.0, 0.0));
+            // The first one is gone after a while, and meanwhile he glides somewhere else with the same shape and is put elsewhere.
+            tracks.staged(&solids, [left, right].into_iter().skip(usize::from(it > 30)), Some(1.0 / 30.0));
+            rides(&mut tracks, &solids, [at(3.0, y - 8.0, 0.0, 0.0)].into_iter());
+            if it == 40 {
+                tracks.lifts();
+            }
+        }
+        assert!((0..60).all(|it| high(&mut tracks, 1.0, it as f32 * 0.1 - 8.0) < -0.02), "the right one goes on");
+        assert!(high(&mut tracks, -1.0, -5.5) < -0.02 && high(&mut tracks, -1.0, -3.0) == 0.0, "the left one stopped");
+        assert!((-90..90).all(|it| high(&mut tracks, it as f32 * 0.01, -4.0).abs() < 0.01), "and nothing leads from one to the other");
+        // After a cut it is a little further, and nobody sees it go there.
+        tracks.staged(&solids, [("Right", RUNNER, at(1.0, 0.5, 0.0, 0.0))].into_iter(), None);
+        assert!(high(&mut tracks, 1.0, -0.7).abs() < 0.01 && high(&mut tracks, 1.0, 0.5) < -0.02);
+    }
+
+    #[test]
+    fn two_grounds_of_one_place_never_take_the_kinds_of_each_other() {
+        let (mut tracks, solids) = field(POWDER);
+        // The ground that one sees has something else first.
+        let flat = |mesh: &str| {
+            let z = if mesh.ends_with("Sign") { 5.0 } else { 0.0 };
+            Some(vec![[vec3(-50.0, -50.0, z), vec3(50.0, -50.0, z), vec3(0.0, 90.0, z)]])
+        };
+        let mut drawn = Solids::new(Arc::new(flat));
+        for name in ["Sign", "Snow"] {
+            drawn.stand(&format!("/Game/Hill/Meshes/{name}"), Affine3A::IDENTITY, (Vec3::splat(-50.0), Vec3::splat(90.0)), false);
+        }
+        drawn.ready();
+        drawn.fetch(Vec3::ZERO, 20.0);
+        for it in 0..4 {
+            let foot = |x: f32| Footfall { at: vec3(x, it as f32, 0.0), yaw: 0.0 };
+            tracks.steps(&solids, &foot(0.0));
+            tracks.steps(&drawn, &foot(1.0));
+        }
+        assert_eq!((tracks.len(), tracks.which.len()), (8, 2));
+    }
+
     #[test]
     fn ground_that_was_kept_lies_as_he_left_it() {
         let (mut tracks, solids) = field(POWDER);
@@ -1004,7 +1285,17 @@ mod tests {
     #[test]
     fn marks_that_make_no_sense_are_left_out() {
         let good = "0 1 100 200 0 1571 0 0 500 0 0";
-        let bad = ["", "x", "0 1 2", "0 1 1 1 1 1 0 0 -5 0 0", "0 1 1 1 1 1 9000 40 50 0 0", "300 1 1 1 1 1 0 0 50 0 0", "0 1 999999999999 1 1 1 0 0 50 0 0"];
+        let bad = [
+            "0 1 1 1 1 1 40 50 50 0 0 900",
+            "0 1 1 1 1 1 40 50 50 0 0 1 1",
+            "",
+            "x",
+            "0 1 2",
+            "0 1 1 1 1 1 0 0 -5 0 0",
+            "0 1 1 1 1 1 9000 40 50 0 0",
+            "300 1 1 1 1 1 0 0 50 0 0",
+            "0 1 999999999999 1 1 1 0 0 50 0 0",
+        ];
         let marks = Marks::from(bad.join(";") + ";" + good);
         assert_eq!((marks.len(), String::from(marks)), (1, good.to_owned()));
         assert_eq!(Marks::from(vec![good; MOST + 50].join(";")).len(), MOST);
@@ -1013,7 +1304,17 @@ mod tests {
     #[test]
     fn a_place_keeps_no_more_than_so_many_marks_and_the_newest_of_them() {
         let (mut tracks, _) = field(POWDER);
-        let mark = |it: i32| Mark { kind: 0, open: true, at: [it % 200 * 900 - 90_000, it / 200 * 900, 0], yaw: 0, half: [0; 2], deep: 500, lost: 0, since: 0 };
+        let mark = |it: i32| Mark {
+            kind: 0,
+            open: true,
+            at: [it % 200 * 900 - 90_000, it / 200 * 900, 0],
+            yaw: 0,
+            half: [0; 2],
+            lean: 0,
+            deep: 500,
+            lost: 0,
+            since: 0,
+        };
         for it in 0..MOST as i32 * 3 {
             tracks.put(mark(it));
             tracks.crowd();

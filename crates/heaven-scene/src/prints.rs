@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec2, Vec3, Vec3Swizzles, vec2};
 use heaven_anim::{
     Human, Place as Stands, Posed,
@@ -63,7 +63,14 @@ impl Gives {
             Some(serde_json::Value::Array(kinds)) => kinds,
             Some(one) => vec![one],
         };
-        kinds.into_iter().map(|it| serde_json::from_value(it).with_context(|| format!("{place} in {}", path.display()))).collect()
+        let kinds = kinds.into_iter().map(|it| serde_json::from_value(it).with_context(|| format!("{place} in {}", path.display())));
+        let kinds: Vec<Self> = kinds.collect::<Result<_>>()?;
+        for it in &kinds {
+            let on = it.on.join(", ");
+            ensure!(it.deepest > 0.0, "`deepest` has to be more than 0, on {on} of {place} in {}", path.display());
+            ensure!((0.0..=it.deepest).contains(&it.runners), "`runners` has to be from 0 to `deepest`, on {on} of {place} in {}", path.display());
+        }
+        Ok(kinds)
     }
 }
 
@@ -108,13 +115,12 @@ pub struct Brought {
     pub piece: usize,
 }
 
-/// Lets the ground at a second have what the scene brought by then, and nothing else of that.
-fn bring(ground: &mut Ground, brought: &[Brought], plan: &Plan, moment: &Moment, second: f64) {
+/// Lets the ground at a second have what the scene brought by then, and nothing else of that. `way` has the beats that somebody came through.
+pub(crate) fn bring(ground: &mut Ground, brought: &[Brought], plan: &Plan, moment: &Moment, way: &[usize], second: f64) {
     if brought.is_empty() {
         return;
     }
-    let way = plan.beat_at(second).map(|beat| plan.way(beat)).unwrap_or_default();
-    let worn = plan.worn(&way, second);
+    let worn = plan.worn(way, second);
     for it in brought {
         let name = plan.things().nth(it.thing).map_or("", |it| it.0);
         let kept = worn.iter().any(|row| row.who.strip_prefix("Prop_") == Some(name) && row.switch == "there" && row.state != Some("yes"));
@@ -128,18 +134,19 @@ fn bring(ground: &mut Ground, brought: &[Brought], plan: &Plan, moment: &Moment,
 }
 
 /// A part of the body that can press.
-struct Pad {
+pub(crate) struct Pad {
     /// The bones between which it lies, and how far along.
     bones: [u16; 2],
     share: f32,
     /// For a sole: where it is and what is up, seen from its ankle.
-    sole: Option<(Vec3, Vec3)>,
+    pub sole: Option<(Vec3, Vec3)>,
     /// From the middle of the limb down to its skin.
     radius: f32,
     half: Vec2,
 }
 
-fn pads(human: &Human, lift: f32) -> Vec<Pad> {
+/// Three under each foot come first of each side, and the left side comes before the right one.
+pub(crate) fn pads(human: &Human, sole: f32) -> Vec<Pad> {
     let mut out = Vec::new();
     for side in 0..2 {
         let (ankle, ball) = (human.leg[side].end, human.ball[side]);
@@ -147,7 +154,7 @@ fn pads(human: &Human, lift: f32) -> Vec<Pad> {
         let ahead = (human.still.bone(ball).at - still.at).with_z(0.0).normalize_or(Vec3::Y);
         let up = still.turn.conjugate() * Vec3::Z;
         for (along, half) in SOLES {
-            let spot = (still.at + ahead * along).with_z(-lift);
+            let spot = (still.at + ahead * along).with_z(-sole);
             let off = Stands::new(spot, Quat::IDENTITY).against(still).at;
             out.push(Pad { bones: [ankle, ball], share: 0.0, sole: Some((off, up)), radius: 0.0, half });
         }
@@ -168,14 +175,14 @@ fn pads(human: &Human, lift: f32) -> Vec<Pad> {
 
 /// How a pad lies: its lowest point, which way it goes, and what is up for a sole that is flat enough to press as a whole.
 #[derive(Clone, Copy)]
-struct Lying {
-    at: Vec3,
+pub(crate) struct Lying {
+    pub at: Vec3,
     yaw: f32,
     up: Option<Vec3>,
 }
 
 impl Pad {
-    fn lies(&self, posed: &Posed) -> Lying {
+    pub fn lies(&self, posed: &Posed) -> Lying {
         let [from, to] = self.bones.map(|it| *posed.bone(it));
         let along = to.at - from.at;
         let yaw = (-along.x).atan2(along.y);
@@ -311,8 +318,8 @@ struct Look {
 }
 
 impl Prints {
-    /// `people` has how each of the cast is built and how far shoes lift her soles. `lies` is how the place of the plan lies in this one, for
-    /// a place that a scene goes on to. `brought` is hidden again afterwards.
+    /// `people` has how each of the cast is built and how far what she stands on is under her bare soles. `lies` is how the place of the plan
+    /// lies in this one, for a place that a scene goes on to. `brought` is hidden again afterwards.
     pub fn new(gives: &[Gives], plan: &Plan, ground: &mut Ground, brought: &[Brought], lies: Option<&Stands>, people: &[Option<(Built, f32)>]) -> Result<Self> {
         let place = &ground.name.clone();
         let grounds = Grounds::read(include_str!("../../../assets/grounds.json"))?;
@@ -333,7 +340,8 @@ impl Prints {
             if let Some(lies) = lies {
                 moment.go(lies);
             }
-            bring(ground, brought, plan, &moment, second(*frame));
+            let way = plan.beat_at(second(*frame)).map(|beat| plan.way(beat)).unwrap_or_default();
+            bring(ground, brought, plan, &moment, &way, second(*frame));
             away.push(brought.iter().map(|it| ground.solids.is_away(it.piece)).collect());
             for (who, looks) in looks.iter_mut().enumerate() {
                 let person = &moment.people[who];
@@ -572,7 +580,7 @@ mod tests {
             ["Road", "Fresh"].map(|name| Gives { ground: "packed_snow".into(), on: vec![name.into()], fixed: false, sinks: 0.01, deepest: 0.02, runners: 0.0 });
         let mut foot = |frame: usize| {
             let second = frame as f64 / 30.0;
-            bring(&mut ground, &[Brought { thing: 0, piece }], &plan, &plan.at(second), second);
+            bring(&mut ground, &[Brought { thing: 0, piece }], &plan, &plan.at(second), &[], second);
             soft(&ground, &kinds, vec3(0.0, 0.0, 0.02)).map(|(high, kind)| ((high * 100.0).round(), kind))
         };
         assert_eq!([0, 1, 2, 3, 0].map(&mut foot), [Some((0.0, 0)), Some((0.0, 0)), Some((4.0, 1)), Some((4.0, 1)), Some((0.0, 0))]);

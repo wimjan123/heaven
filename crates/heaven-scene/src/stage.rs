@@ -34,10 +34,10 @@ use crate::{
     owned::Uses,
     place::{PANEL, Place},
     plan::{Moment, OUTFIT, Plan, Who, reach::Built},
-    prints::{Brought, Gives, Prints},
+    prints::{Brought, Gives, Prints, bring, pads},
     shelter::Shelter,
     snow::{Snow, shape},
-    tracks::Tracks,
+    tracks::{Footfall, Tracks},
 };
 
 /// How wide a player who walks sees, in radians.
@@ -235,6 +235,12 @@ pub struct Stage {
     shines: Vec<(Option<String>, f32)>,
     /// The ground that gives way under everybody, for a place that has any.
     prints: Vec<Prints>,
+    /// The parts of a vehicle that can be on the ground in this picture.
+    parts: Vec<Part>,
+    /// The feet on the ground of everybody whom a vehicle carries: who, which side, and how it was in the last picture.
+    stands: HashMap<(usize, usize), Foot>,
+    /// What the scene brings along that is ground as well, for each of `snow`.
+    brought: Vec<Vec<Brought>>,
     /// The same ground for runners.
     snow: Vec<Snow>,
     /// What gives way under whoever sits on it.
@@ -252,6 +258,67 @@ pub struct Around {
     pub works: Option<Vec3>,
 }
 
+/// Something that can be on the ground: a runner, or what has a point.
+struct Part {
+    mesh: String,
+    place: heaven_anim::Place,
+    /// It lies on the ground, and is not in somebody's hand.
+    rests: bool,
+}
+
+impl Part {
+    /// Whether a foot is on it and not on the ground.
+    fn holds(&self, snow: &Snow, foot: Vec3) -> bool {
+        self.rests && snow.carries(&self.mesh, &self.place, foot, 0.03)
+    }
+}
+
+/// A foot on the ground of somebody whom a vehicle carries.
+struct Foot {
+    at: Vec3,
+    /// Where it left its last print, and which way that points.
+    print: Option<(Vec3, f32)>,
+}
+
+impl Foot {
+    /// How it goes on when it is here now, and whether it leaves a print there. A foot that slides or still comes down does not, and neither does
+    /// one that stands where its last print is.
+    fn goes(before: Option<&Self>, to: &Footfall, passed: Option<f32>) -> (Self, bool) {
+        let stands = passed.is_none_or(|passed| before.is_some_and(|it| it.at.distance(to.at) <= SLOW * passed + 0.001));
+        let print = before.and_then(|it| it.print);
+        let turned = |yaw: f32| Quat::from_rotation_z(yaw).angle_between(Quat::from_rotation_z(to.yaw));
+        let new = stands && print.is_none_or(|(at, yaw)| at.distance(to.at) > 0.04 || turned(yaw) > 0.2);
+        (Self { at: to.at, print: if new { Some((to.at, to.yaw)) } else { print } }, new)
+    }
+}
+
+/// Whether the strip went on to this second by itself in so many seconds. Somebody can hurry on it a little. A line that the player skips, an
+/// answer and a wait that begins again all go on elsewhere, and nothing slides there.
+fn goes_on(last: Option<f64>, second: f64, passed: f32) -> bool {
+    last.is_some_and(|last| (-1e-6..=f64::from(passed) * 2.0 + 0.01).contains(&(second - last)))
+}
+
+/// A foot that is slower than this stands, in metres a second.
+const SLOW: f32 = 0.5;
+/// Metres over soft ground from which a foot begins to go in, and at which it does so all the way.
+const COMES_DOWN: [f32; 2] = [0.035, 0.005];
+
+/// How much lower the feet of somebody have to be who stands in soft ground, and not on it. The vehicle that has her there knows nothing of it.
+fn goes_in(snow: &Snow, human: &heaven_anim::Human, posed: &heaven_anim::Posed, sole: f32, parts: &[Part]) -> [f32; 2] {
+    let soles: Vec<Vec3> = pads(human, sole).iter().filter(|it| it.sole.is_some()).map(|it| it.lies(posed).at).collect();
+    let mut each = soles.chunks_exact(soles.len() / 2).map(|soles| {
+        if parts.iter().any(|it| it.holds(snow, soles[0])) {
+            return 0.0;
+        }
+        snow.ground.solids.fetch(soles[0], 2.0);
+        let gaps = soles.iter().filter_map(|at| snow.gives(*at).map(|(high, sinks)| (at.z - high, sinks)));
+        let Some((gap, sinks)) = gaps.min_by(|a, b| a.0.total_cmp(&b.0)) else { return 0.0 };
+        let share = ((COMES_DOWN[0] - gap) / (COMES_DOWN[0] - COMES_DOWN[1])).clamp(0.0, 1.0);
+        (gap + sinks).clamp(-0.03, 0.05) * share * share * (3.0 - 2.0 * share)
+    });
+    std::array::from_fn(|_| each.next().unwrap_or(0.0))
+}
+
 impl Stage {
     /// Clears interactive playback overrides (`Table::draw`) so a cached stage returns to pure staged playback.
     pub fn reset_play_state(&mut self) {
@@ -263,6 +330,8 @@ impl Stage {
         self.doors.clear();
         self.moves.clear();
         self.mounts.clear();
+        self.parts.clear();
+        self.stands.clear();
         (self.reacts, self.reaction) = (None, Reaction::default());
         self.carry = None;
         self.stride.iter_mut().for_each(Walks::cut);
@@ -385,7 +454,7 @@ impl Stage {
             props.push(Prop { thing, actor: actor.unwrap_or_default(), _uses: uses });
         }
         // Each place of the scene says for itself what gives way there.
-        let (mut prints, mut snow) = (Vec::new(), Vec::new());
+        let (mut prints, mut snow, mut all_brought) = (Vec::new(), Vec::new(), Vec::new());
         let first = (plan.place_at(0.0).to_owned(), None, &place);
         let gives = std::iter::once(first).chain(next.iter().map(|it: &Next| (it.name.clone(), Some(&it.lies), &it.place)));
         for (name, lies, place) in gives {
@@ -399,7 +468,7 @@ impl Stage {
                 .zip(&bodies)
                 .map(|(who, body)| {
                     let built = Built::of(who, &people).map_err(|why| trail::lost(format!("{} leaves no prints: {why:#}", who.name))).ok()?;
-                    Some((built, body.as_ref().map_or(0.0, Body::lift)))
+                    Some((built, body.as_ref().map_or(0.0, Body::sole)))
                 })
                 .collect();
             // Fresh snow that comes with a scene carries people as well, while it is there.
@@ -410,6 +479,7 @@ impl Stage {
             trod.find(|names| place.numbers(names));
             prints.push(trod);
             snow.push(Snow::new(&root.join("BuildData"), &gives, ground)?);
+            all_brought.push(brought);
         }
         let built = || plan.cast().map(|who| Built::of(who, &people).ok()).collect();
         let cushions = Cushions::open(&root.join("BuildData"), &plan, built, |mesh| crate::ground::triangles(&store, mesh))?;
@@ -458,6 +528,9 @@ impl Stage {
             holds,
             shines,
             prints,
+            parts: Vec::new(),
+            stands: HashMap::new(),
+            brought: all_brought,
             snow,
             cushions,
         })
@@ -466,8 +539,8 @@ impl Stage {
     /// Everything as it is at a second of the strip.
     pub fn frame(&mut self, second: f64, frame: &mut Frame) {
         // Time that goes back or skips ahead is a cut for everything that swings.
-        let passed = self.passed.or(self.last.map(|last| second - last).filter(|passed| (0.0..0.2).contains(passed)).map(|passed| passed as f32));
-        self.last = Some(second);
+        let last = self.last.replace(second);
+        let passed = self.passed.or(last.map(|last| second - last).filter(|passed| (0.0..0.2).contains(passed)).map(|passed| passed as f32));
         frame.shifts.clear();
         frame.wrinkles.clear();
         frame.lamps.clear();
@@ -511,14 +584,19 @@ impl Stage {
                 thing.place = heaven_anim::Place { scale: thing.place.scale, ..thing.place.within(&moved) };
             }
         }
+        let way = self.played.clone().unwrap_or_else(|| self.plan.beat_at(second).map(|beat| self.plan.way(beat)).unwrap_or_default());
+        if let Some(at) = self.snow.iter().position(|it| it.place == self.was) {
+            bring(&mut self.snow[at].ground, &self.brought[at], &self.plan, &self.moment, &way, second);
+        }
         self.sink(second);
         self.strides();
         self.mount();
         self.carries();
         self.melt();
-        self.rest();
+        let lifted = self.rest();
+        let passed_here = passed.filter(|_| !frame.cut);
+        self.tread(&way, second, passed_here, passed_here.filter(|it| goes_on(last, second, *it)), &lifted);
         self.react(second, passed);
-        let way = self.played.clone().unwrap_or_else(|| self.plan.beat_at(second).map(|beat| self.plan.way(beat)).unwrap_or_default());
         let climate = self.climate(&way, second);
         self.climate = (!self.reel.is_empty()).then(|| climate.clone());
         let mood = self.mood(&way, second);
@@ -787,6 +865,16 @@ impl Stage {
             let (mut pose, mut posed) = (before.clone(), stood.clone());
             let lift = self.bodies[index].as_ref().map_or(0.0, Body::lift);
             heaven_anim::mount::mount(human, &mut pose, &mut posed, mount, lift);
+            if let Some(snow) = self.snow.iter().find(|it| it.place == self.was) {
+                let sole = self.bodies[index].as_ref().map_or(0.0, Body::sole);
+                let deeper = goes_in(snow, human, &posed, sole, &self.parts);
+                if deeper != [0.0; 2] {
+                    let mut mount = *mount;
+                    mount.soles.iter_mut().zip(deeper).for_each(|(sole, deeper)| sole.at.z -= deeper);
+                    (pose, posed) = (before.clone(), stood.clone());
+                    heaven_anim::mount::mount(human, &mut pose, &mut posed, &mount, lift);
+                }
+            }
             built.put(&pose, &before, &mut person.body);
             person.busy = [1.0; 2];
             // What is at a foot goes with that foot, and what is in a hand with that hand.
@@ -862,20 +950,48 @@ impl Stage {
         })
     }
 
-    /// Lays the parts of a vehicle that glide on the snow that one sees, and whoever stands on them goes along. Call it after `mounts` is set.
-    pub fn glide<'a>(&mut self, parts: impl Iterator<Item = (&'a str, &'a mut Affine3A)>) {
-        let Some(snow) = self.snow.iter().find(|it| it.place == if self.was.is_empty() { self.plan.place_at(0.0) } else { &self.was }) else { return };
+    /// Lays the parts of a vehicle that glide on the snow that one sees at a second, and whoever stands on them goes along. Call it after
+    /// `mounts` is set.
+    pub fn glide<'a>(&mut self, second: f64, parts: impl Iterator<Item = (&'a str, &'a mut Affine3A)>) {
+        self.parts.clear();
+        let here = self.plan.place_at(second);
+        let Some(at) = self.snow.iter().position(|it| it.place == here) else { return };
+        if !self.brought[at].is_empty() {
+            // The picture itself comes after this, and what it brings along has to carry a runner already.
+            let mut moment = self.plan.at(second);
+            if let Some(next) = self.next.iter().find(|it| it.name == here) {
+                moment.go(&next.lies);
+            }
+            let way = self.played.clone().unwrap_or_else(|| self.plan.beat_at(second).map(|beat| self.plan.way(beat)).unwrap_or_default());
+            bring(&mut self.snow[at].ground, &self.brought[at], &self.plan, &moment, &way, second);
+        }
+        let snow = &self.snow[at];
         let mut lain = Vec::new();
-        for (mesh, place) in parts.filter(|it| snow.is_runner(it.0)) {
+        let mut others = Vec::new();
+        // Whatever has no size is nowhere.
+        for (mesh, place) in parts.filter(|it| it.1.matrix3.determinant().abs() > 1e-9) {
             let (scale, turn, at) = place.to_scale_rotation_translation();
             let was = heaven_anim::Place { at, turn, scale };
-            if let Some(mut lies) = snow.lay(mesh, was) {
-                // Into the snow that fell since, as its track goes.
-                lies.at.z -= self.tracks.as_ref().filter(|it| it.place == snow.place).map_or(0.0, |it| it.deeper(&snow.ground.solids, lies.at));
-                *place = lies.matrix();
-                lain.push((was, lies));
+            if snow.is_runner(mesh) {
+                let mut lies = snow.lay(mesh, was);
+                if let Some(lies) = &mut lies {
+                    // Into the snow that fell since, as its track goes.
+                    lies.at.z -= self.tracks.as_ref().filter(|it| it.place == snow.place).map_or(0.0, |it| it.deeper(&snow.ground.solids, lies.at));
+                    *place = lies.matrix();
+                    lain.push((mesh, was, *lies));
+                }
+                self.parts.push(Part { mesh: mesh.into(), place: lies.unwrap_or(was), rests: lies.is_some() });
+            } else if snow.under(mesh).is_none() {
+                others.push((was, place));
             }
         }
+        // What is fixed on a runner goes along with it, such as the parts of a binding.
+        for (was, place) in others {
+            if let Some((_, from, to)) = snow.carrier(&lain, was.at, 0.06) {
+                *place = was.against(from).within(to).matrix();
+            }
+        }
+        let lain: Vec<_> = lain.into_iter().map(|it| (it.1, it.2)).collect();
         for (_, mount) in &mut self.mounts {
             let soles = mount.soles.map(|sole| {
                 let far = |it: &(heaven_anim::Place, heaven_anim::Place)| it.0.at.distance(sole.at);
@@ -887,12 +1003,75 @@ impl Stage {
         }
     }
 
-    /// Lays every runner of the staging on the snow. Whoever stands on them goes along, and her knees take what differs between both.
-    fn rest(&mut self) {
+    /// Leaves everything in the ground of whoever plays that the plan does not work out: the runners and poles of the staging, and the feet of
+    /// whoever a vehicle carries. What the vehicle itself has on the ground is not in it, because the game leaves that. `passed` counts the seconds
+    /// since the last picture, and is none after a cut. `strip` is the same for what the strip moves, and also none when that went on elsewhere.
+    /// `lifted` is from [`Self::rest`].
+    fn tread(&mut self, way: &[usize], second: f64, passed: Option<f32>, strip: Option<f32>, lifted: &HashMap<usize, heaven_anim::Place>) {
+        if passed.is_none() {
+            self.stands.clear();
+        }
+        let mut parts = std::mem::take(&mut self.parts);
         let Some(snow) = self.snow.iter().find(|it| it.place == self.was) else { return };
+        let Some(tracks) = self.tracks.as_mut().filter(|it| it.place == self.was && it.is_soft()) else { return };
+        let solids = &snow.ground.solids;
+        // What somebody puts down later is not there before that moment.
+        let worn = self.plan.worn(way, second);
+        let there =
+            |name: &str| worn.iter().find(|it| it.who.strip_prefix("Prop_") == Some(name) && it.switch == "there").is_none_or(|it| it.state == Some("yes"));
+        let seen = |(_, ((name, mesh, _), it)): &(usize, ((&str, &str, _), &crate::plan::Thing))| it.visible && snow.under(mesh).is_some() && there(name);
+        let things: Vec<_> = self.plan.things().zip(&self.moment.things).enumerate().filter(seen).collect();
+        // The tracks lay a runner on the ground themselves, so they get it as it was before that.
+        let places = things.iter().map(|(index, ((name, mesh, _), it))| (*name, *mesh, lifted.get(index).unwrap_or(&it.place).matrix()));
+        tracks.staged(solids, places, strip);
+        let walks = self.stride.as_ref().is_some_and(Walks::is_on);
+        let driven = |who: &str| self.mounts.iter().any(|it| it.0 == who) || self.moves.iter().any(|it| it.0 == who);
+        if !self.plan.cast().any(|it| driven(&it.name)) {
+            return self.stands.clear();
+        }
+        let staged = things.into_iter().filter(|(_, ((_, mesh, _), _))| snow.is_runner(mesh));
+        parts.extend(staged.map(|(index, ((_, mesh, _), it))| Part { mesh: mesh.into(), place: it.place, rests: lifted.contains_key(&index) }));
+        self.built.resize_with(self.plan.cast().len(), || None);
+        for (index, about) in self.plan.cast().enumerate() {
+            let person = &self.moment.people[index];
+            let carried = driven(&about.name) && !(walks && about.viewer) && person.present && !person.body.is_empty();
+            if carried {
+                build(&mut self.built[index], about, &self.people);
+            }
+            let Some(built) = self.built[index].as_ref().filter(|_| carried) else {
+                self.stands.retain(|it, _| it.0 != index);
+                continue;
+            };
+            let posed = built.human.place(&built.pose(&person.body));
+            let soles = pads(&built.human, self.bodies[index].as_ref().map_or(0.0, Body::sole));
+            let soles: Vec<Vec3> = soles.iter().filter(|it| it.sole.is_some()).map(|it| it.lies(&posed).at).collect();
+            for (side, soles) in soles.chunks_exact(soles.len() / 2).enumerate() {
+                let on = |at: &Vec3| snow.gives(*at).is_some_and(|it| at.z - it.0 < COMES_DOWN[1]);
+                // A foot on a runner has that between it and the ground.
+                if parts.iter().any(|it| it.holds(snow, soles[0])) || !soles.iter().any(on) {
+                    self.stands.remove(&(index, side));
+                    continue;
+                }
+                let [heel, ball] = built.human.sole(&posed, side);
+                let along = ball - heel;
+                let to = Footfall { at: heel.midpoint(ball), yaw: (-along.x).atan2(along.y) };
+                let (foot, new) = Foot::goes(self.stands.get(&(index, side)), &to, passed);
+                self.stands.insert((index, side), foot);
+                if new {
+                    tracks.steps(solids, &to);
+                }
+            }
+        }
+    }
+
+    /// Lays every runner of the staging on the snow. Whoever stands on them goes along, and her knees take what differs between both. Gives where
+    /// each of those things was before that.
+    fn rest(&mut self) -> HashMap<usize, heaven_anim::Place> {
+        let mut lifted = HashMap::new();
+        let Some(snow) = self.snow.iter().find(|it| it.place == self.was) else { return lifted };
         let meshes: Vec<bool> = self.plan.things().map(|it| snow.is_runner(it.1)).collect();
         if !meshes.contains(&true) {
-            return;
+            return lifted;
         }
         let names: Vec<&str> = self.plan.things().map(|it| it.1).collect();
         let shown = |things: &[crate::plan::Thing], it: usize| meshes[it] && things[it].visible;
@@ -922,6 +1101,7 @@ impl Stage {
                 });
                 if let (Some(side), Some(lies)) = (side, snow.lay(names[it], place)) {
                     (feet[side], trod[it]) = (Some((it, lies)), true);
+                    lifted.insert(it, place);
                 }
             }
             if feet.iter().all(Option::is_none) {
@@ -961,9 +1141,14 @@ impl Stage {
             }
         }
         for it in 0..names.len() {
-            let lies = (shown(&self.moment.things, it) && !trod[it]).then_some(self.moment.things[it].place).and_then(|place| snow.lay(names[it], place));
-            self.moment.things[it].place = lies.unwrap_or(self.moment.things[it].place);
+            let place = self.moment.things[it].place;
+            let lies = if shown(&self.moment.things, it) && !trod[it] { snow.lay(names[it], place) } else { None };
+            if let Some(lies) = lies {
+                self.moment.things[it].place = lies;
+                lifted.insert(it, place);
+            }
         }
+        lifted
     }
 
     /// Lets whoever leads the player heed him. Nothing of her changes when the game asks for nothing.
@@ -1145,6 +1330,54 @@ fn build(built: &mut Option<Built>, about: &Who, people: &Cast) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_strip_that_goes_on_elsewhere_moved_nothing_there() {
+        let goes = |last: f64, second: f64| goes_on(Some(last), second, 1.0 / 30.0);
+        assert!(goes(12.0, 12.0) && goes(12.0, 12.0 + 1.0 / 30.0) && goes(12.0, 12.0 + 1.3 / 30.0), "it waits, goes on, and hurries");
+        assert!(!goes(12.0, 12.4) && !goes(12.0, 11.9), "a line that he skipped, and a wait that begins again");
+        assert!(!goes_on(None, 12.0, 1.0 / 30.0));
+    }
+
+    #[test]
+    fn only_a_foot_that_comes_down_on_soft_ground_goes_in_and_none_on_a_runner() {
+        let (snow, human) = (crate::snow::tests::snow(|_, _| 0.0), heaven_anim::mannequin::human());
+        let posed = |up: f32| {
+            let mut pose = human.skeleton.rest();
+            // Beside the branch that hangs over the middle.
+            pose.bone(0).at += Vec3::new(1.2, 1.2, up);
+            human.place(&pose)
+        };
+        let near = |all: [f32; 2], one: [f32; 2]| all.iter().zip(one).all(|(it, one)| (it - one).abs() < 0.002);
+        assert!(near(goes_in(&snow, &human, &posed(0.0), 0.0, &[]), [0.01; 2]), "{:?}", goes_in(&snow, &human, &posed(0.0), 0.0, &[]));
+        assert!(near(goes_in(&snow, &human, &posed(0.02), 0.02, &[]), [0.01; 2]), "a hard shell of 2 cm carries her that much higher");
+        assert_eq!(goes_in(&snow, &human, &posed(0.1), 0.0, &[]), [0.0; 2], "she is over it");
+        let ankle = posed(0.0).bone(human.leg[0].end).at;
+        let under = |rests: bool| Part { mesh: "/Game/Gear/Meshes/Runner".into(), place: heaven_anim::Place::new(ankle.with_z(0.0), Quat::IDENTITY), rests };
+        assert!(near(goes_in(&snow, &human, &posed(0.0), 0.0, &[under(true)]), [0.0, 0.01]), "one foot is on a runner");
+        assert!(near(goes_in(&snow, &human, &posed(0.0), 0.0, &[under(false)]), [0.01; 2]), "which somebody only holds there");
+    }
+
+    #[test]
+    fn a_foot_leaves_one_print_where_it_stands_and_none_while_it_comes_down_or_slides() {
+        for passed in [1.0 / 30.0, 1.0 / 144.0] {
+            let mut foot = None;
+            let mut goes = |x: f32, yaw: f32, passed: Option<f32>| {
+                let (now, new) = Foot::goes(foot.as_ref(), &Footfall { at: Vec3::X * x, yaw }, passed);
+                foot = Some(now);
+                new
+            };
+            // It comes down with a metre a second, and stands.
+            let slides = (0..10).filter(|it| goes(*it as f32 * passed, 0.0, Some(passed))).count();
+            let there = 9.0 * passed;
+            let stands: Vec<bool> = (0..5).map(|_| goes(there, 0.0, Some(passed))).collect();
+            assert_eq!((slides, stands), (0, vec![true, false, false, false, false]), "{passed}");
+            // It creeps on for more than its print, and turns on the spot.
+            assert_eq!((1..=60).filter(|it| goes(there + *it as f32 * 0.001, 0.0, Some(passed))).count(), 1);
+            assert!(goes(there + 0.06, 0.3, Some(passed)) && !goes(there + 0.06, 0.3 + std::f32::consts::TAU, Some(passed)));
+        }
+        assert!(Foot::goes(None, &Footfall { at: Vec3::X, yaw: 0.0 }, None).1, "whoever stands there when a picture begins anew has his print");
+    }
 
     #[test]
     fn only_what_is_at_a_hand_sinks_with_it() {

@@ -368,7 +368,7 @@ impl Table {
         stage.mounts = if directed { Vec::new() } else { game.ride.as_ref().map(|it| it.mounts()).unwrap_or_default() };
         stage.reacts = game.companion.reacts.clone().filter(|_| !directed);
         let mut drawn = game.ride.as_ref().map(|it| it.drawn()).unwrap_or_default();
-        stage.glide(drawn.meshes.iter_mut().map(|it| (it.mesh.as_str(), &mut it.place)));
+        stage.glide(second, drawn.meshes.iter_mut().map(|it| (it.mesh.as_str(), &mut it.place)));
         stage.whole = self.sits.beside.is_some();
         // A view that glides into his eyes comes from outside, from where the staging was or from where he stood himself. Nobody may see him
         // without a head meanwhile.
