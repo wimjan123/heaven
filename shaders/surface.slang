@@ -11,13 +11,26 @@ float2 mix2(float2 a, float2 b, float2 c, float2 inside) { return a + (b - a) * 
 // Two numbers of 16 bits in the four bytes of a colour. A mix of colours gives the same mix of these. art.rs writes them.
 float2 art_at(float4 color) { return (color.xz * 255.0 + color.yw * 65280.0) / 65535.0 - 0.5; }
 
+// Ground that gives way is made of what lies below it.
+uint material_below(Thing *thing, Hit hit) { return ((Patch *)thing.block).from[corners_of(thing, hit).x] & ((1u << SOFT_GROUND) - 1); }
+
 Material *material_of(Frame *frame, Hit hit)
 {
     Thing *thing = &frame.things[hit.thing];
-    // Ground that gives way is made of what lies below it.
-    if ((thing.flags & PATCH) != 0)
-        return (Material *)(frame.materials + uint64_t(((Patch *)thing.block).from[corners_of(thing, hit).x] & ((1u << SOFT_GROUND) - 1)) * MATERIAL_BYTES);
+    if ((thing.flags & PATCH) != 0) return (Material *)(frame.materials + uint64_t(material_below(thing, hit)) * MATERIAL_BYTES);
     return (Material *)(frame.materials + uint64_t(frame.things[hit.thing].parts[hit.part].material) * MATERIAL_BYTES);
+}
+
+// What it was painted with before its material changed, or nothing. `earlier` when that was not in this picture but in one of the last few.
+Material *previous_paint(Frame *frame, Hit hit, out bool earlier)
+{
+    earlier = false;
+    if (frame.changed == nullptr) return nullptr;
+    Thing *thing = &frame.things[hit.thing];
+    uint slot = (thing.flags & PATCH) != 0 ? frame.slots[material_below(thing, hit)] : thing.parts[hit.part].previous;
+    if (slot == 0) return nullptr;
+    earlier = (slot & EARLIER) != 0;
+    return (Material *)(frame.changed + uint64_t((slot & ~EARLIER) - 1) * MATERIAL_BYTES);
 }
 
 // From the world back to where a thing was modelled.

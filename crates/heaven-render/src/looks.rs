@@ -135,7 +135,7 @@ impl Looks {
             out += "#endif\n";
         }
         out += "    default: return Surface.of(spot);\n    }\n}\n\n";
-        out + "Surface surface_of(Frame *frame, Hit hit, Spot spot)\n{\n    Surface surface = look_at(material_of(frame, hit), spot);\n    // A bent normal that looks away from the viewer would reflect the inside of the wall.\n    float facing = dot(surface.normal, spot.view);\n    if (facing < 0.02) surface.normal = normalize(surface.normal + spot.view * (0.02 - facing));\n    surface.rough = clamp(surface.rough, 0.03, 1.0);\n    return surface;\n}\n"
+        out + "Surface surface_at(Material *material, Spot spot)\n{\n    Surface surface = look_at(material, spot);\n    // A bent normal that looks away from the viewer would reflect the inside of the wall.\n    float facing = dot(surface.normal, spot.view);\n    if (facing < 0.02) surface.normal = normalize(surface.normal + spot.view * (0.02 - facing));\n    surface.rough = clamp(surface.rough, 0.03, 1.0);\n    return surface;\n}\n\nSurface surface_of(Frame *frame, Hit hit, Spot spot) { return surface_at(material_of(frame, hit), spot); }\n"
     }
 
     pub fn has(&self, kind: &str) -> bool {

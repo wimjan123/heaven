@@ -115,6 +115,9 @@ pub struct Frame {
     pub seconds: f32,
     /// This picture does not follow the last one, so nothing of it may shine through.
     pub cut: bool,
+    /// The camera, geometry and lighting are fixed apart from [`crate::Renderer::repaint`].
+    /// Lets Own accumulate subpixel detail for longer. Leave false during animation or lighting changes.
+    pub stationary: bool,
     /// Refit moving ray geometry every frame, even in wide shots. For small casts,
     /// stale self-shadows cost more in image quality than staggered refits save.
     pub refit_each_frame: bool,

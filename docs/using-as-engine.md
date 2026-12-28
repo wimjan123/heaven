@@ -284,6 +284,7 @@ let translate = Translate::read_all(&[base.as_path(), Path::new("assets/translat
 
 ## Optional rendering controls
 
+* [Repaint a material](repaint.md) with `renderer.repaint(id, material)`. The renderer handles local history rejection automatically.
 * Set `Frame::refit_each_frame = true` for small casts where moving garments need per-frame ray-geometry refits at all camera distances.
 * Call `renderer.prepare_smoke(&gpu)?` during startup to precompile smoke pipelines before a plume becomes visible.
 * Set `Fog::dome_horizon = Some([-0.1, 0.065])` when a static `Frame::dome` should fade smoothly into horizon fog while `Frame::outside` is `None`.

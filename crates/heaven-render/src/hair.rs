@@ -517,7 +517,7 @@ impl Hairs {
                 let wanted = ((group.count as f32 * share).ceil() as u32).max(FEWEST).min(group.count);
                 wanted_log.push((shape_idx, group_idx, wanted));
                 let count = wanted.min(group.loaded);
-                parts.push(shared::Part { first: 0, material: look.material.0, rays: 0 });
+                parts.push(shared::Part { first: 0, material: look.material.0, rays: 0, previous: 0 });
                 things[index] = shared::Thing {
                     place: rows(&hair.place),
                     before: rows(&place),

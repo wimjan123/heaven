@@ -794,7 +794,7 @@ impl Blocks {
                 .map(|(part, row)| {
                     let id = materials[*part as usize];
                     it.flags |= kind(id);
-                    shared::Part { first: row[0] - first, material: id.0, rays: 0 }
+                    shared::Part { first: row[0] - first, material: id.0, rays: 0, previous: 0 }
                 })
                 .collect();
             let (min, max) = (Vec3::from(block.min), Vec3::from(block.max));

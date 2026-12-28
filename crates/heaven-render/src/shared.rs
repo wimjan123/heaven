@@ -20,7 +20,12 @@ pub struct Part {
     pub material: u32,
     /// The first of what rays meet of it.
     pub rays: u32,
+    /// One-based slot of the old material in [`Frame::changed`], or zero when this part is unchanged. With [`EARLIER`].
+    pub previous: u32,
 }
+
+/// The material changed in one of the last few pictures, and not in this one.
+pub const EARLIER: u32 = 1 << 31;
 
 pub const BENDS: u32 = 1;
 pub const PERSON: u32 = 4;
@@ -91,6 +96,7 @@ pub const NO_BOUNCE: u32 = 2;
 pub const LEAPS: u32 = 8;
 /// Every pixel of a pane sends its ray, because nothing takes the noise out of glass afterwards.
 pub const ALL_GLASS: u32 = 16;
+pub const STATIONARY: u32 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -155,6 +161,9 @@ pub struct Frame {
     pub fog_dome_horizon: [f32; 2],
     /// Nothing while no ground gives way, see bed.rs.
     pub softs: u64,
+    /// What repainted materials were before, and for every material its slot in there as in [`Part::previous`]. Nothing while none changed.
+    pub changed: u64,
+    pub slots: u64,
 }
 
 #[repr(C)]

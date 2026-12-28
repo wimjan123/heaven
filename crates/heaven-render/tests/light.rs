@@ -12,7 +12,7 @@ use heaven_asset::{
     pack,
 };
 use heaven_gpu::Gpu;
-use heaven_render::{Bend, Billow, Camera, Finish, Flakes, Frame, Lamp, LampKind, Outside, Quality, Renderer, Settle, Smoke, Thing};
+use heaven_render::{Bend, Billow, Camera, DlssPreset, Finish, Flakes, Frame, Lamp, LampKind, Outside, Quality, Renderer, Settle, Smoke, Thing};
 
 /// Boxes, each one with a middle and half of its size.
 fn boxes(name: &str, all: &[(Vec3, Vec3)]) -> Blobs {
@@ -873,4 +873,254 @@ fn the_room_goes_dark_with_its_lamps() {
         assert!(settled < dark + 0.01 * bright, "the wall should return to pilot light alone");
         assert!(on > 0.65 * bright && on < 1.3 * bright);
     }
+}
+
+/// 150 tiles separated by seams narrower than one input pixel. A white light and grey
+/// surroundings make R-G an exact projection on the colour step, even at partial coverage.
+fn tiles(settle: Settle, preset: DlssPreset, repaint: bool) -> Option<(f32, f32)> {
+    let mut room = Room::new(settle)?;
+    let mut red = matte(0.5);
+    red.values.insert("color".into(), vec![0.7, 0.3, 0.5]);
+    let grid =
+        (0..150).map(|i| (Vec3::new((i % 15) as f32 * 0.17 - 1.19, 0.0, (i / 15) as f32 * 0.17 - 0.765), Vec3::new(0.078, 0.01, 0.078))).collect::<Vec<_>>();
+    let mut tiles = room.stand("tiles", &grid, matte(0.5), 1);
+    let paint = room.renderer.as_mut().unwrap().material(red);
+    tiles.materials.push(paint);
+    let wall = room.stand("wall", &[(Vec3::Y * 0.2, Vec3::new(4.0, 0.01, 2.0))], matte(0.12), 2);
+    let strips = (0..8).map(|i| (Vec3::new(1.5 + i as f32 * 0.06, 0.0, 0.0), Vec3::new(0.017, 0.01, 0.9))).collect::<Vec<_>>();
+    let still = room.stand("strips", &strips, matte(0.65), 3);
+    let sun = Lamp { kind: LampKind::Sun, ahead: Vec3::Y, radius: 0.01, ..lamp(Vec3::ZERO, std::f32::consts::PI) };
+    let frame = Frame {
+        camera: Camera::looking(-4.0 * Vec3::Y, Vec3::ZERO, 2.0 * 0.5f32.atan()),
+        lamps: vec![sun],
+        things: vec![tiles, wall, still],
+        ..Default::default()
+    };
+    let renderer = room.renderer.as_mut().unwrap();
+    renderer.straight = true;
+    renderer.set_dlss_preset(preset).unwrap();
+    for _ in 0..48 {
+        renderer.draw(&mut room.gpu, &frame).unwrap();
+    }
+    eprintln!("{}", renderer.settles());
+    let mut previous = renderer.read_light(&mut room.gpu).unwrap();
+    assert!(previous.iter().filter(|p| p[0] - p[1] > 0.3).count() > 8000);
+    if repaint {
+        renderer.repaint(paint, matte(0.5));
+    }
+    let mut drift = 0.0;
+    let mut worst = 0.0f32;
+    for i in 1..=32 {
+        renderer.draw(&mut room.gpu, &frame).unwrap();
+        let now = renderer.read_light(&mut room.gpu).unwrap();
+        if repaint && i == 2 {
+            // Dropping the tiles entirely would also give zero chroma.
+            assert!(now.iter().filter(|p| p[0] > 0.35 && p[1] > 0.35).count() > 8000);
+        }
+        let mut peak = 0.0f32;
+        for (index, (a, b)) in now.iter().zip(&previous).enumerate() {
+            assert!(a[..3].iter().all(|c| c.is_finite()));
+            if i <= 8 && index % 256 >= 224 {
+                drift += (0..3).map(|c| (a[c] - b[c]).abs()).sum::<f32>();
+            }
+            peak = peak.max((a[0] - a[1]) / 0.4);
+        }
+        if i >= 2 {
+            worst = worst.max(peak);
+        }
+        previous = now;
+    }
+    Some((worst, drift / (32.0 * 144.0 * 3.0 * 8.0)))
+}
+
+#[test]
+fn repaint_drops_only_the_old_colour() {
+    let mut failures = vec![];
+    for (settle, preset) in [
+        (Settle::Own(Quality::Quality), DlssPreset::Default),
+        (Settle::Network(Quality::Quality), DlssPreset::E),
+        (Settle::Network(Quality::Quality), DlssPreset::Default),
+        (Settle::Network(Quality::Quality), DlssPreset::F),
+        (Settle::Network(Quality::Quality), DlssPreset::D),
+    ] {
+        let Some((_, control)) = tiles(settle, preset, false) else { return };
+        let (residual, drift) = tiles(settle, preset, true).unwrap();
+        eprintln!("{settle:?} {preset:?}: worst old colour {residual}, still strip {drift} (control {control})");
+        if !(residual <= 0.05 && drift <= 1.25 * control) {
+            failures.push((settle, preset, residual, drift, control));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// Only the mirror sees the luminous panel behind the camera. The mirror's own material stays the same.
+#[test]
+fn repaint_also_reaches_a_reflection_after_keep() {
+    for settle in [Settle::Own(Quality::Quality), Settle::Network(Quality::Quality)] {
+        let Some(mut room) = Room::new(settle) else { return };
+        let mut silver = matte(1.0);
+        silver.values.insert("rough".into(), vec![0.03]);
+        silver.values.insert("metal".into(), vec![1.0]);
+        let half = Vec3::new(12.0, 0.01, 12.0);
+        let mirror = room.stand("mirror", &[(Vec3::ZERO, half)], silver, 1);
+        let mut panel = room.stand("panel", &[(-5.0 * Vec3::Y, half)], matte(0.0), 2);
+        let mut grey = matte(0.5);
+        grey.values.insert("glow_low".into(), vec![1.0]);
+        grey.values.insert("glow_high".into(), vec![1.0]);
+        let mut red = grey.clone();
+        red.values.insert("color".into(), vec![0.9, 0.1, 0.5]);
+        let paint = room.renderer.as_mut().unwrap().material(red);
+        panel.materials.push(paint);
+        let frame = Frame { camera: Camera::looking(-4.0 * Vec3::Y, Vec3::ZERO, 0.6), things: vec![mirror, panel], stationary: true, ..Default::default() };
+        let before = room.middle(&frame, 48);
+        assert!(before.x - before.y > 0.5, "{settle:?}: {before}");
+        let renderer = room.renderer.as_mut().unwrap();
+        renderer.repaint(paint, grey);
+        renderer.draw(&mut room.gpu, &Frame { base: heaven_render::Base::Keep, ..Default::default() }).unwrap();
+        let now = room.middle(&frame, 2);
+        assert!(now.y > 0.35 && (now.x - now.y).abs() <= 0.05 * (before.x - before.y), "{settle:?}: {before} -> {now}");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    None,
+    Unused,
+    Fade,
+    Swap,
+    FullFade,
+}
+
+/// A high-contrast, sloping foreground edge in front of a wall. Only red and green on
+/// the wall vary. Even blue samples at the edge have the same input in both runs.
+fn behind(settle: Settle, moving: bool, change: Change) -> Option<Vec<Vec<[f32; 4]>>> {
+    let mut room = Room::new(settle)?;
+    let mut wall = room.stand("back", &[(Vec3::ZERO, Vec3::new(4.0, 0.01, 2.0))], matte(0.1), 1);
+    let mut paint = matte(0.1);
+    paint.values.insert("color".into(), vec![0.7, 0.3, 0.1]);
+    let id = room.renderer.as_mut().unwrap().material(paint.clone());
+    wall.materials.push(id);
+    let bars = (0..5).map(|i| (Vec3::X * (i as f32 - 2.0) * 0.5, Vec3::new(0.15, 0.001, 2.0))).collect::<Vec<_>>();
+    let mut front = room.stand("front", &bars, matte(0.9), 2);
+    front.place.matrix3.z_axis.x = 0.125;
+    front.place.translation.y = -0.8;
+    let sun = Lamp { kind: LampKind::Sun, ahead: Vec3::Y, radius: 0.01, ..lamp(Vec3::ZERO, std::f32::consts::PI) };
+    let mut frame =
+        Frame { camera: Camera::looking(-4.0 * Vec3::Y, Vec3::ZERO, 2.0 * 0.5f32.atan()), lamps: vec![sun], things: vec![wall, front], ..Default::default() };
+    let renderer = room.renderer.as_mut().unwrap();
+    renderer.straight = true;
+    for _ in 0..48 {
+        renderer.draw(&mut room.gpu, &frame).unwrap();
+    }
+    let mut frames = vec![];
+    for i in 1..=if matches!(change, Change::FullFade) { 62 } else { 12 } {
+        if moving {
+            frame.things[1].place.translation.x = i as f32 * 0.01;
+        }
+        match change {
+            Change::None => (),
+            Change::Unused => {
+                // With no roughness texture this parameter is ignored by Plain.
+                paint.values.insert("rough_times".into(), vec![i as f32 * 0.02]);
+                renderer.repaint(id, paint.clone());
+            }
+            Change::Fade | Change::Swap | Change::FullFade => {
+                let t = i.min(50) as f32 / 50.0;
+                paint.values.insert("color".into(), vec![0.7 - 0.5 * t, 0.3 + 0.5 * t, 0.1]);
+                if matches!(change, Change::Swap) {
+                    frame.things[0].materials[0] = renderer.material(paint.clone());
+                } else {
+                    renderer.repaint(id, paint.clone());
+                }
+            }
+        }
+        renderer.draw(&mut room.gpu, &frame).unwrap();
+        frames.push(renderer.read_light(&mut room.gpu).unwrap());
+    }
+    Some(frames)
+}
+
+#[test]
+fn repaint_unused_parameter_preserves_picture() {
+    for settle in [Settle::Own(Quality::Quality), Settle::Network(Quality::Quality)] {
+        let Some(control) = behind(settle, true, Change::None) else { return };
+        let repainted = behind(settle, true, Change::Unused).unwrap();
+        let different = control.iter().flatten().zip(repainted.iter().flatten()).filter(|(a, b)| a[..3] != b[..3]).count();
+        eprintln!("{settle:?}: {different} changed pixels");
+        assert_eq!(different, 0, "{settle:?}");
+    }
+}
+
+#[test]
+fn repaint_behind_keeps_foreground_detail() {
+    let mut failures = vec![];
+    for settle in [Settle::Own(Quality::Quality), Settle::Network(Quality::Quality)] {
+        for moving in [false, true] {
+            let Some(control) = behind(settle, moving, Change::None) else { return };
+            let swapped = behind(settle, moving, Change::Swap).unwrap();
+            let repainted = behind(settle, moving, Change::Fade).unwrap();
+            let mut natural = 0;
+            let mut added = 0;
+            let mut worst = 0.0f32;
+            let mut peak = 0.0f32;
+            let mut over = 0;
+            for (i, (a, b)) in control.iter().zip(&repainted).enumerate() {
+                // At a depth of 3.2 m the bars are 24 pixels wide and 40 apart.
+                let shift = if moving { (i + 1) as f32 * 0.8 } else { 0.0 };
+                for y in 8..136 {
+                    for x in 24..232 {
+                        let dx = x as f32 + 0.5 - 128.0 - shift - (71.5 - y as f32) * 0.125;
+                        let center = (dx / 40.0).round().clamp(-2.0, 2.0) * 40.0;
+                        if (dx - center).abs() > 10.5 {
+                            continue;
+                        }
+                        let error = (a[256 * y + x][2] - b[256 * y + x][2]).abs();
+                        let noise = (a[256 * y + x][2] - swapped[i][256 * y + x][2]).abs();
+                        if noise > 15.0 / 255.0 {
+                            natural += 1;
+                        }
+                        let extra = (b[256 * y + x][2] - swapped[i][256 * y + x][2]).abs();
+                        worst = worst.max(extra);
+                        if extra > 15.0 / 255.0 {
+                            added += 1;
+                        }
+                        peak = peak.max(error);
+                        if error > 15.0 / 255.0 {
+                            over += 1;
+                        }
+                    }
+                }
+            }
+            eprintln!("{settle:?} moving={moving}: foreground peak {peak}, {over} over 15/255. No repaint {natural}, added {added} peak {worst}");
+            if over > 0 {
+                failures.push((settle, moving, over));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn repaint_follows_a_one_second_fade() {
+    let mut failures = vec![];
+    for settle in [Settle::Own(Quality::Quality), Settle::Network(Quality::Quality)] {
+        let Some(frames) = behind(settle, false, Change::FullFade) else { return };
+        let mut worst = 0.0f32;
+        for (i, picture) in frames.iter().enumerate() {
+            let t = (i + 1).min(50) as f32 / 50.0;
+            let mut measured = 0.0;
+            for y in 40..104 {
+                for x in 4..16 {
+                    let p = picture[y * 256 + x];
+                    measured += p[0] - p[1];
+                }
+            }
+            worst = worst.max((measured / (12.0 * 64.0) - (0.4 - t)).abs());
+        }
+        eprintln!("{settle:?}: worst fade error {worst}");
+        if worst > 0.05 {
+            failures.push((settle, worst));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }

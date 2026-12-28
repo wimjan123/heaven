@@ -44,7 +44,12 @@ struct Part
     uint material;
     // The first of what rays meet of it, which may be coarser than what is drawn.
     uint rays;
+    // Where the paint is that it wore before, see `changed` in the frame. 0 when that is the same.
+    uint previous;
 }
+
+// With `previous`: the paint changed in one of the last few pictures, and not in this one.
+static const uint EARLIER = 1u << 31;
 
 static const uint BENDS = 1;
 static const uint HAIR = 2;
@@ -187,6 +192,10 @@ struct Frame
     float2 fog_dome_horizon;
     // Ground that gives way, or nothing.
     Soft *softs;
+    // What repainted materials were before, or nothing while none changed. Part.previous counts from one.
+    uint8_t *changed;
+    // The same number for every material, for ground that gives way: its part does not say what it is made of.
+    uint *slots;
 
     // One of 64 pixels says what it sees, and another one every picture. After a cut or leap all of them do.
     uint *wishes_at(uint2 pixel)
@@ -222,3 +231,4 @@ static const uint NO_SKIN = 4;
 // The camera is suddenly somewhere else, while the room and its light stay.
 static const uint LEAPS = 8;
 static const uint ALL_GLASS = 16;
+static const uint STATIONARY = 32;

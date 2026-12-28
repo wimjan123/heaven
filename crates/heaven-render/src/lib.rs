@@ -71,6 +71,17 @@ pub use words::{
     Plane, Rect, Row, Sign, Stroke,
 };
 
+/// DLSS Ray Reconstruction model requested when the first traced picture opens the network.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DlssPreset {
+    /// Let the driver choose.
+    #[default]
+    Default,
+    D = 4,
+    E = 5,
+    F = 6,
+}
+
 /// How the noise goes away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Settle {
@@ -194,6 +205,7 @@ struct Passes {
     gather: Arc<Compute>,
     shade: Arc<Compute>,
     hung: Arc<Compute>,
+    repaint: Arc<Compute>,
     add: Arc<Compute>,
     bloom: Arc<Compute>,
     lens: [Arc<Compute>; 5],
@@ -394,6 +406,11 @@ pub struct Renderer {
     /// Numbers of shapes that were let go.
     empty: Vec<u32>,
     materials: Vec<pack::Material>,
+    /// Original paint until a trace succeeds. Repainting twice, even across a kept picture, is one change.
+    repainted: HashMap<MaterialId, pack::Material>,
+    /// For DLSS, the paint before the latest change and how many traces it stays. The network can bring old colour back from
+    /// its own history after the change itself.
+    recent: HashMap<MaterialId, (pack::Material, u8)>,
     material_buffer: Option<Buffer>,
     /// What the card does not know yet: materials that are new or changed, and names that stand for another texture now.
     stale_materials: HashSet<MaterialId>,
@@ -422,6 +439,7 @@ pub struct Renderer {
     /// Only loaded for whoever needs it.
     own: Option<own::Own>,
     pub settle: Settle,
+    dlss_preset: DlssPreset,
     /// Only light that comes straight from a lamp, to tell it from what bounces.
     pub straight: bool,
     out: Image,
@@ -542,6 +560,7 @@ fn compile(gpu: &Gpu, shaders: &mut Shaders) -> Result<Passes> {
             ("cluster.slang", "mesh", &[("GLASS", "1")]),
             ("cluster.slang", "fragment", &[("GLASS", "1")]),
             ("veils.slang", "veils", &[]),
+            ("repaint.slang", "correct", &[]),
             ("add.slang", "add", &[]),
             ("lens.slang", "remember", &[]),
             ("lens.slang", "prepare", &[]),
@@ -585,6 +604,7 @@ fn compile(gpu: &Gpu, shaders: &mut Shaders) -> Result<Passes> {
         gather: shaders.compute_lazy(gpu, "gather.slang", "gather", &[])?,
         shade: shaders.compute_lazy(gpu, "shade.slang", "shade", &[])?,
         hung: compute(shaders, "veils.slang", "veils")?,
+        repaint: compute(shaders, "repaint.slang", "correct")?,
         add: compute(shaders, "add.slang", "add")?,
         bloom: shaders.compute(gpu, "bloom.slang", "bloom", &[])?,
         lens: [
@@ -742,6 +762,9 @@ impl Renderer {
             shapes: Vec::new(),
             empty: Vec::new(),
             materials: Vec::new(),
+            repainted: HashMap::new(),
+            recent: HashMap::new(),
+            dlss_preset: DlssPreset::Default,
             material_buffer: None,
             stale_materials: HashSet::new(),
             stale_textures: HashSet::new(),
@@ -781,6 +804,14 @@ impl Renderer {
             foreign: false,
             sharpest: 4096,
         })
+    }
+
+    /// Choose a Ray Reconstruction preset before the first network trace. The default leaves
+    /// the choice to the driver. Preset E is useful for rapidly changing colours.
+    pub fn set_dlss_preset(&mut self, preset: DlssPreset) -> Result<()> {
+        ensure!(self.network.is_none(), "choose the DLSS preset before the first network trace");
+        self.dlss_preset = preset;
+        Ok(())
     }
 
     /// Whether DLSS has opened successfully. Checked on the first trace requesting the network.
@@ -866,10 +897,18 @@ impl Renderer {
         &self.materials[id.0 as usize]
     }
 
-    /// Change how something looks while it stands there.
+    /// Change how something looks while it stands there. The next trace rejects the old
+    /// colour locally, even if a kept picture or an overlay intervenes. No cut is needed.
     pub fn repaint(&mut self, id: MaterialId, material: pack::Material) {
         self.kinds.wear(&material.kind);
-        self.materials[id.0 as usize] = material;
+        let current = &mut self.materials[id.0 as usize];
+        if *current == material {
+            return;
+        }
+        let previous = std::mem::replace(current, material);
+        if *self.repainted.entry(id).or_insert(previous) == *current {
+            self.repainted.remove(&id);
+        }
         if let Some(it) = self.placed.get_mut(id.0 as usize) {
             *it = false;
         }
@@ -1348,7 +1387,12 @@ impl Renderer {
     fn trace(&mut self, gpu: &mut Gpu, frame: &Frame, trace: &mut Tracing) -> Result<Vec<Timing>> {
         if matches!(self.settle, Settle::Network(_)) && self.network.is_none() && self.alone.is_none() {
             match dlss::Dlss::new(gpu) {
-                Ok(network) => self.network = Some(network),
+                Ok(mut network) => {
+                    network.preset = self.dlss_preset as u32;
+                    // The first repaint can be in the middle of a shot. Compile its pass at startup.
+                    trace.passes.repaint.ensure(gpu)?;
+                    self.network = Some(network);
+                }
                 Err(why) => self.alone = Some(format!("{why:#}")),
             }
         }
@@ -1419,6 +1463,18 @@ impl Renderer {
                 timings
             }
         };
+        if !jumps && matches!(self.settle, Settle::Network(_)) && self.network.is_some() {
+            self.recent.retain(|_, (_, left)| {
+                *left -= 1;
+                *left > 0
+            });
+            for (id, paint) in self.repainted.drain() {
+                self.recent.insert(id, (paint, 7));
+            }
+        } else {
+            self.recent.clear();
+            self.repainted.clear();
+        }
         Ok(timings)
     }
 
@@ -1583,6 +1639,7 @@ impl Renderer {
         let again = patience.is_some_and(|(turn, _)| turn > 0);
         // The light in the room stays what it was, and only what belongs to one view begins again.
         let looks_new = !again && (cut || self.leaps(&frame.camera));
+        let repaint = !looks_new && patience.is_none() && (!self.repainted.is_empty() || !self.recent.is_empty());
         // Two pictures of the same second, or a jump in the story, say nothing about how fast it goes.
         let passed = Some(frame.seconds - self.seconds).filter(|it| (0.001..0.1).contains(it)).unwrap_or(1.0 / 60.0);
         self.seconds = frame.seconds;
@@ -1917,6 +1974,7 @@ impl Renderer {
                     first: part.first,
                     material: material.0,
                     rays: part.met(solid)[0],
+                    previous: 0,
                 }));
                 if thing.seen {
                     let far = thing
@@ -1975,6 +2033,12 @@ impl Renderer {
                 |id| skins.get(&id).copied(),
                 |id, place| self.before.insert(id, (place, number)).filter(|(_, last)| last + 1 == number && !cut || again).map_or(place, |(old, _)| old),
             )?;
+            let [changed, slots] = if repaint {
+                let fresh = self.repainted.iter().map(|(id, paint)| (*id, paint, false));
+                self.mark(&mut cmd, &mut parts, fresh.chain(self.recent.iter().map(|(id, (paint, _))| (*id, paint, true))))?
+            } else {
+                [0; 2]
+            };
             let parts_at = cmd.give(&parts)?;
             for thing in &mut things {
                 thing.parts = parts_at + thing.parts * size_of::<shared::Part>() as u64;
@@ -2092,7 +2156,8 @@ impl Renderer {
                 flags: if cut && !again { shared::FRESH } else { 0 }
                     | if self.straight { shared::NO_BOUNCE } else { 0 }
                     | if looks_new { shared::LEAPS } else { 0 }
-                    | if matches!(way, Way::Own(_)) { shared::ALL_GLASS } else { 0 },
+                    | if matches!(way, Way::Own(_)) { shared::ALL_GLASS } else { 0 }
+                    | if frame.stationary { shared::STATIONARY } else { 0 },
                 visible: p.visible.sampled,
                 depth: p.depth.sampled,
                 surface: p.surface.sampled,
@@ -2132,6 +2197,8 @@ impl Renderer {
                 powder: frame.powder.clamp(0.0, 1.0),
                 fog_dome_horizon: frame.fog.and_then(|it| it.dome_horizon).unwrap_or([0.0, 0.0]),
                 softs: self.beds.address(),
+                changed,
+                slots,
             };
             let at = cmd.give(&[data])?;
             if let Some(outside) = &outside {
@@ -2299,6 +2366,29 @@ impl Renderer {
                 Way::Own(_) => self.own.as_ref().context("its own way")?.grow(&mut cmd, at, &trace.pictures, &trace.clean)?,
                 Way::Network(quality) => {
                     let (r, u, a, e) = (camera.turn * Vec3::X, camera.turn * Vec3::Z, camera.turn * Vec3::Y, camera.eye);
+                    #[repr(C)]
+                    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+                    struct Repaint {
+                        frame: u64,
+                        diffuse: u32,
+                        color: u32,
+                        out: u32,
+                        motion: u32,
+                        size: [u32; 2],
+                    }
+                    let push = Repaint {
+                        frame: at,
+                        diffuse: p.diffuse.sampled,
+                        color: p.color.sampled,
+                        out: trace.clean.storage[0],
+                        motion: p.motion.sampled,
+                        size: self.size,
+                    };
+                    // Before the network: drop history inside surfaces repainted in this trace. After it: limit the old colour.
+                    if !self.repainted.is_empty() && repaint {
+                        cmd.pixels(&passes.repaint, &Repaint { out: u32::MAX, ..push }, small[0], small[1]);
+                        cmd.after();
+                    }
                     let inputs = dlss::Inputs {
                         color: &p.color,
                         output: &trace.clean,
@@ -2318,6 +2408,10 @@ impl Renderer {
                     };
                     self.network.as_mut().context("no network")?.run(&cmd, &inputs, quality)?;
                     cmd.after();
+                    if repaint {
+                        cmd.pixels(&passes.repaint, &push, self.size[0], self.size[1]);
+                        cmd.after();
+                    }
                 }
                 Way::Patience(turn, _) => {
                     #[repr(C)]
@@ -2514,6 +2608,25 @@ impl Renderer {
             self.bent.retain(|_, it| it.last + 60 > number);
         }
         Ok(timings)
+    }
+
+    /// Tell every part, all of which have 0 there, where the paint is that it wore before. `old` says of each paint whether it changed in
+    /// an earlier trace, and of one material the first counts. Returns where those paints are, and the slot of every material.
+    fn mark<'a>(&self, cmd: &mut Cmd, parts: &mut [shared::Part], old: impl Iterator<Item = (MaterialId, &'a pack::Material, bool)>) -> Result<[u64; 2]> {
+        let mut slots = vec![0u32; self.materials.len()];
+        let mut paints = Vec::new();
+        for (id, paint, earlier) in old {
+            let slot = &mut slots[id.0 as usize];
+            if *slot == 0 {
+                paints.push(self.looks.bytes(paint, |name| self.textures.get(name).map(|it| it.sampled))?.0);
+                *slot = paints.len() as u32 | if earlier { shared::EARLIER } else { 0 };
+            }
+        }
+        // Beside the number of the material, so that whoever reads that has both. Only ground that gives way asks the list.
+        for part in parts {
+            part.previous = slots[part.material as usize];
+        }
+        Ok([cmd.give(paints.as_flattened())?, cmd.give(&slots)?])
     }
 
     /// Whether it needs points of its own: it has bones, or it is ground that gives way with triangles fine enough to show that.
