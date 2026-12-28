@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Unified, fast verification for Heaven Engine.
 #
-#   tools/verify          structural checks, clippy, CPU tests, plus GPU tests only when graphics/shaders changed
-#   tools/verify --full   always include GPU tests (heaven-gpu, heaven-render, heaven-bench picture)
+#   tools/verify          structural checks, clippy, CPU tests, plus GPU tests whenever any GPU-reachable crate/asset/shader changed
+#   tools/verify --full   always include GPU tests (heaven-gpu, heaven-render, heaven-scene, heaven-bench picture)
 #   tools/verify --cpu    skip GPU tests explicitly
 #   tools/verify --gpu    run GPU tests only
+#   tools/verify --needs-gpu  print yes/no (exit 0/1) for whether auto mode would run GPU tests
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -16,18 +17,17 @@ export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="${__GL_SHADER_DISK_CACHE_SKIP_CLEANU
 mkdir -p "$__GL_SHADER_DISK_CACHE_PATH"
 
 mode="auto"
+needs_gpu_only=0
 for arg in "$@"; do
     case "$arg" in
         --full) mode="full" ;;
         --cpu) mode="cpu" ;;
         --gpu) mode="gpu" ;;
-        -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
+        --needs-gpu) needs_gpu_only=1 ;;
+        -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
         *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
 done
-
-target="${CARGO_TARGET_DIR:-$root/target}"
-[[ ! -x "$root/tools/warm-target" ]] || "$root/tools/warm-target" seed "$target" || true
 
 wants_gpu() {
     [[ -z "${HEAVEN_NO_CARD:-}" ]] || return 1
@@ -35,17 +35,46 @@ wants_gpu() {
         full|gpu) return 0 ;;
         cpu) return 1 ;;
     esac
-    local base changed
+    local base changed file
     base="$(git merge-base origin/master HEAD 2>/dev/null || true)"
     if [[ -z "$base" ]]; then
         return 0
     fi
-    changed="$({ git diff --name-only "$base" 2>/dev/null || true; git status --porcelain | awk '{print $2}'; } | sort -u)"
+    changed="$({
+        git diff --name-only "$base" 2>/dev/null || true
+        git diff --name-only --cached 2>/dev/null || true
+        git diff --name-only 2>/dev/null || true
+        git ls-files --others --exclude-standard 2>/dev/null || true
+    } | sed '/^$/d' | sort -u)"
     if [[ -z "$changed" ]]; then
         return 0
     fi
-    grep -qE '^(crates/heaven-(gpu|render)/|crates/heaven-scene/src/library\.rs$|crates/heaven-bench/tests/picture\.rs$|shaders/|Cargo\.(toml|lock)$)' <<< "$changed"
+    # Safe-by-default: skip GPU tests only when every changed file is strictly outside
+    # GPU-tested crates (heaven-gpu, heaven-render, heaven-scene, heaven-bench and all their
+    # workspace dependencies), shaders, assets, and Cargo manifests.
+    while IFS= read -r file; do
+        if [[ "$file" == "tools/verify" ]]; then
+            return 0
+        fi
+        if [[ ! "$file" =~ ^(docs/|tests/|\.github/|README\.md$|AGENTS\.md$|tools/|crates/heaven-(game|play)/) ]]; then
+            return 0
+        fi
+    done <<< "$changed"
+    return 1
 }
+
+if [[ "$needs_gpu_only" == "1" ]]; then
+    if wants_gpu; then
+        echo "yes"
+        exit 0
+    else
+        echo "no"
+        exit 1
+    fi
+fi
+
+target="${CARGO_TARGET_DIR:-$root/target}"
+[[ ! -x "$root/tools/warm-target" ]] || "$root/tools/warm-target" seed "$target" || true
 
 run_gpu=0
 if wants_gpu; then
