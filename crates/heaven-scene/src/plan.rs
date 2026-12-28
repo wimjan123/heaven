@@ -12,6 +12,7 @@ mod file;
 mod hang;
 pub(crate) mod reach;
 mod route;
+mod tread;
 
 use std::{collections::HashMap, ops::Range, path::Path, sync::Arc};
 
@@ -24,6 +25,7 @@ use heaven_bake::axes;
 use crate::Lies;
 pub use file::{Beat, Bridge, Cue, Kind, Loop, Low, Sound, Sounding, Title};
 pub use route::Leg;
+pub use tread::Tread;
 
 use body::Body;
 use face::Face;

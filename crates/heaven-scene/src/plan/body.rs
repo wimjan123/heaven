@@ -101,6 +101,13 @@ impl Body {
             over.lay(frame / self.fps, out);
         }
     }
+
+    /// The left and the right ankle of a row that [`Self::fill`] made, on the axes of its root. None for somebody without legs.
+    pub fn ankles(&self, row: &[Place]) -> Option<[Vec3; 2]> {
+        let find = |name: &str| self.names.iter().position(|it| it == name);
+        let leg = |side: &str| Some([0, 1, find(&format!("thigh_{side}"))?, find(&format!("calf_{side}"))?, find(&format!("foot_{side}"))?]);
+        Some([ankle(&leg("l")?, row).at, ankle(&leg("r")?, row).at])
+    }
 }
 
 impl Overlay {

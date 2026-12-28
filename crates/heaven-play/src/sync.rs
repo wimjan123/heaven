@@ -63,7 +63,7 @@ fn scene(host: &Host, name: &str, fps: f64, out: &Path) -> Result<()> {
         if game.play.is_over() {
             break;
         }
-        let happened = game.happened.len() != before || game.play.cut || length == 0;
+        let happened = game.happened.len() != before || game.play.cut || game.play.drifted || length == 0;
         game.play.cut = false;
         let until = (f64::from(length + 1) / fps * f64::from(RATE)).round() as usize;
         let ahead = if happened { Some(game.play.ahead(&plan, now + 600.0)) } else { None };

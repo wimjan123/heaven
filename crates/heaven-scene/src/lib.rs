@@ -9,6 +9,7 @@ mod cast;
 mod change;
 pub mod climate;
 mod collar;
+pub mod companion;
 mod cushions;
 pub mod dress;
 pub mod gait;
@@ -17,6 +18,7 @@ pub mod hours;
 mod library;
 mod location;
 pub mod mood;
+mod own;
 mod owned;
 mod pieces;
 pub mod place;
@@ -27,7 +29,7 @@ mod snow;
 pub mod solid;
 mod stage;
 mod surface;
-mod treads;
+pub mod tracks;
 mod weather;
 
 pub use atlas::{Atlas, Lies};
@@ -35,6 +37,7 @@ pub use body::Body;
 pub use cast::Cast;
 pub use change::Change;
 pub use climate::Climate;
+pub use companion::Reacts;
 pub use dress::{Dresser, Wish};
 pub use gait::Gait;
 pub use ground::Ground;
@@ -42,6 +45,11 @@ pub use ground::Ground;
 pub use heaven_anim::{
     Place as Stands,
     mount::{Fist, Holds, Mount},
+};
+/// The player who walks himself, for the body that goes with him.
+pub use heaven_anim::{
+    own::{Beat, Goes},
+    walk::{Air, Haul},
 };
 pub use heaven_asset::wrinkles;
 /// Where files lie, for whoever only reads them.

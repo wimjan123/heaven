@@ -1,7 +1,7 @@
 //! What hangs in the air of a place: steam, smoke, beams and dust. BuildData/Air.json says how each kind rises, spreads, curls and
 //! fades, and air.json of a place says where there is some. A place without that file has none.
 //!
-//! Everything follows from the second alone, so a picture of a moment is the same whichever way somebody got there.
+//! Plumes follow the second of the strip. Breath follows each person while the player waits or walks.
 
 use std::{collections::BTreeMap, f32::consts::TAU, path::Path};
 
@@ -261,7 +261,8 @@ pub struct Air {
 pub struct Breath {
     puffs: Vec<(f64, Vec3, Vec3, Vec3)>,
     next: f64,
-    last: Option<(f64, Vec3)>,
+    last: Option<f64>,
+    mouth: Option<Vec3>,
 }
 
 pub fn kinds(data: &Path) -> Result<Kinds> {
@@ -468,24 +469,28 @@ impl Air {
 
     /// Lets somebody breathe in the cold. `mouth` is where that is now and which way she looks, or none while she is indoors.
     pub fn breathe(&self, who: u64, breath: &mut Breath, mouth: Option<(Vec3, Vec3)>, climate: &Climate, frame: &mut Frame) {
+        self.breathe_for(who, breath, mouth, climate, None, frame);
+    }
+
+    /// During play the strip can loop or stop while an earlier breath still drifts away.
+    pub(crate) fn breathe_for(&self, who: u64, breath: &mut Breath, mouth: Option<(Vec3, Vec3)>, climate: &Climate, passed: Option<f32>, frame: &mut Frame) {
         let Some((kind, [takes, every])) = self.breath.as_ref().and_then(|it| Some((it, it.puffs?))) else { return };
-        let now = f64::from(frame.seconds);
+        let now = breath.last.zip(passed).map_or(f64::from(frame.seconds), |(last, dt)| last + f64::from(dt));
         // Somebody who was away, or a second that went back, begins anew.
-        let since = breath.last.map_or(1.0, |it| now - it.0);
+        let since = breath.last.map_or(1.0, |last| now - last);
         if !(0.0..0.5).contains(&since) {
             *breath = Breath { next: now + f64::from(every) * (who % 13) as f64 / 13.0, ..Default::default() };
         }
-        let goes = mouth.zip(breath.last).filter(|_| since > 1e-3).map_or(Vec3::ZERO, |((at, _), (_, was))| ((at - was) / since as f32).clamp_length_max(3.0));
+        breath.last = Some(now);
+        let was = std::mem::replace(&mut breath.mouth, mouth.map(|it| it.0));
         if let Some((at, ahead)) = mouth {
-            breath.last = Some((now, at));
             if now >= breath.next {
+                let goes = was.filter(|_| since > 1e-3).map_or(Vec3::ZERO, |was| ((at - was) / since as f32).clamp_length_max(3.0));
                 // Nobody breathes like a clock.
                 let count = (now * 7.0) as u64 ^ who;
                 breath.next = now + f64::from(every) * (0.82 + 0.36 * (count.wrapping_mul(2_654_435_761) >> 16 & 1023) as f64 / 1023.0);
                 breath.puffs.push((now, at, (ahead - Vec3::Z * 0.32).normalize_or(Vec3::Y), goes));
             }
-        } else {
-            breath.last = Some((now, breath.last.map_or(Vec3::ZERO, |it| it.1)));
         }
         breath.puffs.retain(|it| now - it.0 < f64::from(takes + kind.lasts));
         for (began, at, way, goes) in &breath.puffs {
@@ -512,5 +517,52 @@ impl Air {
 
     pub fn has_breath(&self) -> bool {
         self.breath.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breath_leaves_each_mouth_and_clears_indoors() {
+        let kind = serde_json::from_str(r#"{"thick":10,"wide":[0.01,0.12],"grain":1,"lasts":1.5,"leaves":1,"puffs":[0.6,3]}"#).unwrap();
+        let air = Air { breath: Some(kind), ..Air::default() };
+        let mut breaths = [Breath::default(), Breath::default()];
+        let mut frame = Frame::default();
+        let mut first = None;
+        for tick in 0..=40 {
+            frame.seconds = (tick % 4) as f32 * 0.1;
+            frame.smoke.clear();
+            for (index, breath) in breaths.iter_mut().enumerate() {
+                let mouth = (tick < 6).then_some((Vec3::X * index as f32, Vec3::Y));
+                air.breathe_for(index as u64, breath, mouth, &Climate::default(), Some(0.1), &mut frame);
+            }
+            if tick == 2 {
+                first = Some(frame.smoke[0].id);
+            }
+            if tick == 5 {
+                assert_eq!(first, Some(frame.smoke[0].id), "a waiting loop keeps the same breath");
+                assert_eq!(frame.smoke.len(), 2);
+                assert_ne!(frame.smoke[0].id, frame.smoke[1].id);
+                for (index, it) in frame.smoke.iter().enumerate() {
+                    let Billow::Plume(balls) = &it.billow else { panic!("no plume") };
+                    assert_eq!(balls[0].at, Vec3::X * index as f32);
+                    assert!(balls.last().unwrap().at.y > 0.0);
+                }
+            }
+            if tick == 9 {
+                assert_eq!(frame.smoke.len(), 2, "both puffs linger after the mouths leave");
+            }
+        }
+        assert!(frame.smoke.is_empty());
+
+        let back = Vec3::new(4.0, 3.0, 1.5);
+        for _ in 0..5 {
+            frame.smoke.clear();
+            air.breathe_for(0, &mut breaths[0], Some((back, Vec3::Y)), &Climate::default(), Some(0.1), &mut frame);
+        }
+        let Billow::Plume(balls) = &frame.smoke[0].billow else { panic!("no plume") };
+        assert_eq!(balls[0].at, back, "a missing mouth has no speed when it returns");
     }
 }

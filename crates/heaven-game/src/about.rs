@@ -16,11 +16,15 @@ pub struct Walk {
     pub run: f32,
     /// Nearer than this nobody can stand to somebody else.
     pub room: f32,
+    /// He has a body below his own eyes, that walks with him.
+    pub body: bool,
+    /// Fit recordings to him when he walks. False for a game that supplies no locomotion clips.
+    pub recordings: bool,
 }
 
 impl Default for Walk {
     fn default() -> Self {
-        Self { speed: 1.4, run: 3.2, room: 0.48 }
+        Self { speed: 1.4, run: 3.2, room: 0.48, body: false, recordings: true }
     }
 }
 
@@ -53,5 +57,19 @@ impl About {
             serde_json::from_slice(&trail::read(&path).with_context(|| path.display().to_string())?).with_context(|| path.display().to_string())?;
         ensure!(!made.player.is_empty() && !made.first.is_empty(), "{} needs a `player` and a `first` scene", path.display());
         Ok(made)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walking_with_a_body_can_use_recordings_or_generate_the_steps() {
+        let walk = |text| serde_json::from_str::<Walk>(text).unwrap();
+        assert!(!walk("{}").body);
+        assert!(walk(r#"{"body":true}"#).recordings);
+        let plain = walk(r#"{"body":true,"recordings":false}"#);
+        assert!(plain.body && !plain.recordings);
     }
 }

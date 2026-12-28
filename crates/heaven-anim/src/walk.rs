@@ -9,6 +9,7 @@ mod look;
 mod low;
 mod melt;
 mod pass;
+mod plain;
 mod round;
 mod tread;
 
@@ -302,6 +303,8 @@ pub struct Walker {
     horizon: Horizon,
     /// How far each foot that stands pulled her hips down in the last picture.
     pulls: [f32; 2],
+    /// Where each ankle had to be in the last picture, also when a leg was too short for that.
+    ankles: Option<[Place; 2]>,
     pose: Pose,
     posed: Posed,
 }
@@ -364,6 +367,7 @@ impl Walker {
             look: Look::default(),
             horizon: Horizon::default(),
             pulls: [0.0; 2],
+            ankles: None,
         }
     }
 
@@ -405,6 +409,8 @@ impl Walker {
             home,
             ..Self::new(self.moves.clone())
         };
+        // Where she is now, or the next step would take her for somebody who was put elsewhere.
+        *self.pose.bone(self.moves.human.root) = Place::new(home, Quat::from_rotation_z(now.faces));
         self.hips = Spring::still(now.faces, 0.0);
         self.chest = Spring::still(now.faces, 0.0);
         for side in [LEFT, RIGHT] {
@@ -541,6 +547,16 @@ impl Walker {
         self.feet.map(|foot| foot.flight.is_none() && !self.leap.flies)
     }
 
+    /// The part of a round that is on, when she walks. The left foot lands at 0 and the right one at a half.
+    pub fn phase(&self) -> Option<f32> {
+        self.goes.then_some(self.phase)
+    }
+
+    /// Where both ankles belong for the feet that she planned, for whoever moves her hips after this. Off the ground it is where they are.
+    pub fn ankles(&self) -> [Place; 2] {
+        self.ankles.unwrap_or_else(|| self.moves.human.leg.map(|leg| *self.posed.bone(leg.end)))
+    }
+
     pub fn moves(&self) -> &Moves {
         &self.moves
     }
@@ -581,6 +597,7 @@ impl Walker {
         }
         self.horizon.update(now, future, ground, passed);
         if self.leaps(now, ground, dt) {
+            self.ankles = None;
             out.clone_from(&self.pose);
             return;
         }
@@ -813,7 +830,10 @@ impl Walker {
 
     /// So he does not wait until it is the turn of a foot. Gives where the round is just before that.
     fn steps_now(&mut self, speed: Vec2, stands: f32) -> f32 {
-        let first = self.first(speed);
+        // When the feet are level on a tread, keep the foot that was due to lift.
+        // Taking the other one twice in a row would throw his hips and arms half a cycle ahead.
+        let next = if (self.phase - stands + 0.25).rem_euclid(1.0) < 0.5 { LEFT } else { RIGHT };
+        let first = self.first(speed, next);
         self.feet[first].waits = false;
         self.feet[1 - first].waits = false;
         self.phase = (stands + 0.01 + 0.5 * first as f32).fract();
@@ -830,7 +850,7 @@ impl Walker {
             self.phase = (stands + flight.share * (1.0 - stands) + 0.5 * side as f32).fract();
             return;
         }
-        let first = self.first(speed);
+        let first = self.first(speed, RIGHT);
         // Just before it leaves, so that her weight goes over first.
         self.phase = (stands - 0.03 + 0.5 * first as f32).rem_euclid(1.0);
         self.feet[first].waits = false;
@@ -839,7 +859,7 @@ impl Walker {
     }
 
     /// The foot that goes first: the one on the side she goes to, or the one that is further behind.
-    fn first(&self, speed: Vec2) -> usize {
+    fn first(&self, speed: Vec2, tied: usize) -> usize {
         let way = speed.normalize_or_zero();
         let along = |side: usize| self.feet[side].print.ball.truncate().dot(way);
         let to_left = (Quat::from_rotation_z(-self.hips.at) * way.extend(0.0)).x;
@@ -847,8 +867,10 @@ impl Walker {
             if to_left > 0.0 { LEFT } else { RIGHT }
         } else if along(LEFT) < along(RIGHT) - 0.02 {
             LEFT
-        } else {
+        } else if along(RIGHT) < along(LEFT) - 0.02 {
             RIGHT
+        } else {
+            tied
         }
     }
 
@@ -1245,6 +1267,7 @@ impl Walker {
             }
             ankle
         });
+        self.ankles = Some(ankles);
         let mut soon = 0.0f32;
         let need = [LEFT, RIGHT].map(|side| {
             let (hip, long) = (posed.bone(human.leg[side].root).at, human.leg[side].longest(&posed));
@@ -1499,5 +1522,29 @@ impl Mix<'_> {
             let own = still.blend(&to, size);
             *pose.bone(bone as u16) = Place { turn: own.turn.normalize(), ..own };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_catch_step_with_the_feet_level_keeps_the_stride_on_either_side() {
+        let mut walker = Walker::new(Arc::new(Moves::plain(crate::mannequin::human())));
+        let speed = AHEAD.truncate() * 1.4;
+        // The feet have landed less than a centimetre apart along the way down a stair.
+        walker.feet[LEFT].print.ball = Vec3::new(0.10, 0.037, 0.0);
+        walker.feet[RIGHT].print.ball = Vec3::new(-0.10, 0.030, 0.0);
+        for phase in [0.55_f32, 0.05] {
+            walker.phase = phase;
+            walker.steps_now(speed, 0.61);
+            assert!((walker.phase - phase).abs() < 0.1);
+        }
+        // When one leg trails, it still has to catch up first.
+        walker.feet[LEFT].print.ball.y += 0.15;
+        walker.phase = 0.05;
+        walker.steps_now(speed, 0.61);
+        assert!(walker.phase > 0.6);
     }
 }

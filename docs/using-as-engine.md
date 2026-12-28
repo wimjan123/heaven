@@ -379,6 +379,47 @@ dust(&mut frame, &puffs, color);
 * A game that goes on for hours calls `bed.press(contact)` for what is new and `bed.forget(second)` for what nobody goes back to. Without `limited`, every grain stays for ever.
 * The state only depends on the second, so pausing and going back give the same tracks.
 
+## A body for a player who walks
+
+Without this, a player who walks through his own eyes sees no body unless his hands do something. A game asks for one in `BuildData/Game.json`:
+
+```json
+{"player": "One", "first": "First", "walk": {"speed": 1.4, "run": 3.2, "room": 0.48, "body": true}}
+```
+
+`body` is `false` when it is left out, and then nothing about a picture changes. With it:
+
+* He sees his trunk, legs and feet when he looks down, with what he wears, and his whole shadow has a head. The one in the cast of the scene whose eyes the camera is needs a body there, as for hands that lift something.
+* The camera stays where it was. His body goes below it and never moves him. Only the nod of a step and its sound now come when a foot lands that one can see.
+* Each foot stands on the ground that stops him (`heaven_game::walker::ground`), also on a stair and on something that moves.
+* Hands of `Handles::hands` come out of the swing of his arms by their `much`, and go back into it. Staged hands keep the staged body, and his legs walk on below it unless they are at something that has its place. A `Ride` that `mounts` him has him as before, and while its `much` is below 1 he comes from how he stood.
+* Between a directed shot and his own eyes his body takes as long as the `glide` of the plan and at most 0.45 seconds. With a `glide` of 0, and after every cut, it is there at once.
+
+Set `walk.recordings` to `false` for a game with no locomotion clips. The engine then generates a gait for the player's skeleton without opening any clips. In a loop of your own, call `stage.embodies(None)` for that gait.
+
+**Recordings.** By default, how he goes comes from `BuildData/Motion/moves.json`, the file that `heaven_clip::moves` reads, fitted to him when his first scene opens. For a crouch, a jump and a climb with recordings of their own, name him under `own` in that file and have the clips of `Motion/leaps.json`:
+
+```json
+{"own": {"One": {"walk": "/Game/Clips/A_Walk", "hands": [0.3, 0.6]}}}
+```
+
+The name is that of his character, so `One` for `/Game/Cast/BP_One`. Without `own` he bends his knees and his back as far as his eyes go down, and his legs hang in the air. When `moves.json` or one of its clips does not open, the log says so and he walks with a plain gait that fits any body (`Moves::plain`). A pack lists that under what it lost.
+
+**A game with a loop of its own** does the same with `heaven_anim::own::Own`, or with a `Stage`:
+
+```rust
+// Before the game takes its first step in this scene.
+game.traces.drawn_feet = stage.embodies(Some(&root.join("BuildData")));
+// In every picture, after `passed` and `mounts` and before `frame`. None while something else has him.
+let goes = walker.goes(&camera);
+let beat = stage.walks(Some(&goes), &|at| heaven_game::walker::ground(&solids, walker.feet, at));
+walker.treads(beat);
+// While the stage holds the tracks for this place, before drawing it.
+stage.footprints(&solids);
+```
+
+The legs follow the height of the colliders. Each shoe leaves a print between its heel and the ball of the foot as it lands. The drawn snow can sink below the collider. Give `walks` another height where a game knows better.
+
 ## 11. A whole game: scenes, text and a window
 
 `heaven-play` puts everything together. A game fills in a `Host` and hands over the words of its command line:
@@ -405,8 +446,8 @@ heaven_play::run(&host, words)?;              // play, try, rehearse, sync, shot
 * The hands of the player (`heaven_game::Handles`) are left out of a cue whose `vehicle` has something for him to do: `drives`, `does`, `looks_at` or `goes_on`. In a cue where it only stands there or carries him, they begin as in any other.
 * A saved game goes on at its moment. When the scene was over, or its text has no such moment any more, the scene begins again, and of the save only the story so far and what `Handles::save` gave count. So a line or cue may get another name after a release.
 * When the next scene does not open, the one that is over stays on, and a page says why, with "Try again" and "Quit". When the game cannot save itself, the player reads why over the picture and on the pause screen, and once more before he quits. `heaven.log` has both. When not even the scene that was over opens again, the program ends with both reasons and saves nothing. A game that was kept after the end of a scene begins that scene again, with everything that the player learnt in it.
-* `BuildData/Soft.json` says per place which of its meshes give way: `ground` out of `assets/grounds.json`, `on` with the names of the meshes, `sinks` and `deepest` in metres. Whoever stands, kneels or lies there goes to the drawn ground, sinks in and leaves a print. A runner is what is long and narrow, lies under a foot and glides: `runners` is how far it is pressed in, and `BuildData/Runners.json` says by shape which part of it lies on the snow.
-* While somebody plays, whatever the plan does not know presses into the same ground as it comes, and stays there: the parts of a vehicle, whoever it carries, and the runners and poles of the staging (`crates/heaven-scene/src/treads.rs`). `BuildData/Runners.json` says by shape what of it is on the ground: a runner with `from`, `until` and `half`, or `points`, each with `at` and `half`, that only go in where they are held still. A new scene starts with untouched ground.
+* `BuildData/Soft.json` says per place which of its meshes give way: `ground` out of `assets/grounds.json`, `on` with the names of the meshes, `sinks` and `deepest` in metres. Whoever stands, kneels or lies there goes to the drawn ground, sinks in and leaves a print. A runner is what is long and narrow, lies under a foot and glides: `runners` is how far it is pressed in, and `BuildData/Runners.json` says by shape which part of it lies on the snow: `from` and `until` along it, and `half` its width. What stands in the snow and does not glide, such as a pole, has `{"points": [{"at": [0, 0, 0], "half": 0.03}]}` there: where each tip is on the axes of the shape, and half of how wide the hole gets.
+* What the player leaves in that ground, and the doors and things that he moves, last. See [What the player leaves behind](#what-the-player-leaves-behind).
 * `BuildData/Cushions.json` says by mesh which cushions give way under whoever sits, leans or kneels on them: `up` is the way out of the filling on the axes of the mesh, `deepest` the most that it gives way, and `padded` how many metres of clothes lie between a body and the cover. Half of a hollow is gone in `springs` seconds. The last `keeps` metres of it take `fills` seconds for every half. The mesh needs triangles of at most 2.5 cm, or it gets patches over it. Such a cushion may move, turn and be somebody's prop.
 * `heaven_play::Weathers` adds to a picture that is ready but for its captions: haze, things in the air, a glass before the eyes. It hears whether the eyes are under the open sky.
 * `play --film`, `film` and `films` capture H.264 MP4s with AAC sound directly through a 4-slot GPU NV12 `Readbacks` ring and a background FFmpeg writer thread (NVENC when available, with libx264 fallback). Every game delegating to `heaven_play::run` inherits these defaults automatically:
@@ -421,3 +462,90 @@ heaven_play::run(&host, words)?;              // play, try, rehearse, sync, shot
 ```
 
 `--spec` (or `--spec -` for stdin) reads a JSON array of objects `{ "kind": "film" | "route", "scene": "...", "from": 0, "until": 30, "out": "Saved/out.mp4", "fps": 30, "route": "1,2" }`.
+
+### What the player leaves behind
+
+Set `"fixed": true` on a ground in `BuildData/Soft.json` if its meshes are exported as movable for deformation but stay in the same place. This lets feet and runners leave marks on them. Leave it out for moving platforms, since marks stay at their world positions.
+
+While somebody plays, his feet and the runners and poles of what he drives press into the ground of `BuildData/Soft.json`. So do the runners and poles that the staging moves, and the feet of everybody whom a vehicle carries. `heaven_game::Traces` (`Game::traces`) keeps that for each place, with the doors and things that he moved. It goes along into linked scenes and maps, back again, and into a saved game. `Game::forgets` empties it for a new game. A game that calls `heaven_play::run` or uses `Table` gets all of this without a line of code.
+
+* **Steps** come from the shoes when the stage draws the walking body. Otherwise `Game::until` takes them from `Roam::feet`, which has a `Footfall { at, yaw }` for each step. For anybody else who walks live, call `game.traces.steps(&roam.ground.solids, &feet)`. People whom the staging moves leave prints already, and so does whoever a vehicle carries: `Stage` sees when a foot of `Ride::mounts` or `Ride::others` stands on soft ground, lets it sink in, and leaves its print. A foot on a runner leaves none. A hard shell that hangs under a foot, such as that of a ski boot, counts as its sole.
+* **Runners** come from `Ride::glides`, which gives meshes with their places. By default it gives everything in `Ride::drawn`. Only shapes in `BuildData/Runners.json` leave a track, only while they lie on soft ground, and only where `runners` in `Soft.json` is more than 0. Always give them in the same order, because the first runner of a mesh goes on with the track of the first one before. A track begins when its runner is down and ends when it lifts, and it does not cross a jump that nothing could slide. When a ride puts itself somewhere near by, `Ride::was_put` says so once, and no track leads there. A small part that `Ride::drawn` has right over a runner, such as a binding, is laid on the drawn ground along with it.
+* **Poles** come from `Ride::glides` as well. A tip goes in as deep as it is under the ground, up to `deepest`, and only where it is slower than about a metre a second. In passing it leaves nothing.
+* **Runners and poles of the staging** need nothing. Each prop with a shape out of `BuildData/Runners.json` has its own track, by its name, also in a part that the staging directs. A film of the staging alone has none.
+* **Weather** does nothing until a game says so. `Weathers::settles` is asked for every picture:
+
+```rust
+use heaven_play::scene::{Climate, tracks::Settles};
+
+fn settles(&self, climate: Option<&Climate>) -> Option<Settles> {
+    let storm = climate.is_some_and(|it| it.weather == "storm");
+    Some(if storm { Settles { snow: 0.03, drift: 0.02, melt: 0.0 } } else { Settles::default() })
+}
+```
+
+* All three are metres for each hour that somebody plays. `snow` fills marks and lets new ones go deeper, up to `deepest`. `drift` only fills. `melt` makes marks shallower and takes fresh snow first. Snow and drift stay out from under a roof. The weather holds for all places at once. A saved game has what fell so far and not the weather itself. Without `Weathers`, set `game.traces.weather`, again after every new or loaded game.
+* **Things** move with `Tells::Moves { name, to }` out of `Handles::tick`, or with `Roam::moves(name, to)`. The name is that of the actor, and the thing has to be under `movable` in the `export.json` of its folder. Doors need nothing. While a scene moves the same thing, the scene has it. `Game::moved(place)` lists everything that stands elsewhere, for whoever draws that place.
+* **A place keeps the newest 6000 marks**, and all places together 16,000. A foot is one mark, and a runner leaves one for about every 0.7 of its length, and more in a turn or when it skids. One on its edge cuts in deeper on that side. So two runners of 1.3 m have the last 2.7 km or so of a straight way. The places where he was the longest ago lose theirs first. 64 places and 256 things in each are kept.
+* **A saved game** has all of it under `saved.world`, and leaves that out when nothing is there. A game from before this opens without any of it, and one in which it is damaged opens without it as well.
+
+```json
+"world": {
+  "sky": { "fresh": 0.03, "filled": 0.05, "melted": 0.0, "second": 812.4 },
+  "places": {
+    "Hill": {
+      "visit": 3,
+      "marks": "0 1 90 -7980 0 0 0 0 500 0 12;0 1 -300 -6090 0 0 40 650 300 0 15",
+      "moved": [{ "name": "Gate", "from": [4, 0, 0], "to": [0, 1, 0, -1, 0, 0, 0, 0, 1, 4, 0, 0], "door": { "open": 1, "wants": true, "other": false, "pushed": false } }]
+    }
+  }
+}
+```
+
+A mark is eleven whole numbers: the kind of ground by its place in `Soft.json`, 1 under the open sky, X, Y and Z in millimetres, how far it is turned in thousandths of a radian, half its width and length in millimetres (both 0 for a foot, and only the second 0 for the round hole of a pole), its depth and what had filled there by then in tenths of a millimetre, and the second at which it was made. A runner that leans over has one more: how far it leans to its own right against the ground, in millimetres for each metre. So adding a kind of ground to a place goes at the end of its list, or marks in saved games change to another one.
+
+### Somebody who leads the player
+
+A staging can say that one of its cast leads the player through some of its cues and heeds where he is. Without `companion` in `montage.json` nothing changes: the strip plays as it was made.
+
+```json
+{
+  "starts": {"after": "Arrival"},
+  "cues": {
+    "guide_crosses_hall": {"take": 12},
+    "guide_climbs_stair": {"take": 9, "loop": 3, "waits": {"near": "Guide", "within": 3}}
+  },
+  "companion": {
+    "who": "Guide",
+    "cues": ["guide_crosses_hall", "guide_climbs_stair"],
+    "near": 3,
+    "far": 6,
+    "slow": 0.75,
+    "fast": 1.1,
+    "patience": 20,
+    "yields": 2
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| **`who`** | Her name in the cast of the text. In the plan she needs a body of her own |
+| **`cues`** | The cues in which she leads. They already have her walk in the plan. In lines, choices and all other cues she does what she was staged to do |
+| `near` | Metres that he may be behind her, along her way, while she goes at her own speed. 3 without it |
+| `far` | From so many metres behind on she waits. It has to be more than `near`. 6 without it |
+| `slow`, `fast` | Shares of her own speed: how slow she gets when he falls behind, from 0.5 to 1, and how fast when he is as far ahead, from 1 to 1.3. 0.75 and 1.1 without them |
+| `patience` | Seconds that she waits before she goes on without him, until he is near again. 20 without it |
+| `yields` | Seconds that she stands before him when he is in her way and there is no room beside him. Then she goes on and he is pushed aside. 2 without it |
+
+An unknown field, a cue that the text does not have, or somebody who is not in the cast is an error when the scene opens.
+
+* **She stays on her strip.** Only its speed changes, so her way, the steps of a stair, her hands and what follows stay as they were staged. The strip only stands still where both her feet are down, nobody else walks and nothing flies. When no such moment comes within a second and a half, she goes slowly instead. `heaven_scene::plan::Tread` says where that is.
+* **Voices keep their time.** While anybody can be heard to speak, and shortly before that, the strip goes at its own speed. Other sounds of the strip come when their moment comes, each once. A scene that is mixed as one recording of more than 45 seconds therefore never slows down.
+* **She looks back** when he falls behind, while she waits, when he comes back, and when he looks at her from close by for half a second. On a stair she only does so while she stands. Her shoulders turn along only when her hands are free.
+* **She goes round him** by at most 0.55 m where the floor is level and has room, and neither hand has anything to do in the next 2.2 seconds. A foot only leaves its way while it is in the air.
+* **It ends with the picture of the staging.** While a camera has him, or the strip waits for something that he has to begin, she does not heed him.
+* **What a cue `waits` for still counts.** `most` only counts seconds in which her strip goes on. Whoever stands in for a player goes along with her when nothing else asks for him.
+* **A saved game has nothing of it.** It goes on at the beginning of its cue, as always, and she begins again with it.
+
+The whole strip slows down with her, so everybody else in such a cue slows down as well. Give a cue to her alone, or let the others stand in it. `Event::at` of a cue or line that follows without a stop is when it would have come at her own speed.

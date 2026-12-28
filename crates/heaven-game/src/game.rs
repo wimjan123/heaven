@@ -18,7 +18,7 @@ use heaven_scene::{
 use serde_json::Value;
 
 use crate::{
-    About, Handles, Ride, Roam, captions,
+    About, Companion, Handles, Ride, Roam, captions,
     guide::Guide,
     handles::{Pressed, Tells},
     ink::{Pen, SILVER},
@@ -29,10 +29,11 @@ use crate::{
     roam::Aims,
     saves::{Mark, Saved, Slot},
     scene::{self, Scene, Step},
-    screen::{self, Choice, Line, Screen},
+    screen::{self, Choice, Hint, Line, Screen},
     settings::Captions,
     staging::{Begins, Reach, Staging, Where},
     story::Story,
+    traces::{Traces, World},
     walker::Walker,
 };
 
@@ -138,6 +139,8 @@ pub struct Game {
     rides: Option<String>,
     /// What he works with his own hands, for a game that has such things.
     pub handles: Option<Box<dyn Handles>>,
+    /// What he leaves in the world, also where he is not any more: tracks, open doors and things that he moved.
+    pub traces: Traces,
     /// The cue that the hands heard last, whether it lasts until he is done, and since when.
     handled: Option<(String, bool, f64, f64)>,
     /// What sounded in his hands since somebody last asked.
@@ -160,6 +163,8 @@ pub struct Game {
     /// What helps him when he does not know where to go.
     pub guide: Guide,
     glance: crate::glance::Glance,
+    /// Who leads him, in a scene that asks for it.
+    pub companion: Companion,
     /// The button that nobody has to press any more was offered in the picture before.
     eased: bool,
     /// The staging does already what the prompt asks for.
@@ -205,6 +210,7 @@ struct Before {
     parked: Value,
     handled: Option<(String, bool, f64, f64)>,
     hands: Value,
+    world: World,
     /// The ground with its doors, and what he drives. They come here when the next scene lets go of them.
     roam: Option<Roam>,
     ride: Option<Box<dyn Ride>>,
@@ -256,6 +262,7 @@ impl Game {
             ride: None,
             rides: None,
             handles: None,
+            traces: Traces::default(),
             handled: None,
             rustles: Vec::new(),
             parked: Value::Null,
@@ -268,6 +275,7 @@ impl Game {
             walked: 0.0,
             guide: Guide::default(),
             glance: Default::default(),
+            companion: Companion::default(),
             eased: false,
             runs: false,
             cuts: None,
@@ -300,9 +308,11 @@ impl Game {
         Self::read(&self.files.root, &self.atlas, name)
     }
 
-    /// Another game begins in the scene that comes now, so nothing of this one stays: where he stood, its doors, and the camera that had him.
+    /// Another game begins in the scene that comes now, so nothing of this one stays: where he stood, its doors, what he left in the world, and
+    /// the camera that had him.
     pub fn forgets(&mut self) {
         self.leaves_ground();
+        self.traces.forgets();
         (self.stuck, self.seen, self.directed) = (None, None, false);
         (self.led_to, self.rustles, self.calls) = (None, Vec::new(), Vec::new());
         self.glance = Default::default();
@@ -326,7 +336,7 @@ impl Game {
         self.staging = staging;
         self.text = Seen::of(&scene::file(&self.files.root, &name));
         (self.came, self.aims, self.walked, self.cuts) = (None, None, now, None);
-        self.guide = Guide::default();
+        (self.guide, self.companion) = (Guide::default(), Companion::default());
         // Whatever he drove belongs to the scene before, also when it is the same one again.
         let ride = self.ride.take();
         if let Some(before) = &mut self.before {
@@ -352,6 +362,7 @@ impl Game {
             parked: self.parked.clone(),
             handled: self.handled.clone(),
             hands: self.handles.as_ref().map(|it| it.save()).unwrap_or_default(),
+            world: self.world(),
             roam: None,
             ride: None,
         }));
@@ -371,18 +382,21 @@ impl Game {
     /// carries, so that comes back out of new `hands`.
     pub fn comes_back(&mut self, hands: Option<Box<dyn Handles>>, now: f64) {
         // Where he walked on over the same ground nobody let go of it yet.
+        let weather = self.traces.weather;
         self.forgets();
+        self.traces.weather = weather;
         let Some(before) = self.before.take() else { return };
-        let Before { play, staging, text, walker, stuck, directed, seen, came, rides, parked, handled, hands: held, roam, ride } = *before;
+        let Before { play, staging, text, walker, stuck, directed, seen, came, rides, parked, handled, hands: held, world, roam, ride } = *before;
         (self.play, self.staging, self.text) = (play, staging, text);
         (self.stuck, self.directed, self.seen, self.came) = (stuck, directed, seen, came);
         (self.ride, self.rides, self.parked) = (ride, rides, parked);
+        self.traces.begins(world);
         self.roam = roam.zip(walker).map(|(mut roam, walker)| {
             roam.walker = walker;
             roam
         });
         (self.play.cut, self.walked, self.cuts, self.aims) = (true, now, None, None);
-        self.guide = Guide::default();
+        (self.guide, self.companion) = (Guide::default(), Companion::default());
         self.looks.clear();
         let scene = self.play.scene.name.clone();
         self.takes_up(&scene, hands);
@@ -394,6 +408,9 @@ impl Game {
     /// Lets go of the ground that he walks on. The first one belongs to the scene that was set aside.
     fn leaves_ground(&mut self) {
         let roam = self.roam.take();
+        if let Some(roam) = &roam {
+            self.traces.stands(&roam.ground.name, roam.left());
+        }
         if let Some(before) = self.before.as_mut().filter(|it| it.roam.is_none()) {
             before.roam = roam;
         }
@@ -417,7 +434,10 @@ impl Game {
         self.leaves_ground();
         let Files { root, own, store } = &self.files;
         match Roam::open(root, store, own, &self.atlas, &self.about, place, lies) {
-            Ok(made) => (self.roam, self.stuck) = (Some(made), None),
+            Ok(mut made) => {
+                made.restores(self.traces.moved(place));
+                (self.roam, self.stuck) = (Some(made), None);
+            }
             Err(why) => (self.roam, self.stuck) = (None, Some(format!("nobody can walk in {place}: {why:#}"))),
         }
         (self.directed, self.seen) = (false, None);
@@ -495,6 +515,7 @@ impl Game {
         self.place(plan);
         let seconds = (now - self.walked).clamp(0.0, 0.25) as f32;
         self.walked = now;
+        self.traces.pass(seconds);
         // What a cue asks counts in a directed part as well, such as to get off.
         self.drives(plan, None);
         let held = self.works(plan, now, seconds);
@@ -504,18 +525,61 @@ impl Game {
             if self.ride.as_ref().is_none_or(|it| it.stands().is_none()) && !held {
                 self.walk(seconds, around);
             }
+            self.treads(seconds);
             self.wait(now, around, &happened);
             self.waits_for_hands(now);
             self.leave(around);
         } else {
+            // Wherever the staging has him meanwhile, no track leads there.
+            self.traces.lifts();
             self.play.there = f64::NEG_INFINITY;
+            self.companion.rests();
             self.guide.passes(seconds);
             self.cuts = None;
         }
         self.stands_in = false;
         self.play.asked();
+        if !self.is_directed(plan) {
+            self.heeds(plan, around, now, seconds);
+        }
         self.play.until(plan, now, &mut self.happened);
         self.look(around, plan);
+    }
+
+    /// Leaves in the ground what his feet did in the last step, and what he drives.
+    fn treads(&mut self, seconds: f32) {
+        let Some(roam) = &mut self.roam else { return };
+        self.traces.goes_to(&self.files.root.join("BuildData"), &roam.ground.name);
+        let feet = std::mem::take(&mut roam.feet);
+        if !self.traces.tracks.as_ref().is_some_and(|it| it.is_soft()) {
+            return;
+        }
+        if !self.traces.drawn_feet {
+            self.traces.steps(&roam.ground.solids, &feet);
+        }
+        if let Some(ride) = &mut self.ride {
+            if ride.was_put() {
+                self.traces.lifts();
+            }
+            self.traces.glides(&roam.ground.solids, &ride.glides(), seconds);
+        }
+    }
+
+    /// Every door and thing of a place that he left elsewhere than its map has it, for whoever draws that place.
+    pub fn moved(&self, place: &str) -> Vec<(String, Affine3A)> {
+        match self.roam.as_ref().filter(|it| it.ground.name == place) {
+            Some(roam) => roam.moved(),
+            None => self.traces.moved(place).iter().map(|it| (it.name.clone(), it.place())).collect(),
+        }
+    }
+
+    /// What there is to keep of what he left in the world.
+    fn world(&self) -> World {
+        let mut world = self.traces.world();
+        if let Some(roam) = &self.roam {
+            world.stands(&roam.ground.name, roam.left());
+        }
+        world
     }
 
     /// Tells his hands which cue is on, and lets them go on. True while he looks at something and does not walk.
@@ -557,6 +621,11 @@ impl Game {
             match told {
                 Tells::Sounds { name, at } => self.rustles.push(Sounds { name, loud: 1.0, at }),
                 Tells::Learns(tag) => self.play.story.facts.learn(&tag),
+                Tells::Moves { name, to } => {
+                    if !roam.moves(&name, to) {
+                        eprintln!("{name} is nothing in {} that he can put elsewhere", roam.ground.name);
+                    }
+                }
             }
         }
         if waits.is_some_and(|(cue, since)| hands.began(&cue) || self.stands_in && since > PATIENT) {
@@ -618,6 +687,8 @@ impl Game {
                 eprintln!("`vehicle` of {name}: {why:#}");
             }
             self.rides = cue;
+            // A cue can put it somewhere, and nobody sees that a track begins anew where it lies.
+            self.traces.lifts();
         }
         let Some(seconds) = seconds else { return Vec::new() };
         let was = ride.stands();
@@ -668,7 +739,10 @@ impl Game {
                 let faces = spot.turned.then(|| spot.lies.at + spot.lies.ahead() * crate::staging::REACHES + Vec3::Z * 1.3);
                 Some((spot.lies.at + Vec3::Z * 1.3, spot.reach() * 0.6, faces))
             }
-            Reach::Near { who, within } => Some((around.people.iter().find(|it| it.0 == *who)?.1 + Vec3::Z * 1.55, within * 0.8, None)),
+            Reach::Near { who, within } => {
+                let at = around.people.iter().find(|it| it.0 == *who)?.1 + Vec3::Z * 1.55;
+                Some((at, self.companion.reach(who, within * 0.8), None))
+            }
         }
     }
 
@@ -723,7 +797,7 @@ impl Game {
         // What his hands have to do goes before that: he presses the button now and then, and lets go of it again.
         let works = self.hands_offer().is_some() || self.handles.as_ref().is_some_and(|it| it.holds_him());
         let hands = self.hands_want().map(|(stand, aims)| (aims, stand));
-        let goal = look.or(hands.map(|(_, stand)| (stand + Vec3::Z * 1.3, 0.3))).or(waits);
+        let goal = look.or(hands.map(|(_, stand)| (stand + Vec3::Z * 1.3, 0.3))).or(waits).or_else(|| self.company(plan, around));
         let faces = hands.map(|it| it.0).or(faces);
         // What the prompt already offers him needs no other step.
         let offered = matches!(self.aims, Some(Aims::Thing(index)) if wants.is_some() && self.looks.get(index).map(|it| it.0.as_str()) == wants);
@@ -1141,15 +1215,15 @@ impl Game {
         let id = self.play.story.now.as_ref().map_or(String::new(), |it| it.at.clone());
         let eyes = view.filter(|_| self.is_directed(plan)).map_or(Eyes::default(), |view| Eyes { lids: view.lids, smear: view.smear });
         self.menu.list.show(&id, answers.len(), passed);
-        let prompt = self.prompt();
+        let prompt = self.action();
         let keys = self.menu.signs();
-        let mut hints: Vec<(String, &str)> = prompt.iter().map(|it| (keys.label(Press::Use), it.as_str())).collect();
+        let mut hints: Vec<_> = prompt.iter().map(|(text, full)| Hint { key: keys.label(Press::Use), text, full: *full }).collect();
         // Whoever never moved yet does not know how, and nobody else has to read it.
         let drives = self.ride.as_ref().is_some_and(|it| it.stands().is_some());
         if hints.is_empty() && self.waited > LEARNS && self.moved[usize::from(drives)] < 0.6 && !self.is_directed(plan) {
             let [moves, looks] = keys.moves();
-            hints.push((moves, if drives { "Steer" } else { "Walk" }));
-            hints.extend((!drives).then_some((looks, "Look around")));
+            hints.push(Hint { key: moves, text: if drives { "Steer" } else { "Walk" }, full: 0.0 });
+            hints.extend((!drives).then_some(Hint { key: looks, text: "Look around", full: 0.0 }));
         }
         let now = screen::Now {
             line,
@@ -1168,20 +1242,24 @@ impl Game {
 
     /// What E does now, in words.
     pub fn prompt(&self) -> Option<String> {
-        match self.aims? {
-            Aims::Ride => self.ride.as_ref()?.prompt(self.roam.as_ref()?.walker.feet),
-            // Nobody has to press for what the staging does already.
-            Aims::Hands if self.runs => None,
-            Aims::Hands => self.hands_offer().map(|(text, full)| if full > 0.0 { format!("{text} {:.0}%", full * 100.0) } else { text }),
+        self.action().map(|(text, _)| text)
+    }
+
+    fn action(&self) -> Option<(String, f32)> {
+        let text = match self.aims? {
+            Aims::Ride => self.ride.as_ref()?.prompt(self.roam.as_ref()?.walker.feet)?,
+            Aims::Hands if self.runs => return None,
+            Aims::Hands => return self.hands_offer(),
             Aims::Thing(index) => {
                 let id = &self.looks.get(index)?.0;
-                self.play.story.open(&self.play.scene).into_iter().find(|it| it.id == *id).map(|it| it.text.clone())
+                self.play.story.open(&self.play.scene).into_iter().find(|it| it.id == *id)?.text.clone()
             }
             Aims::Door(index) => {
                 let roam = self.roam.as_ref()?;
-                Some(format!("{} {}", if roam.door(index).1 { "Close" } else { "Open" }, roam.calls(index)))
+                format!("{} {}", if roam.door(index).1 { "Close" } else { "Open" }, roam.calls(index))
             }
-        }
+        };
+        Some((text, 0.0))
     }
 
     /// Everything there is to keep of this game.
@@ -1191,16 +1269,20 @@ impl Game {
         let ride = if self.parked.is_null() { self.ride.as_ref().map(|it| it.save()).unwrap_or_default() } else { self.parked.clone() };
         let hands = self.handles.as_ref().map(|it| it.save()).unwrap_or_default();
         let came = self.play.story.now.as_ref().zip(self.came.as_ref()).is_some_and(|(moment, came)| moment.at == came.0);
-        Saved { story: self.play.story.clone(), mark, ride, hands, came }
+        Saved { story: self.play.story.clone(), mark, ride, hands, came, world: self.world() }
     }
 
     /// Puts the player back where a kept game has him, with what he drives. Somebody who kept it after the end of the scene, or at a moment
     /// that the text does not have any more, begins the scene again. Where he stood and what he drove belong to that other moment and can
-    /// lock this one, so he only has what he carries.
+    /// lock this one, so he only has what he carries. The world is as he left it in both.
     pub fn stands_again(&mut self, saved: &Saved) {
         // How far up he looked before he saw his hands was in the game that he leaves.
         self.glance = Default::default();
         self.carries(&saved.hands);
+        self.traces.begins(saved.world.clone());
+        if let Some(roam) = &mut self.roam {
+            roam.restores(self.traces.moved(&roam.ground.name));
+        }
         let on = |story: &Story| story.now.as_ref().map(|it| (it.scene.clone(), it.at.clone()));
         if on(&self.play.story) != on(&saved.story) {
             // What he did with his hands in it begins again too.

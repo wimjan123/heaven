@@ -17,6 +17,7 @@ use heaven_game::{
     saves::{self, Kept},
     settings,
     sound::{Heard, Mixer, Order, Score, World},
+    walker,
 };
 use heaven_gpu::{Gpu, Mistake, Timing};
 use heaven_render::{Camera, Frame, MaterialId, Photo, ShapeId, Thing};
@@ -175,10 +176,8 @@ impl Table {
         let on = self.game.play.scene.name.clone();
         self.game.takes_up(&on, hands);
         let name = self.scene().to_owned();
-        let stage = self.session.stage(&name)?.stage;
-        // The same stage may have been played before, with the tracks of that game in its snow.
-        stage.reset_play_state();
-        self.around = around(&stage.plan, self.game.play.second(&stage.plan));
+        let plan = &self.session.stage(&name)?.stage.plan;
+        self.around = around(plan, self.game.play.second(plan));
         if let Some(why) = &self.game.stuck {
             eprintln!("{why}");
         }
@@ -321,7 +320,10 @@ impl Table {
     /// Lets time pass until this second of the clock. True when something happened that the sound has to know.
     pub fn until(&mut self, now: f64) -> Result<bool> {
         let name = self.scene().to_owned();
-        let plan = &self.session.stage(&name)?.stage.plan;
+        let stage = self.session.stage(&name)?.stage;
+        let walk = self.game.about.walk;
+        self.game.traces.drawn_feet = walk.body && stage.embodies(walk.recordings.then(|| self.host.root.join("BuildData")).as_deref());
+        let plan = &stage.plan;
         let before = self.game.happened.len();
         if self.sits.otherwise.is_some() || !self.sits.answers.is_empty() {
             let wants = self.sits.heads_for(&self.game.play, plan);
@@ -354,11 +356,17 @@ impl Table {
         let directed = game.is_directed(&stage.plan);
         // The one we look through walks himself, so his staged body is not there beside him.
         stage.alone = !directed;
-        stage.doors = game.roam.as_ref().map(|it| it.moved()).unwrap_or_default();
+        let place = stage.plan.place_at(second);
+        stage.doors = game.moved(place);
+        // What he left in the ground is drawn together with what the staging leaves there, and comes back after the picture.
+        game.traces.goes_to(&self.host.root.join("BuildData"), place);
+        stage.tracks = game.traces.tracks.take();
+        stage.walks = game.play.scene.free && game.roam.is_some();
         let before = self.frame.camera;
         self.frame.cut = cut;
         stage.moves = if directed { Vec::new() } else { game.ride.as_ref().map(|it| it.others()).unwrap_or_default() };
         stage.mounts = if directed { Vec::new() } else { game.ride.as_ref().map(|it| it.mounts()).unwrap_or_default() };
+        stage.reacts = game.companion.reacts.clone().filter(|_| !directed);
         let mut drawn = game.ride.as_ref().map(|it| it.drawn()).unwrap_or_default();
         stage.glide(second, drawn.meshes.iter_mut().map(|it| (it.mesh.as_str(), &mut it.place)));
         stage.whole = self.sits.beside.is_some();
@@ -382,9 +390,23 @@ impl Table {
             let staged = stage.plan.beat_at(second).and_then(|it| game.staging.hands.get(&stage.plan.beats()[it].id).copied()).filter(|_| !lifts);
             (lifts || staged.is_some()).then(|| Carry { feet, eyes: camera.eye, looks: camera.turn * round, hands, staged })
         });
-        // Until he has eyes of his own in this picture, those of the last one are near enough.
-        stage.sees = (!directed).then(|| own.as_ref().map_or(before.eye, |it| it.0.eye));
+        if game.traces.drawn_feet {
+            // Whoever gets on something is on his feet until that has all of him.
+            let rides = game.ride.as_ref().is_some_and(|it| it.view().is_some()) && stage.mounts.iter().all(|it| it.1.much >= 1.0);
+            let goes =
+                own.as_ref().zip(game.roam.as_mut()).filter(|(_, roam)| roam.walker.own_eyes && !rides).map(|((camera, _), roam)| roam.walker.goes(camera));
+            let ground = |at: Vec2| game.roam.as_ref().map_or(f32::NEG_INFINITY, |it| walker::ground(&it.ground.solids, it.walker.feet, at));
+            let beat = stage.walks(goes.as_ref(), &ground);
+            if let Some(roam) = &mut game.roam {
+                roam.walker.treads(beat);
+                if stage.tracks.as_ref().is_some_and(|it| it.place == roam.ground.name) {
+                    stage.footprints(&roam.ground.solids);
+                }
+            }
+        }
+        stage.eyes = own.as_ref().map(|it| it.0.eye);
         stage.frame(second, &mut self.frame);
+        game.traces.tracks = stage.tracks.take();
         self.around = stage.around();
         let (camera, changed) = own.unwrap_or_else(|| game.view(&stage.plan, self.frame.camera, &self.around, passed));
         let camera = if stage.mounts.is_empty() { camera } else { self.sits.sees(camera) };
@@ -434,6 +456,9 @@ impl Table {
         }
         self.frame.words.clear();
         open.weather(second, passed, &mut self.frame)?;
+        if let Some(settles) = open.settles() {
+            game.traces.weather = settles;
+        }
         let Open { gpu, renderer, stage, .. } = &mut open;
         let size = Vec2::from(renderer.size().map(|it| it as f32));
         let faces: Vec<_> = stage.faces().collect();

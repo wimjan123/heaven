@@ -450,10 +450,23 @@ impl Body {
     /// Between her lips, and which way her face looks. None for somebody without a face.
     pub fn mouth(&self) -> Option<(Vec3, Vec3)> {
         let face = self.face.as_ref()?;
-        let eye = |name| face.rig.skeleton().find(name).map(|bone| face.posed.bones()[usize::from(bone)].at);
-        let (left, right) = (eye("FACIAL_L_Eye")?, eye("FACIAL_R_Eye")?);
+        let joint = |name| face.rig.skeleton().find(name).map(|bone| face.posed.bone(bone).at);
+        let (left, right) = (joint("FACIAL_L_Eye")?, joint("FACIAL_R_Eye")?);
+        let eyes = (left + right) * 0.5;
+        if let (Some(upper), Some(lower)) = (joint("FACIAL_C_LipUpper"), joint("FACIAL_C_LipLower")) {
+            let lips = (upper + lower) * 0.5;
+            let mut ahead = (eyes - lips).cross(right - left).try_normalize()?;
+            if joint("FACIAL_C_NoseTip").is_some_and(|nose| (nose - eyes).dot(ahead) < 0.0) {
+                ahead = -ahead;
+            }
+            return Some((lips, ahead));
+        }
         let ahead = Vec3::Z.cross(right - left).normalize_or(Vec3::Y);
-        Some(((left + right) / 2.0 - Vec3::Z * 0.072 + ahead * 0.03, ahead))
+        Some((eyes - Vec3::Z * 0.072 + ahead * 0.03, ahead))
+    }
+
+    pub(crate) fn shows_head(&self, moment: &plan::Person, lens: Option<Vec3>) -> bool {
+        moment.head || lens.zip(self.eyes()).is_some_and(|(lens, eyes)| lens.distance(eyes) > AWAY)
     }
 
     /// Put her in the picture. `worn` says how her switches stand, and one that is not named stands as she comes in.
@@ -467,7 +480,7 @@ impl Body {
             face.solve(&moment.body, &moment.face);
         }
         // Whoever we look through has no head only as long as the camera is in it, whatever the staging says.
-        let head = moment.head || lens.zip(self.eyes()).is_some_and(|(lens, eyes)| lens.distance(eyes) > AWAY);
+        let head = self.shows_head(moment, lens);
         if let Err(why) = self.come(frame) {
             heaven_asset::trail::lost(format!("{} keeps on what she wears: {why:#}", self.person.name));
         }
