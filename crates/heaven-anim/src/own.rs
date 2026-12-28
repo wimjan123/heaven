@@ -207,6 +207,11 @@ impl Own {
         if self.hangs.is_some() { [false; 2] } else { self.walker.stands() }
     }
 
+    /// Where the heel and ball of this foot are after the legs have reached the ground.
+    pub fn sole(&self, side: usize) -> [Vec3; 2] {
+        self.human().sole(&self.posed, side)
+    }
+
     /// Nobody sees how he got from the last picture to the next one.
     pub fn cut(&mut self) {
         (self.walks, self.had, self.shown, self.hangs) = (false, None, None, None);

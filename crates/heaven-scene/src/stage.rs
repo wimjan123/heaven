@@ -676,14 +676,23 @@ impl Stage {
 
     /// From now on the one whose eyes the camera is has a body while he walks himself. `data` is the folder BuildData. It takes a moment the
     /// first time, because all his recordings have to fit him.
-    pub fn embodies(&mut self, data: &Path) {
+    pub fn embodies(&mut self, data: &Path) -> bool {
         if std::mem::replace(&mut self.embodied, true) {
-            return;
+            return self.stride.is_some();
         }
-        let Some((index, who)) = self.plan.cast().enumerate().find(|(_, it)| it.viewer) else { return };
+        let Some((index, who)) = self.plan.cast().enumerate().find(|(_, it)| it.viewer) else { return false };
         self.built.resize_with(self.plan.cast().len(), || None);
         build(&mut self.built[index], who, &self.people);
         self.stride = self.built[index].as_ref().map(|built| Walks::open(who, data, &self.people, &built.human));
+        self.stride.is_some()
+    }
+
+    /// Press the soles that came down in the last call to `walks` into the same ground the player walks on.
+    pub fn footprints(&mut self, solids: &crate::solid::Solids) {
+        let (Some(walks), Some(tracks)) = (&self.stride, &mut self.tracks) else { return };
+        for foot in walks.footfalls() {
+            tracks.steps(solids, &foot);
+        }
     }
 
     /// Where he is in the next picture, or none when he does not walk himself. `ground` gives the height of what a foot stands on there. Say it

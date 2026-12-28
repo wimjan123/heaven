@@ -554,7 +554,9 @@ impl Game {
         if !self.traces.tracks.as_ref().is_some_and(|it| it.is_soft()) {
             return;
         }
-        self.traces.steps(&roam.ground.solids, &feet);
+        if !self.traces.drawn_feet {
+            self.traces.steps(&roam.ground.solids, &feet);
+        }
         if let Some(ride) = &mut self.ride {
             if ride.was_put() {
                 self.traces.lifts();

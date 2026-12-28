@@ -14,6 +14,7 @@ use heaven_asset::trail;
 use heaven_clip::People;
 
 use crate::plan::{Person, Thing, Who, reach::Built};
+use crate::tracks::Footfall;
 
 /// Seconds in which his body goes from one that somebody else has to his own and back. Between a directed shot and his own eyes it takes no
 /// longer than the glide of the view, so with a cut it is there at once.
@@ -24,6 +25,7 @@ const HELD: f32 = 0.25;
 /// The body of the one whose eyes the camera is, as he walks.
 pub(crate) struct Walks {
     own: Own,
+    lands: [bool; 2],
 }
 
 /// What of the staging has a hold on him in a picture.
@@ -50,19 +52,32 @@ impl Walks {
     }
 
     pub fn new(moves: Moves) -> Self {
-        Self { own: Own::new(Arc::new(moves)) }
+        Self { own: Own::new(Arc::new(moves)), lands: [false; 2] }
     }
 
     /// One picture on, or none in which he does not go on his own feet.
     pub fn step(&mut self, to: Option<&Goes>, ground: &dyn Fn(Vec2) -> f32, lift: f32, seconds: Option<f32>) {
+        let before = if self.is_on() && seconds.is_some() { self.own.stands() } else { [false; 2] };
         match to {
             Some(to) => self.own.step(to, ground, lift, seconds),
             None => self.own.rests(),
         }
+        let now = self.own.stands();
+        self.lands = std::array::from_fn(|side| self.is_on() && !before[side] && now[side]);
+    }
+
+    /// Only a landing makes a print. Looking around with a foot still planted makes none.
+    pub fn footfalls(&self) -> impl Iterator<Item = Footfall> {
+        self.lands.into_iter().enumerate().filter(|(_, down)| *down).map(|(side, _)| {
+            let [heel, ball] = self.own.sole(side);
+            let way = ball - heel;
+            Footfall { at: heel.midpoint(ball), yaw: (-way.x).atan2(way.y) }
+        })
     }
 
     /// Somebody else begins with the scene. How he goes is still known.
     pub fn cut(&mut self) {
+        self.lands = [false; 2];
         self.own.cut();
     }
 
@@ -208,6 +223,40 @@ mod tests {
     }
 
     const FREE: Held = Held { directed: false, glide: 1.0, staged: false, rides: false };
+
+    #[test]
+    fn only_a_shoe_that_lands_marks_the_ground_at_its_sole() {
+        let (mut walks, built, mut person) = somebody();
+        let mut to = goes(Vec3::new(8.0, 3.0, 0.2));
+        let mut count = 0;
+        for frame in 0..180 {
+            if frame == 30 {
+                to.speed = (Quat::from_rotation_z(to.faces) * Vec3::NEG_Y).truncate() * 1.4;
+            }
+            let by = (to.speed * DT).extend(0.0);
+            to.feet += by;
+            to.eyes += by;
+            walks.step(Some(&to), &|_| 0.2, 0.03, Some(DT));
+            assert!(walks.lay(&built, &mut person));
+            let posed = built.human.place(&built.pose(&person.body));
+            let feet: Vec<_> = walks.footfalls().collect();
+            if frame < 30 {
+                assert_eq!(feet.len(), if frame == 0 { 2 } else { 0 });
+            }
+            for foot in feet {
+                let under = |side| {
+                    let [heel, ball] = built.human.sole(&posed, side);
+                    let along = Quat::from_rotation_z(foot.yaw) * Vec3::Y;
+                    foot.at.distance(heel.midpoint(ball)) < 0.002 && along.dot(ball - heel) > 0.0
+                };
+                assert!(under(LEFT) || under(RIGHT));
+                count += 1;
+            }
+        }
+        assert!((5..=10).contains(&count), "{count} prints");
+        walks.step(None, &|_| 0.2, 0.03, Some(DT));
+        assert_eq!(walks.footfalls().count(), 0);
+    }
 
     #[test]
     fn he_walks_like_anybody_without_a_recording_and_his_feet_carry_him() {
