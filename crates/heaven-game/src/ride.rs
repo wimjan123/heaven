@@ -9,11 +9,26 @@ use serde_json::Value;
 
 use crate::Held;
 
+mod spray;
+pub use spray::{Jet, Spray};
+
+/// A short pulse, refreshed while the surface still vibrates. Unsupported motors stay silent.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rumble {
+    /// Strength of the low and high frequency motors from 0 to 1.
+    pub motors: [f32; 2],
+    /// Independent left and right trigger motors on controllers that have them.
+    pub triggers: [f32; 2],
+    pub millis: u32,
+}
+
 /// Where the named spots of a scene are, on the axes of the place that is drawn now.
 pub type Spots<'a> = &'a dyn Fn(&str) -> Option<Lies>;
 
 /// A sound that goes on, by its name in BuildData/Sounds.json, with how loud and how fast it plays against its recording, and where it
 /// comes from. Without a place it is all around him.
+/// For several sources of the same recording the order is their identity.
+/// Leave a silent source in its slot (loud = 0) while a following one plays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hums {
     pub name: String,
@@ -84,6 +99,19 @@ pub trait Ride: Send {
     /// Whom it carries, by name, with where it has her hips, hands and feet. He sees his own body this way when he looks down.
     fn mounts(&self) -> Vec<(String, Mount)> {
         Vec::new()
+    }
+
+    /// Material thrown up by moving parts, in world space, and its linear colour.
+    fn dust(&self) -> Option<(&[heaven_asset::Puff], Vec3)> {
+        None
+    }
+
+    /// Called while the staging has control and tick is suspended. Discard
+    /// transient effects so they cannot reappear when control returns.
+    fn clear_feedback(&mut self) {}
+
+    fn rumble(&self) -> Rumble {
+        Rumble::default()
     }
 
     fn drawn(&self) -> Drawn;

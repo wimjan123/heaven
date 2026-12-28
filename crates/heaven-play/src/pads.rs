@@ -5,6 +5,7 @@ use std::ffi::CStr;
 
 use glam::Vec2;
 use heaven_game::pad::{Button, Make, PULLED};
+use heaven_game::ride::Rumble;
 use sdl3_sys::everything as sdl;
 
 pub enum News {
@@ -20,6 +21,9 @@ struct Pad {
     make: Make,
     left: Vec2,
     right: Vec2,
+    triggers: [f32; 2],
+    pulled: [bool; 2],
+    running: [bool; 2],
     /// The buttons and triggers that are down.
     down: Vec<Button>,
 }
@@ -154,6 +158,20 @@ impl Pads {
         self.all.iter().find(|it| Some(it.id) == self.last).map_or([Vec2::ZERO; 2], |it| [it.left, it.right])
     }
 
+    pub fn active(&self) -> Option<sdl::SDL_JoystickID> {
+        self.last
+    }
+
+    pub fn triggers(&self) -> [f32; 2] {
+        self.all.iter().find(|it| Some(it.id) == self.last).map_or([0.0; 2], |it| it.triggers)
+    }
+
+    pub fn rumble(&mut self, pulse: Rumble) {
+        if let Some(pad) = self.all.iter_mut().find(|it| Some(it.id) == self.last) {
+            pad.rumble(pulse);
+        }
+    }
+
     /// Everything that happened since the last time.
     pub fn listen(&mut self) -> Vec<News> {
         let mut out = Vec::new();
@@ -197,6 +215,7 @@ impl Pads {
     fn take(&mut self, id: Option<sdl::SDL_JoystickID>, out: &mut Vec<News>) {
         if self.last != id {
             if let Some(old) = self.all.iter_mut().find(|it| Some(it.id) == self.last) {
+                old.rumble(Rumble::default());
                 out.extend(old.down.drain(..).map(|it| News::Press(it, false)));
             }
             self.last = id;
@@ -233,7 +252,17 @@ impl Pads {
             (make(sdl::SDL_GetGamepadType(raw)), if name.is_null() { String::new() } else { CStr::from_ptr(name).to_string_lossy().into_owned() })
         };
         crate::tell::log(&format!("a controller of {}: {name}", make.name()));
-        self.all.push(Pad { id, raw, make, left: Vec2::ZERO, right: Vec2::ZERO, down: Vec::new() });
+        self.all.push(Pad {
+            id,
+            raw,
+            make,
+            left: Vec2::ZERO,
+            right: Vec2::ZERO,
+            triggers: [0.0; 2],
+            pulled: [false; 2],
+            running: [false; 2],
+            down: Vec::new(),
+        });
     }
 
     fn axis(&mut self, about: sdl::SDL_GamepadAxisEvent, out: &mut Vec<News>) {
@@ -247,11 +276,20 @@ impl Pads {
             A::RIGHTX => pad.right.x = much,
             A::RIGHTY => pad.right.y = -much,
             it @ (A::LEFT_TRIGGER | A::RIGHT_TRIGGER) => {
+                let side = usize::from(it == A::RIGHT_TRIGGER);
+                pad.triggers[side] = much.max(0.0);
+                // A trigger held while changing controllers must come up before it can reclaim control.
+                let was_pulled = pad.pulled[side];
+                pad.pulled[side] = much > if was_pulled { 0.1 } else { 0.2 };
+                let takes = pad.pulled[side] && !was_pulled;
                 let button = if it == A::LEFT_TRIGGER { Button::LeftTrigger } else { Button::RightTrigger };
                 // A little further to go down than to come up, so that it never trembles between the two.
                 let was = pad.down.contains(&button);
                 let down = much > if was { PULLED - 0.1 } else { PULLED };
-                if down != was {
+                if takes {
+                    self.take(Some(about.which), out);
+                }
+                if down != was && self.last == Some(about.which) {
                     self.press(about.which, button, down, out);
                 }
                 return;
@@ -261,6 +299,23 @@ impl Pads {
         // One that lies on the table with a stick that hangs does not take over.
         if pad.left.length().max(pad.right.length()) > PUSHED {
             self.take(Some(about.which), out);
+        }
+    }
+}
+
+impl Pad {
+    fn rumble(&mut self, pulse: Rumble) {
+        for (index, channels) in [pulse.motors, pulse.triggers].into_iter().enumerate() {
+            let channels = if pulse.millis == 0 { [0.0; 2] } else { channels };
+            let [a, b] = channels.map(|v| (v.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16);
+            let on = pulse.millis > 0 && (a | b) != 0;
+            if on || self.running[index] {
+                // SAFETY: this pad is open on the SDL thread. A motor pair can be absent.
+                let supported = unsafe {
+                    if index == 0 { sdl::SDL_RumbleGamepad(self.raw, a, b, pulse.millis) } else { sdl::SDL_RumbleGamepadTriggers(self.raw, a, b, pulse.millis) }
+                };
+                self.running[index] = on && supported;
+            }
         }
     }
 }
@@ -287,10 +342,17 @@ mod tests {
     fn a_controller_comes_while_the_game_runs_and_goes_again() {
         // SAFETY: before anything of SDL runs. Only made up controllers count here.
         unsafe { sdl::SDL_SetHint(sdl::SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT, c"0x0000/0x0000".as_ptr()) };
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LEVELS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn motors(_: *mut std::ffi::c_void, low: u16, high: u16) -> bool {
+            LEVELS.store((u32::from(low) << 16) | u32::from(high), Ordering::Relaxed);
+            true
+        }
         let mut pads = Pads::new().expect("SDL works without a screen");
         pads.listen();
         let mut about = sdl::SDL_VirtualJoystickDesc { version: size_of::<sdl::SDL_VirtualJoystickDesc>() as u32, ..Default::default() };
         (about.r#type, about.naxes, about.nbuttons) = (sdl::SDL_JOYSTICK_TYPE_GAMEPAD.0 as u16, 6, 15);
+        about.Rumble = Some(motors);
         // SAFETY: the description lives through the call, and the controller until it is detached.
         let (id, raw) = unsafe {
             let id = sdl::SDL_AttachVirtualJoystick(&about);
@@ -315,8 +377,17 @@ mod tests {
         push(sdl::SDL_GAMEPAD_AXIS_LEFTY.0, -32768);
         assert!(matches!(pads.listen()[..], [News::Press(Button::Yes, false)]));
         assert_eq!(pads.sticks()[0], Vec2::ONE);
+        push(sdl::SDL_GAMEPAD_AXIS_LEFT_TRIGGER.0, -16384);
+        assert!(pads.listen().is_empty());
+        assert!((pads.triggers()[0] - 0.25).abs() < 0.01);
         push(sdl::SDL_GAMEPAD_AXIS_LEFT_TRIGGER.0, 32767);
         assert!(matches!(pads.listen()[..], [News::Press(Button::LeftTrigger, true)]));
+        assert_eq!(pads.triggers(), [1.0, 0.0]);
+        pads.rumble(Rumble { motors: [1.0, 0.5], millis: 500, ..Default::default() });
+        assert_eq!(LEVELS.load(Ordering::Relaxed), 0xffff_7fff);
+        pads.rumble(Rumble { motors: [1.0; 2], millis: 0, ..Default::default() });
+        assert_eq!(LEVELS.load(Ordering::Relaxed), 0);
+        pads.rumble(Rumble { motors: [1.0, 0.5], millis: 500, ..Default::default() });
         // Somebody takes a second one while he still runs with the first. That one lets go of everything, and does not count again
         // until he uses it.
         // SAFETY: as above.
@@ -326,8 +397,19 @@ mod tests {
         };
         pads.listen();
         // SAFETY: it is open.
-        unsafe { assert!(sdl::SDL_SetJoystickVirtualButton(second, sdl::SDL_GAMEPAD_BUTTON_WEST.0, true)) };
-        assert!(matches!(pads.listen()[..], [News::Press(Button::LeftTrigger, false), News::Press(Button::West, true)]));
+        unsafe { assert!(sdl::SDL_SetJoystickVirtualAxis(second, sdl::SDL_GAMEPAD_AXIS_RIGHT_TRIGGER.0, -13107)) };
+        assert!(matches!(pads.listen()[..], [News::Press(Button::LeftTrigger, false)]));
+        assert!((pads.triggers()[1] - 0.3).abs() < 0.01);
+        push(sdl::SDL_GAMEPAD_AXIS_LEFT_TRIGGER.0, 32500);
+        assert!(pads.listen().is_empty() && pads.active() == Some(other));
+        // SAFETY: the second joystick is still attached.
+        unsafe {
+            assert!(sdl::SDL_SetJoystickVirtualAxis(second, sdl::SDL_GAMEPAD_AXIS_RIGHT_TRIGGER.0, -32768));
+            assert!(sdl::SDL_SetJoystickVirtualButton(second, sdl::SDL_GAMEPAD_BUTTON_WEST.0, true));
+        }
+        assert!(matches!(pads.listen()[..], [News::Press(Button::West, true)]));
+        assert_eq!(pads.triggers(), [0.0; 2]);
+        assert_eq!(LEVELS.load(Ordering::Relaxed), 0, "the old controller stops");
         push(sdl::SDL_GAMEPAD_AXIS_LEFT_TRIGGER.0, -32768);
         assert!(pads.listen().is_empty(), "it was let go of already");
         // Pulled out with a button down, and nothing hangs. The first one is still there.

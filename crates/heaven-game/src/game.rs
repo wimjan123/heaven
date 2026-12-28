@@ -530,6 +530,9 @@ impl Game {
             self.waits_for_hands(now);
             self.leave(around);
         } else {
+            if let Some(ride) = &mut self.ride {
+                ride.clear_feedback();
+            }
             // Wherever the staging has him meanwhile, no track leads there.
             self.traces.lifts();
             self.play.there = f64::NEG_INFINITY;
