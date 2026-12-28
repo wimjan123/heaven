@@ -65,6 +65,10 @@ codegen-units = 4
 opt-level = 3
 codegen-units = 4
 
+[profile.dev.package.heaven-clip]
+opt-level = 3
+codegen-units = 4
+
 [profile.release]
 opt-level = 3
 lto = "thin"

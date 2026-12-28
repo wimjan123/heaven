@@ -74,12 +74,12 @@ fn matte(color: f32) -> pack::Material {
 }
 
 /// DLSS keeps one state for the whole program, so only one room is open at a time.
-static TURN: Mutex<()> = Mutex::new(());
+/// Tests share one warm Gpu + Renderer and reset scene/temporal state between runs.
+static STUDIO: Mutex<Option<(Gpu, Renderer)>> = Mutex::new(None);
 
 struct Room {
-    gpu: Gpu,
-    renderer: Option<Renderer>,
-    _turn: MutexGuard<'static, ()>,
+    guard: MutexGuard<'static, Option<(Gpu, Renderer)>>,
+    fresh: bool,
 }
 
 impl Room {
@@ -87,27 +87,61 @@ impl Room {
         if std::env::var_os("HEAVEN_NO_CARD").is_some() {
             return None;
         }
-        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = STUDIO.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_mut() {
+            Some((gpu, renderer)) => renderer.reset(gpu, settle).unwrap(),
+            None => {
+                let mut gpu = Gpu::new(None).unwrap();
+                let shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
+                let renderer = Renderer::new(&mut gpu, &shaders, [256, 144], settle).unwrap();
+                *guard = Some((gpu, renderer));
+            }
+        }
+        Some(Self { guard, fresh: false })
+    }
+
+    fn fresh(settle: Settle) -> Option<Self> {
+        if std::env::var_os("HEAVEN_NO_CARD").is_some() {
+            return None;
+        }
+        let mut guard = STUDIO.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((gpu, renderer)) = guard.take() {
+            renderer.close(&gpu);
+        }
         let mut gpu = Gpu::new(None).unwrap();
         let shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
         let renderer = Renderer::new(&mut gpu, &shaders, [256, 144], settle).unwrap();
-        Some(Self { gpu, renderer: Some(renderer), _turn: turn })
+        *guard = Some((gpu, renderer));
+        Some(Self { guard, fresh: true })
+    }
+
+    fn parts(&mut self) -> (&mut Gpu, &mut Renderer) {
+        let (gpu, renderer) = self.guard.as_mut().unwrap();
+        (gpu, renderer)
+    }
+
+    fn renderer(&self) -> &Renderer {
+        &self.guard.as_ref().unwrap().1
+    }
+
+    fn renderer_mut(&mut self) -> &mut Renderer {
+        &mut self.guard.as_mut().unwrap().1
     }
 
     fn stand(&mut self, name: &str, all: &[(Vec3, Vec3)], material: pack::Material, id: u64) -> Thing {
-        let renderer = self.renderer.as_mut().unwrap();
+        let (gpu, renderer) = self.parts();
         let paint = renderer.material(material);
-        let shape = renderer.shape(&mut self.gpu, name, &boxes(name, all), vec![paint]).unwrap();
+        let shape = renderer.shape(gpu, name, &boxes(name, all), vec![paint]).unwrap();
         Thing { id, shape, place: Affine3A::IDENTITY, materials: vec![], bend: None, seen: true, shadow: true, person: false }
     }
 
     /// The light in the middle of the picture, averaged over a few pixels.
     fn middle(&mut self, frame: &Frame, times: u32) -> Vec3 {
-        let renderer = self.renderer.as_mut().unwrap();
+        let (gpu, renderer) = self.parts();
         for _ in 0..times {
-            renderer.draw(&mut self.gpu, frame).unwrap();
+            renderer.draw(gpu, frame).unwrap();
         }
-        let light = renderer.read_light(&mut self.gpu).unwrap();
+        let light = renderer.read_light(gpu).unwrap();
         let mut sum = Vec3::ZERO;
         for y in 68..76 {
             for x in 124..132 {
@@ -120,7 +154,16 @@ impl Room {
 
 impl Drop for Room {
     fn drop(&mut self) {
-        self.renderer.take().unwrap().close(&self.gpu);
+        if self.fresh {
+            if let Some((gpu, renderer)) = self.guard.take() {
+                renderer.close(&gpu);
+            }
+        } else if let Some((gpu, _)) = self.guard.as_ref() {
+            let wrong = gpu.mistake();
+            if !std::thread::panicking() {
+                wrong.unwrap();
+            }
+        }
     }
 }
 
@@ -228,9 +271,9 @@ fn a_plate_throws_a_shadow() {
 fn clothes_throw_the_shadow_of_what_somebody_wears() {
     let Some(mut room) = Room::new(Settle::Patience(16)) else { return };
     let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.5), 1);
-    let renderer = room.renderer.as_mut().unwrap();
+    let (gpu, renderer) = room.parts();
     let [cloth, hidden] = [matte(0.0), pack::Material { kind: "hidden".into(), ..Default::default() }].map(|it| renderer.material(it));
-    let shape = renderer.shape(&mut room.gpu, "worn", &boxes_on("worn", &[(Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.5, 0.5, 0.01))], true), vec![hidden]).unwrap();
+    let shape = renderer.shape(gpu, "worn", &boxes_on("worn", &[(Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.5, 0.5, 0.01))], true), vec![hidden]).unwrap();
     let bend = Some(Bend { first: 0, cage: None, wrinkles: None });
     let mut worn = Thing { id: 2, shape, place: Affine3A::IDENTITY, materials: vec![cloth], bend, seen: true, shadow: true, person: true };
     let frame = |worn: &Thing| Frame {
@@ -263,9 +306,9 @@ fn what_stands_around_the_eyes_is_not_drawn_and_still_throws_its_shadow() {
     }
     let coat = out.memory("mesh", &about).unwrap();
     let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.5), 1);
-    let renderer = room.renderer.as_mut().unwrap();
+    let (gpu, renderer) = room.parts();
     let cloth = renderer.material(matte(0.0));
-    let shape = renderer.shape(&mut room.gpu, "coat", &coat, vec![cloth]).unwrap();
+    let shape = renderer.shape(gpu, "coat", &coat, vec![cloth]).unwrap();
     let worn = Thing {
         id: 2,
         shape,
@@ -314,9 +357,9 @@ fn a_coarse_shape_in_front_of_the_cloth_does_not_darken_it() {
     let cloth = Blobs::open(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.5), 1);
-    let renderer = room.renderer.as_mut().unwrap();
+    let (gpu, renderer) = room.parts();
     let paint = renderer.material(matte(0.5));
-    let shape = renderer.shape(&mut room.gpu, "coarse", &cloth, vec![paint]).unwrap();
+    let shape = renderer.shape(gpu, "coarse", &cloth, vec![paint]).unwrap();
     let worn = Thing {
         id: 2,
         shape,
@@ -513,7 +556,7 @@ fn a_cut_shows_the_new_place_at_once() {
     for cut in [true, false] {
         let Some(mut room) = Room::new(Settle::Patience(24)) else { return };
         let board = room.stand("board", &[(Vec3::new(50.0, 0.0, 0.0), Vec3::new(1.5, 0.02, 1.5))], matte(0.9), 1);
-        let renderer = room.renderer.as_mut().unwrap();
+        let renderer = room.renderer_mut();
         let paint = renderer.material(matte(0.8));
         let rock = Thing { id: 2, shape: renderer.blocks(rock(), vec![paint]).unwrap(), ..board.clone() };
         let frame = |at: Vec3, cut: bool| Frame {
@@ -525,9 +568,15 @@ fn a_cut_shows_the_new_place_at_once() {
         };
         room.middle(&frame(Vec3::X * 50.0, true), 4);
         room.middle(&frame(Vec3::ZERO, cut), 1);
-        let first = room.renderer.as_ref().unwrap().read_light(&mut room.gpu).unwrap();
+        let first = {
+            let (gpu, renderer) = room.parts();
+            renderer.read_light(gpu).unwrap()
+        };
         room.middle(&frame(Vec3::ZERO, false), 6);
-        let later = room.renderer.as_ref().unwrap().read_light(&mut room.gpu).unwrap();
+        let later = {
+            let (gpu, renderer) = room.parts();
+            renderer.read_light(gpu).unwrap()
+        };
         let sum = |all: &[[f32; 4]]| all.iter().map(|it| it[0]).sum::<f32>();
         let apart = first.iter().zip(&later).map(|(a, b)| (a[0] - b[0]).abs()).sum::<f32>() / sum(&later);
         // Noise alone makes 5%, and the coarse shape 17%.
@@ -574,7 +623,8 @@ fn mist_before_the_sky_gets_calm() {
     let rough = |settle, times| {
         let mut room = Room::new(settle)?;
         let mean = room.middle(&frame, times).x;
-        let light = room.renderer.as_ref().unwrap().read_light(&mut room.gpu).unwrap();
+        let (gpu, renderer) = room.parts();
+        let light = renderer.read_light(gpu).unwrap();
         let apart: f32 = (60..84).flat_map(|y| (116..140).map(move |x| y * 256 + x)).map(|at| (light[at][0] - light[at + 1][0]).abs()).sum();
         Some(apart / 576.0 / mean)
     };
@@ -816,7 +866,7 @@ fn dark_stone_is_paler_by_day() {
 /// A sky and smoke that nobody sees any more do not stay on the card.
 #[test]
 fn a_sky_and_smoke_give_their_memory_back() {
-    let Some(mut room) = Room::new(Settle::Own(Quality::Performance)) else { return };
+    let Some(mut room) = Room::fresh(Settle::Own(Quality::Performance)) else { return };
     let floor = room.stand("floor", &[(Vec3::new(0.0, 0.0, -0.5), Vec3::new(20.0, 20.0, 0.5))], matte(0.5), 1);
     let plain = Frame {
         camera: Camera::looking(Vec3::new(0.0, -3.0, 3.0), Vec3::ZERO, 0.4),
@@ -825,11 +875,12 @@ fn a_sky_and_smoke_give_their_memory_back() {
         ..Default::default()
     };
     let draw = |room: &mut Room, frame: &Frame, times: u32| {
+        let (gpu, renderer) = room.parts();
         for _ in 0..times {
-            room.renderer.as_mut().unwrap().draw(&mut room.gpu, frame).unwrap();
+            renderer.draw(gpu, frame).unwrap();
         }
-        room.gpu.idle();
-        room.gpu.memory() >> 20
+        gpu.idle();
+        gpu.memory() >> 20
     };
     draw(&mut room, &plain, 5);
     let airy =
@@ -865,7 +916,7 @@ fn the_room_goes_dark_with_its_lamps() {
         let off = room.middle(&frame, 6).x;
         // The local reconstruction keeps its own moving average of the image. Let that finish
         // changing, but require most of the fall in the first six frames in either renderer.
-        let network = room.renderer.as_ref().unwrap().has_network();
+        let network = matches!(settle, Settle::Network(_)) && room.renderer().has_network();
         let settled = if network { off } else { room.middle(&frame, 12).x };
         eprintln!("{settle:?}, {} by day: dark {dark}, on {on}, bright {bright}, off {off}, settled {settled}", sky.map_or(-1.0, |it| it.day));
         assert!(bright > dark * 100.0);
@@ -878,13 +929,13 @@ fn the_room_goes_dark_with_its_lamps() {
 /// 150 tiles separated by seams narrower than one input pixel. A white light and grey
 /// surroundings make R-G an exact projection on the colour step, even at partial coverage.
 fn tiles(settle: Settle, preset: DlssPreset, repaint: bool) -> Option<(f32, f32)> {
-    let mut room = Room::new(settle)?;
+    let mut room = if preset == DlssPreset::Default { Room::new(settle)? } else { Room::fresh(settle)? };
     let mut red = matte(0.5);
     red.values.insert("color".into(), vec![0.7, 0.3, 0.5]);
     let grid =
         (0..150).map(|i| (Vec3::new((i % 15) as f32 * 0.17 - 1.19, 0.0, (i / 15) as f32 * 0.17 - 0.765), Vec3::new(0.078, 0.01, 0.078))).collect::<Vec<_>>();
     let mut tiles = room.stand("tiles", &grid, matte(0.5), 1);
-    let paint = room.renderer.as_mut().unwrap().material(red);
+    let paint = room.renderer_mut().material(red);
     tiles.materials.push(paint);
     let wall = room.stand("wall", &[(Vec3::Y * 0.2, Vec3::new(4.0, 0.01, 2.0))], matte(0.12), 2);
     let strips = (0..8).map(|i| (Vec3::new(1.5 + i as f32 * 0.06, 0.0, 0.0), Vec3::new(0.017, 0.01, 0.9))).collect::<Vec<_>>();
@@ -896,14 +947,16 @@ fn tiles(settle: Settle, preset: DlssPreset, repaint: bool) -> Option<(f32, f32)
         things: vec![tiles, wall, still],
         ..Default::default()
     };
-    let renderer = room.renderer.as_mut().unwrap();
+    let (gpu, renderer) = room.parts();
     renderer.straight = true;
-    renderer.set_dlss_preset(preset).unwrap();
+    if preset != DlssPreset::Default {
+        renderer.set_dlss_preset(preset).unwrap();
+    }
     for _ in 0..48 {
-        renderer.draw(&mut room.gpu, &frame).unwrap();
+        renderer.draw(gpu, &frame).unwrap();
     }
     eprintln!("{}", renderer.settles());
-    let mut previous = renderer.read_light(&mut room.gpu).unwrap();
+    let mut previous = renderer.read_light(gpu).unwrap();
     assert!(previous.iter().filter(|p| p[0] - p[1] > 0.3).count() > 8000);
     if repaint {
         renderer.repaint(paint, matte(0.5));
@@ -911,8 +964,8 @@ fn tiles(settle: Settle, preset: DlssPreset, repaint: bool) -> Option<(f32, f32)
     let mut drift = 0.0;
     let mut worst = 0.0f32;
     for i in 1..=32 {
-        renderer.draw(&mut room.gpu, &frame).unwrap();
-        let now = renderer.read_light(&mut room.gpu).unwrap();
+        renderer.draw(gpu, &frame).unwrap();
+        let now = renderer.read_light(gpu).unwrap();
         if repaint && i == 2 {
             // Dropping the tiles entirely would also give zero chroma.
             assert!(now.iter().filter(|p| p[0] > 0.35 && p[1] > 0.35).count() > 8000);
@@ -970,14 +1023,14 @@ fn repaint_also_reaches_a_reflection_after_keep() {
         grey.values.insert("glow_high".into(), vec![1.0]);
         let mut red = grey.clone();
         red.values.insert("color".into(), vec![0.9, 0.1, 0.5]);
-        let paint = room.renderer.as_mut().unwrap().material(red);
+        let paint = room.renderer_mut().material(red);
         panel.materials.push(paint);
         let frame = Frame { camera: Camera::looking(-4.0 * Vec3::Y, Vec3::ZERO, 0.6), things: vec![mirror, panel], stationary: true, ..Default::default() };
         let before = room.middle(&frame, 48);
         assert!(before.x - before.y > 0.5, "{settle:?}: {before}");
-        let renderer = room.renderer.as_mut().unwrap();
+        let (gpu, renderer) = room.parts();
         renderer.repaint(paint, grey);
-        renderer.draw(&mut room.gpu, &Frame { base: heaven_render::Base::Keep, ..Default::default() }).unwrap();
+        renderer.draw(gpu, &Frame { base: heaven_render::Base::Keep, ..Default::default() }).unwrap();
         let now = room.middle(&frame, 2);
         assert!(now.y > 0.35 && (now.x - now.y).abs() <= 0.05 * (before.x - before.y), "{settle:?}: {before} -> {now}");
     }
@@ -999,7 +1052,7 @@ fn behind(settle: Settle, moving: bool, change: Change) -> Option<Vec<Vec<[f32; 
     let mut wall = room.stand("back", &[(Vec3::ZERO, Vec3::new(4.0, 0.01, 2.0))], matte(0.1), 1);
     let mut paint = matte(0.1);
     paint.values.insert("color".into(), vec![0.7, 0.3, 0.1]);
-    let id = room.renderer.as_mut().unwrap().material(paint.clone());
+    let id = room.renderer_mut().material(paint.clone());
     wall.materials.push(id);
     let bars = (0..5).map(|i| (Vec3::X * (i as f32 - 2.0) * 0.5, Vec3::new(0.15, 0.001, 2.0))).collect::<Vec<_>>();
     let mut front = room.stand("front", &bars, matte(0.9), 2);
@@ -1008,10 +1061,10 @@ fn behind(settle: Settle, moving: bool, change: Change) -> Option<Vec<Vec<[f32; 
     let sun = Lamp { kind: LampKind::Sun, ahead: Vec3::Y, radius: 0.01, ..lamp(Vec3::ZERO, std::f32::consts::PI) };
     let mut frame =
         Frame { camera: Camera::looking(-4.0 * Vec3::Y, Vec3::ZERO, 2.0 * 0.5f32.atan()), lamps: vec![sun], things: vec![wall, front], ..Default::default() };
-    let renderer = room.renderer.as_mut().unwrap();
+    let (gpu, renderer) = room.parts();
     renderer.straight = true;
     for _ in 0..48 {
-        renderer.draw(&mut room.gpu, &frame).unwrap();
+        renderer.draw(gpu, &frame).unwrap();
     }
     let mut frames = vec![];
     for i in 1..=if matches!(change, Change::FullFade) { 62 } else { 12 } {
@@ -1035,8 +1088,8 @@ fn behind(settle: Settle, moving: bool, change: Change) -> Option<Vec<Vec<[f32; 
                 }
             }
         }
-        renderer.draw(&mut room.gpu, &frame).unwrap();
-        frames.push(renderer.read_light(&mut room.gpu).unwrap());
+        renderer.draw(gpu, &frame).unwrap();
+        frames.push(renderer.read_light(gpu).unwrap());
     }
     Some(frames)
 }
@@ -1157,17 +1210,17 @@ fn a_cut_that_was_said_beforehand_begins_finished() {
     let Some(mut room) = Room::new(Settle::Network(Quality::Quality)) else { return };
     let (mut frame, there) = slats(&mut room);
     let draw = |room: &mut Room, frame: &Frame, times: u32| {
-        let renderer = room.renderer.as_mut().unwrap();
+        let (gpu, renderer) = room.parts();
         for _ in 0..times {
-            renderer.draw(&mut room.gpu, frame).unwrap();
+            renderer.draw(gpu, frame).unwrap();
         }
-        renderer.read_light(&mut room.gpu).unwrap()
+        renderer.read_light(gpu).unwrap()
     };
     let here = frame.camera;
     // What the other shot looks like in the end.
     frame.camera = there;
     draw(&mut room, &frame, 400);
-    if !room.renderer.as_ref().unwrap().has_network() {
+    if !room.renderer().has_network() {
         return;
     }
     let mut calm = vec![[0.0; 4]; 256 * 144];
@@ -1209,11 +1262,11 @@ fn what_leaves_goes_without_a_grain_and_keeps_its_shadow() {
         ..Default::default()
     };
     let draw = |room: &mut Room, frame: &Frame, times: u32| {
-        let renderer = room.renderer.as_mut().unwrap();
+        let (gpu, renderer) = room.parts();
         for _ in 0..times {
-            renderer.draw(&mut room.gpu, frame).unwrap();
+            renderer.draw(gpu, frame).unwrap();
         }
-        renderer.read_light(&mut room.gpu).unwrap()
+        renderer.read_light(gpu).unwrap()
     };
     // Mean light in a square of the picture, and how much a pixel differs from the four around it.
     let look = |light: &[[f32; 4]], middle: [usize; 2], half: usize| {

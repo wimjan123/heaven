@@ -251,6 +251,21 @@ impl Dlss {
         }
     }
 
+    /// Drop both camera feature histories while keeping the initialized NGX handle warm.
+    pub fn reset(&mut self, gpu: &Gpu) {
+        if self.pasts.iter().any(|it| it.made.is_some()) {
+            gpu.idle();
+            for (which, past) in self.pasts.iter_mut().enumerate() {
+                if past.made.take().is_some() {
+                    past.bytes = 0;
+                    // SAFETY: nothing uses it, because the card is idle.
+                    unsafe { heaven_dlss_drop(self.raw, which as u32) };
+                }
+            }
+        }
+        self.front = 0;
+    }
+
     fn run_on(&mut self, which: usize, cmd: &Cmd, inputs: &Inputs, quality: Quality) -> Result<()> {
         let size = [inputs.color.width(), inputs.color.height(), inputs.output.width(), inputs.output.height()];
         let past = &mut self.pasts[which];

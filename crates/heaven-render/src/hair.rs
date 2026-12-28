@@ -295,6 +295,15 @@ impl Hairs {
         self.shapes.push(Some(shape));
         HairId(self.shapes.len() as u32 - 1)
     }
+
+    pub fn clear(&mut self) {
+        self.shapes.clear();
+        self.clouds.clear();
+        self.before.clear();
+        self.scratch = None;
+        self.rests = 0;
+        while self.come.try_recv().is_ok() {}
+    }
 }
 
 fn pack_prefix(

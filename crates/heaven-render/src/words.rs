@@ -239,6 +239,22 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
+    pub fn clear(&mut self) {
+        self.pages.clear();
+        self.kept.clear();
+        self.turn = 0;
+        self.images.clear();
+        self.uploads.clear();
+        self.next = 0;
+        self.waiting.clear();
+        self.under = None;
+        self.photo = None;
+        self.marks.clear();
+        self.clips.clear();
+        self.stops.clear();
+        self.runs.clear();
+    }
+
     pub fn new(gpu: &mut Gpu, shaders: &mut Shaders, fonts: Fonts) -> Result<Self> {
         Ok(Self {
             fonts,

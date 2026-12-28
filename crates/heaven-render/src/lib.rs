@@ -878,6 +878,65 @@ impl Renderer {
         }
     }
 
+    /// Drop all scene resources and temporal history while keeping compiled shaders, pipelines and the DLSS context warm.
+    pub fn reset(&mut self, gpu: &mut Gpu, settle: Settle) -> Result<()> {
+        gpu.idle();
+        self.truck = Truck::default();
+        self.shapes.clear();
+        self.empty.clear();
+        self.materials.clear();
+        self.repainted.clear();
+        self.recent.clear();
+        self.material_buffer = None;
+        self.stale_materials.clear();
+        self.stale_textures.clear();
+        self.followed = Followed::default();
+        self.textures.clear();
+        self.bent.clear();
+        self.follow_scratch = None;
+        self.blocks = Blocks::new(gpu)?;
+        self.lamps = Default::default();
+        self.behind = None;
+        self.sharpener = sharpen::Sharpener::new(gpu)?;
+        self.smokes = Default::default();
+        self.billows = Default::default();
+        self.beds = Default::default();
+        self.sides = Default::default();
+        self.skies = Default::default();
+        self.hairs.clear();
+        self.before.clear();
+        self.placed.clear();
+        self.aside = Default::default();
+        if let Some(network) = &mut self.network {
+            network.reset(gpu);
+        }
+        if let Some(trace) = &mut self.tracing {
+            trace.wishes.clear();
+            trace.cells = Cells::new(gpu, MIN_CELLS)?;
+            trace.cells_used = 0;
+            trace.crowded = 0;
+            trace.cells_wait = 0;
+        }
+        self.words.clear();
+        self.unlit.clear();
+        self.readbacks = Default::default();
+        self.settle = settle;
+        self.straight = false;
+        self.number = 0;
+        self.view = None;
+        self.seconds = 0.0;
+        self.fresh = true;
+        self.cut = false;
+        self.turned = None;
+        self.missed.clear();
+        self.dims = 1.0;
+        self.jumps = 0;
+        self.idle = [0; 3];
+        self.pristine = false;
+        self.saved = None;
+        Ok(())
+    }
+
     /// Summary of renderer-side state for memory diagnostics:
     /// (loaded textures, loaded block meshes, resident blocks, unseen blocks, bent bodies, hair shapes, hair clouds).
     pub fn memory_state(&self) -> (usize, usize, usize, usize, usize, usize, usize) {

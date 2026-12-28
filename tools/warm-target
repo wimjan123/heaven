@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Seed an empty Cargo target directory via copy-on-write reflinks so new worktrees skip rebuilding heavy dependencies.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cmd="${1:-}"
+target="${2:-${CARGO_TARGET_DIR:-$root/target}}"
+cache_root="${XDG_CACHE_HOME:-$HOME/.cache}"
+if [[ -n "${HEAVEN_WARM_TARGET:-}" ]]; then
+    warm="$HEAVEN_WARM_TARGET"
+else
+    target_parent="$(dirname "$target")"
+    mkdir -p "$cache_root" 2>/dev/null || true
+    if [[ -d "$target_parent" && "$(stat -c %d "$target_parent" 2>/dev/null || echo a)" == "$(stat -c %d "$cache_root" 2>/dev/null || echo b)" ]]; then
+        warm="$cache_root/heaven-engine/warm-target"
+    else
+        warm="$(dirname "$root")/.heaven-warm-target"
+    fi
+fi
+
+[[ "${HEAVEN_NO_WARM_TARGET:-0}" == "1" ]] && exit 0
+
+stamp_for() {
+    local lock_hash rust_ver
+    lock_hash="$(sha256sum "$root/Cargo.lock" 2>/dev/null | cut -c1-16)" || return 1
+    rust_ver="$(rustc --version 2>/dev/null || echo unknown)"
+    printf '%s|%s|%s\n' "$lock_hash" "$rust_ver" "${HEAVEN_SDK:-}"
+}
+
+case "$cmd" in
+    seed)
+        [[ ! -L "$target" ]] || exit 0
+        if [[ -e "$target" ]] && [[ -n "$(ls -A "$target" 2>/dev/null)" ]]; then
+            exit 0
+        fi
+        [[ ! -L "$warm" && -d "$warm/debug" && -f "$warm/.heaven-warm-target" && ! -L "$warm/.heaven-warm-target" ]] || exit 0
+        parent="$(dirname "$target")"
+        mkdir -p "$parent" "$(dirname "$warm")"
+        exec 9>>"$warm.lock"
+        flock -s -w 5 9 || exit 0
+        [[ ! -L "$warm" && -d "$warm/debug" && -f "$warm/.heaven-warm-target" && ! -L "$warm/.heaven-warm-target" ]] || exit 0
+        stage="$parent/.target-warm.$$"
+        trap 'rm -rf "$stage"' EXIT
+        if ! cp -a --reflink=always "$warm" "$stage" 2>/dev/null; then
+            exit 0
+        fi
+        rm -f "$stage/.stamp" "$stage/.heaven-warm-target"
+        find "$stage" -maxdepth 3 -name '.cargo*-lock' -delete 2>/dev/null || true
+        if [[ -d "$target" ]] && [[ -z "$(ls -A "$target" 2>/dev/null)" ]]; then
+            rmdir "$target" 2>/dev/null || exit 0
+        fi
+        if mv -T "$stage" "$target" 2>/dev/null; then
+            trap - EXIT
+        fi
+        ;;
+    refresh)
+        [[ ! -L "$target" && -d "$target/debug" ]] || exit 0
+        if [[ -e "$warm" || -L "$warm" ]]; then
+            if [[ -L "$warm" || ! -d "$warm" ]]; then
+                echo "warm-target: refusing to replace non-directory cache path $warm" >&2
+                exit 0
+            fi
+            if [[ -n "$(ls -A "$warm" 2>/dev/null)" && ( -L "$warm/.heaven-warm-target" || ! -f "$warm/.heaven-warm-target" ) ]]; then
+                echo "warm-target: refusing to replace unowned non-empty directory $warm" >&2
+                exit 0
+            fi
+        fi
+        want="$(stamp_for)" || exit 0
+        if [[ -f "$warm/.heaven-warm-target" && -f "$warm/.stamp" && "$(cat "$warm/.stamp" 2>/dev/null)" == "$want" ]]; then
+            exit 0
+        fi
+        warm_parent="$(dirname "$warm")"
+        mkdir -p "$warm_parent" 2>/dev/null || exit 0
+        [[ -w "$warm_parent" ]] || exit 0
+        exec 9>>"$warm.lock"
+        flock -n 9 || exit 0
+        if [[ -e "$warm" || -L "$warm" ]]; then
+            if [[ -L "$warm" || ! -d "$warm" ]]; then
+                echo "warm-target: refusing to replace non-directory cache path $warm" >&2
+                exit 0
+            fi
+            if [[ -n "$(ls -A "$warm" 2>/dev/null)" && ( -L "$warm/.heaven-warm-target" || ! -f "$warm/.heaven-warm-target" ) ]]; then
+                echo "warm-target: refusing to replace unowned non-empty directory $warm" >&2
+                exit 0
+            fi
+        fi
+        if [[ -f "$warm/.heaven-warm-target" && -f "$warm/.stamp" && "$(cat "$warm/.stamp" 2>/dev/null)" == "$want" ]]; then
+            exit 0
+        fi
+        stage="$warm_parent/.warm-target.new.$$"
+        old="$warm_parent/.warm-target.old.$$"
+        trap 'rm -rf "$stage" "$old"' EXIT
+        if ! cp -a --reflink=always "$target" "$stage" 2>/dev/null; then
+            exit 0
+        fi
+        find "$stage" -maxdepth 3 -name '.cargo*-lock' -delete 2>/dev/null || true
+        rm -f "$stage/.heaven-warm-target" "$stage/.stamp"
+        printf 'heaven-warm-target\n' > "$stage/.heaven-warm-target"
+        printf '%s\n' "$want" > "$stage/.stamp"
+        if [[ -e "$warm" ]]; then
+            mv -T "$warm" "$old"
+        fi
+        mv -T "$stage" "$warm"
+        rm -rf "$old"
+        trap - EXIT
+        ;;
+    *)
+        echo "Usage: tools/warm-target seed|refresh [TARGET_DIR]" >&2
+        exit 2
+        ;;
+esac

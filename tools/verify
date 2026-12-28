@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Unified, fast verification for Heaven Engine.
+#
+#   tools/verify          structural checks, clippy, CPU tests, plus GPU tests only when graphics/shaders changed
+#   tools/verify --full   always include GPU tests (heaven-gpu, heaven-render, heaven-bench picture)
+#   tools/verify --cpu    skip GPU tests explicitly
+#   tools/verify --gpu    run GPU tests only
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/heaven-engine/nvidia}"
+export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}"
+mkdir -p "$__GL_SHADER_DISK_CACHE_PATH"
+
+mode="auto"
+for arg in "$@"; do
+    case "$arg" in
+        --full) mode="full" ;;
+        --cpu) mode="cpu" ;;
+        --gpu) mode="gpu" ;;
+        -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
+        *) echo "Unknown option: $arg" >&2; exit 2 ;;
+    esac
+done
+
+target="${CARGO_TARGET_DIR:-$root/target}"
+[[ ! -x "$root/tools/warm-target" ]] || "$root/tools/warm-target" seed "$target" || true
+
+wants_gpu() {
+    [[ -z "${HEAVEN_NO_CARD:-}" ]] || return 1
+    case "$mode" in
+        full|gpu) return 0 ;;
+        cpu) return 1 ;;
+    esac
+    local base changed
+    base="$(git merge-base origin/master HEAD 2>/dev/null || true)"
+    if [[ -z "$base" ]]; then
+        return 0
+    fi
+    changed="$({ git diff --name-only "$base" 2>/dev/null || true; git status --porcelain | awk '{print $2}'; } | sort -u)"
+    if [[ -z "$changed" ]]; then
+        return 0
+    fi
+    grep -qE '^(crates/heaven-(gpu|render)/|crates/heaven-scene/src/library\.rs$|crates/heaven-bench/tests/picture\.rs$|shaders/|Cargo\.(toml|lock)$)' <<< "$changed"
+}
+
+run_gpu=0
+if wants_gpu; then
+    run_gpu=1
+fi
+
+if [[ "$mode" != "gpu" ]]; then
+    python3 tools/check.py --clippy
+    echo "==> CPU unit and integration tests"
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        if [[ "$run_gpu" == "1" ]]; then
+            HEAVEN_NO_CARD=1 cargo nextest run --workspace --no-fail-fast -E 'not (package(heaven-gpu) | package(heaven-render))'
+        else
+            HEAVEN_NO_CARD=1 cargo nextest run --workspace --no-fail-fast -E 'not ((package(heaven-gpu) | package(heaven-render)) & kind(test))'
+        fi
+    else
+        if [[ "$run_gpu" == "1" ]]; then
+            HEAVEN_NO_CARD=1 cargo test --workspace --lib --exclude heaven-gpu --exclude heaven-render
+        else
+            HEAVEN_NO_CARD=1 cargo test --workspace --lib
+        fi
+        HEAVEN_NO_CARD=1 cargo test --workspace --tests --exclude heaven-gpu --exclude heaven-render
+    fi
+fi
+
+if [[ "$run_gpu" == "1" ]]; then
+    echo "==> GPU unit and integration tests (in-process per binary with shared Gpu/Renderer)"
+    # Build once under the unified --workspace feature set so Cargo never recompiles between crates,
+    # then run each GPU test binary in-process (--test-threads=1) so static GPU/Renderer state stays warm.
+    python3 - <<'PY'
+import json, subprocess, sys
+
+build = subprocess.run(
+    ["cargo", "test", "--workspace", "--lib", "--tests", "--no-run", "--message-format=json"],
+    stdout=subprocess.PIPE,
+    text=True,
+    check=True,
+)
+bins = []
+for line in build.stdout.splitlines():
+    if not line.startswith("{"):
+        continue
+    msg = json.loads(line)
+    if msg.get("reason") != "compiler-artifact":
+        continue
+    exe = msg.get("executable")
+    target = msg.get("target", {})
+    kinds = set(target.get("kind", []))
+    if not exe or not msg.get("profile", {}).get("test"):
+        continue
+    pkg = msg.get("package_id", "")
+    name = target.get("name", "")
+    def is_pkg(p):
+        return f"/{p}#" in pkg or f"/{p}@" in pkg or f" {p} " in pkg
+    if is_pkg("heaven-gpu") or is_pkg("heaven-render"):
+        kind_tag = "lib" if "lib" in kinds else "test"
+        bins.append((f"{name} ({kind_tag})", exe))
+    elif is_pkg("heaven-scene") and "lib" in kinds:
+        bins.append(("heaven-scene (lib)", exe))
+    elif is_pkg("heaven-bench") and "test" in kinds and name == "picture":
+        bins.append((f"heaven-bench::{name}", exe))
+
+if not bins:
+    sys.exit("No GPU test binaries found in workspace build output")
+
+for label, exe in sorted(bins):
+    print(f"==> gpu test: {label}", flush=True)
+    res = subprocess.run([exe, "--test-threads=1"])
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+PY
+else
+    echo "==> GPU integration tests skipped (no GPU/render/shader changes; pass --full to force)"
+fi
+
+[[ ! -x "$root/tools/warm-target" ]] || "$root/tools/warm-target" refresh "$target" || true

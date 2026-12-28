@@ -120,13 +120,10 @@ fn matte() -> pack::Material {
 }
 
 /// DLSS keeps one state for the whole program, so only one room is open at a time.
-static TURN: Mutex<()> = Mutex::new(());
+static STUDIO: Mutex<Option<(Gpu, Renderer)>> = Mutex::new(None);
 
 struct Room {
-    gpu: Gpu,
-    renderer: Option<Renderer>,
-    size: [u32; 2],
-    _turn: Option<MutexGuard<'static, ()>>,
+    guard: MutexGuard<'static, Option<(Gpu, Renderer)>>,
 }
 
 impl Room {
@@ -134,15 +131,35 @@ impl Room {
         if std::env::var_os("HEAVEN_NO_CARD").is_some() {
             return None;
         }
-        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut room = Self { gpu: Gpu::new(None).unwrap(), renderer: None, size, _turn: Some(turn) };
-        room.open(settle);
-        Some(room)
+        let mut guard = STUDIO.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_mut() {
+            Some((gpu, renderer)) => {
+                if renderer.size() != size {
+                    renderer.resize(gpu, size).unwrap();
+                }
+                renderer.reset(gpu, settle).unwrap();
+            }
+            None => {
+                let mut gpu = Gpu::new(None).unwrap();
+                let shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
+                let renderer = Renderer::new(&mut gpu, &shaders, size, settle).unwrap();
+                *guard = Some((gpu, renderer));
+            }
+        }
+        Some(Self { guard })
     }
 
-    fn open(&mut self, settle: Settle) {
-        let shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
-        self.renderer = Some(Renderer::new(&mut self.gpu, &shaders, self.size, settle).unwrap());
+    fn parts(&mut self) -> (&mut Gpu, &mut Renderer) {
+        let (gpu, renderer) = self.guard.as_mut().unwrap();
+        (gpu, renderer)
+    }
+
+    fn renderer(&self) -> &Renderer {
+        &self.guard.as_ref().unwrap().1
+    }
+
+    fn renderer_mut(&mut self) -> &mut Renderer {
+        &mut self.guard.as_mut().unwrap().1
     }
 
     /// A wide upright mirror half a metre behind the middle, that looks towards minus Y.
@@ -155,39 +172,31 @@ impl Room {
             .put("indices", "u32", &[0u32, 1, 2, 0, 2, 3]);
         let part = pack::MeshPart { slot: "all".into(), first: 0, count: 6, casts_shadow: true, ..Default::default() };
         let about = pack::Mesh { stamp: String::new(), parts: vec![part], min: points[0].into(), max: points[2].into(), influences: 0, bones: vec![] };
-        let renderer = self.renderer.as_mut().unwrap();
+        let (gpu, renderer) = self.parts();
         let paint = renderer.material(paint("plain", &[("color", &[0.95; 3]), ("rough", &[0.03]), ("metal", &[1.0])]));
-        let shape = renderer.shape(&mut self.gpu, "mirror", &out.memory("mesh", &about).unwrap(), vec![paint]).unwrap();
+        let shape = renderer.shape(gpu, "mirror", &out.memory("mesh", &about).unwrap(), vec![paint]).unwrap();
         Thing { id, shape, place: Affine3A::IDENTITY, materials: vec![], bend: None, seen: true, shadow: false, person: false }
     }
 
     fn land(&mut self, land: Land, blocks: bool, material: pack::Material, id: u64) -> Thing {
-        let renderer = self.renderer.as_mut().unwrap();
-        let paint = renderer.material(material);
         let blobs = ground(land, blocks);
-        let shape = if blocks { renderer.blocks(blobs, vec![paint]).unwrap() } else { renderer.shape(&mut self.gpu, "ground", &blobs, vec![paint]).unwrap() };
+        let (gpu, renderer) = self.parts();
+        let paint = renderer.material(material);
+        let shape = if blocks { renderer.blocks(blobs, vec![paint]).unwrap() } else { renderer.shape(gpu, "ground", &blobs, vec![paint]).unwrap() };
         Thing { id, shape, place: Affine3A::IDENTITY, materials: vec![], bend: None, seen: true, shadow: true, person: false }
     }
 
     fn stand(&mut self, blobs: &Blobs, material: pack::Material, id: u64) -> Thing {
-        let renderer = self.renderer.as_mut().unwrap();
+        let (gpu, renderer) = self.parts();
         let paint = renderer.material(material);
-        let shape = renderer.shape(&mut self.gpu, "ground", blobs, vec![paint]).unwrap();
+        let shape = renderer.shape(gpu, "ground", blobs, vec![paint]).unwrap();
         Thing { id, shape, place: Affine3A::IDENTITY, materials: vec![], bend: None, seen: true, shadow: true, person: false }
     }
 
     fn draw(&mut self, frame: &Frame) -> Vec<Vec3> {
-        let renderer = self.renderer.as_mut().unwrap();
-        renderer.draw(&mut self.gpu, frame).unwrap();
-        renderer.read_light(&mut self.gpu).unwrap().into_iter().map(|it| Vec4::from(it).truncate()).collect()
-    }
-}
-
-impl Drop for Room {
-    fn drop(&mut self) {
-        if let Some(renderer) = self.renderer.take() {
-            renderer.close(&self.gpu);
-        }
+        let (gpu, renderer) = self.parts();
+        renderer.draw(gpu, frame).unwrap();
+        renderer.read_light(gpu).unwrap().into_iter().map(|it| Vec4::from(it).truncate()).collect()
     }
 }
 
@@ -315,14 +324,12 @@ fn a_bed_that_nothing_touched_changes_no_picture() {
     if std::env::var_os("HEAVEN_NO_CARD").is_some() {
         return;
     }
-    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     for (blocks, many) in [(false, 12), (true, 240), (false, 1000)] {
         // Something will press on it, but not yet.
         let mut bed = bed("powder_snow", 0.004, &[stamp(5.0)]);
-        // Each in a renderer of its own, because the noise goes on with every picture.
+        // Each starts from a freshly reset renderer, because the noise goes on with every picture.
         let take = |soft: &[Soft]| {
-            let mut room = Room { gpu: Gpu::new(None).unwrap(), renderer: None, size: SIZE, _turn: None };
-            room.open(Settle::Patience(4));
+            let mut room = Room::new(Settle::Patience(4), SIZE).unwrap();
             let floor = room.land(Land { half: 2.0, many, high: gentle }, blocks, covered_with("powder_snow"), 1);
             room.draw(&scene(Vec3::new(0.3, -0.6, 0.4), Vec3::ZERO, &[&floor], soft))
         };
@@ -346,10 +353,10 @@ fn nobody_can_see_where_a_patch_ends() {
             for (view, eye) in [("close", Vec3::new(0.2, -0.5, 0.45)), ("grazing", Vec3::new(0.35, -0.55, 0.09))] {
                 // Light straight from the lamp has hardly any noise, so there it may be strict. Then all of the light.
                 for (straight, least) in [(true, 0.0015), (false, 0.008)] {
-                    room.renderer.as_mut().unwrap().straight = straight;
+                    room.renderer_mut().straight = straight;
                     let mut frame = scene(on(eye.x, eye.y) + Vec3::Z * eye.z, on(0.128, 0.0), &[&floor], &soft);
                     let new = room.draw(&frame);
-                    assert_eq!(room.renderer.as_ref().unwrap().pressed().tiles, 1);
+                    assert_eq!(room.renderer().pressed().tiles, 1);
                     frame.soft.clear();
                     let old = room.draw(&frame);
                     let line = |light: &[Vec3], y: f32| {
@@ -384,7 +391,7 @@ fn no_light_comes_through_between_patches() {
                 frame.lamps.clear();
                 frame.sky = Vec3::splat(1000.0);
                 let light = room.draw(&frame);
-                let told = room.renderer.as_ref().unwrap().pressed();
+                let told = room.renderer().pressed();
                 // Wherever the ground hid the sky before anybody walked on it, it still does.
                 frame.soft.clear();
                 let bare = room.draw(&frame);
@@ -415,7 +422,7 @@ fn a_low_lamp_leaves_the_bottom_of_a_print_dark_and_a_mirror_shows_it() {
         assert!(deep > 0.08, "{deep}");
         let mut frame = scene(Vec3::new(0.0, -0.35, 0.9), Vec3::ZERO, &[&floor], &soft);
         frame.sky = Vec3::ZERO;
-        room.renderer.as_mut().unwrap().straight = true;
+        room.renderer_mut().straight = true;
         let light = room.draw(&frame);
         let camera = frame.camera;
         let bottom = there(&light, &camera, SIZE, (-4..5).map(|it| Vec3::new(0.0, it as f32 * 0.01, -deep)));
@@ -425,7 +432,7 @@ fn a_low_lamp_leaves_the_bottom_of_a_print_dark_and_a_mirror_shows_it() {
         frame.soft.clear();
         let bare = there(&room.draw(&frame), &camera, SIZE, (-4..5).map(|it| Vec3::new(0.0, it as f32 * 0.01, 0.0)));
         assert!((bare / beside - 1.0).abs() < 0.03, "{bare} without a print and {beside}");
-        room.renderer.as_mut().unwrap().straight = false;
+        room.renderer_mut().straight = false;
 
         // Somebody looks into an upright mirror behind it, and sees the ground only in there.
         let glass = room.mirror(2);
@@ -446,11 +453,9 @@ fn going_back_in_time_gives_the_same_picture_again() {
     if std::env::var_os("HEAVEN_NO_CARD").is_some() {
         return;
     }
-    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     for blocks in [false, true] {
         let after = |seconds: [f32; 3]| {
-            let mut room = Room { gpu: Gpu::new(None).unwrap(), renderer: None, size: SIZE, _turn: None };
-            room.open(Settle::Patience(4));
+            let mut room = Room::new(Settle::Patience(4), SIZE).unwrap();
             let floor = room.land(Land { half: 6.0, many: 240, high: rolling }, blocks, covered_with("powder_snow"), 1);
             let mut bed = bed("powder_snow", 0.004, &walked(60));
             let up = rolling(Vec2::new(-1.8, -1.5));
@@ -473,7 +478,7 @@ fn only_what_changed_goes_to_the_card() {
     let mut bed = bed("dry_sand", 0.004, &walked(40));
     let mut draw = |soft: Vec<Soft>, cut: bool| {
         room.draw(&Frame { cut, ..scene(Vec3::new(-2.0, -3.0, 1.6), Vec3::new(-2.0, -1.0, 0.0), &[&floor], &soft) });
-        room.renderer.as_ref().unwrap().pressed()
+        room.renderer().pressed()
     };
     draw(lies(&mut bed, 100.0, 1), true);
     // The same squares in another list are still the same.
@@ -498,18 +503,16 @@ fn what_lies_still_gets_small_and_stays_the_same() {
     if std::env::var_os("HEAVEN_NO_CARD").is_some() {
         return;
     }
-    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let step = Contact { from: 100.0, at: Vec3::new(-1.9, -1.4, 0.0), ..stamp(0.0) };
     let mut bed = bed("dry_sand", 0.004, &walked(40).into_iter().chain([step]).collect::<Vec<_>>());
     let [still, pressed] = [50.0, 101.0].map(|second| lies(&mut bed, second, 1));
     // The same number of pictures in both, because the noise goes on with every one.
     let run = |list: &[&Vec<Soft>]| {
-        let mut room = Room { gpu: Gpu::new(None).unwrap(), renderer: None, size: SIZE, _turn: None };
-        room.open(Settle::Patience(1));
+        let mut room = Room::new(Settle::Patience(1), SIZE).unwrap();
         let floor = room.land(LANDS[2].1, true, matte(), 1);
         let all = list.iter().map(|soft| {
             let light = room.draw(&scene(Vec3::new(-2.0, -3.0, 1.6), Vec3::new(-2.0, -1.0, 0.0), &[&floor], soft));
-            (light, room.renderer.as_ref().unwrap().pressed().bytes)
+            (light, room.renderer().pressed().bytes)
         });
         all.collect::<Vec<_>>()
     };
@@ -538,7 +541,10 @@ fn what_is_pressed_moves_in_the_picture_and_the_ground_around_it_does_not() {
         let mut motion = |second: f32, cut: bool| {
             (frame.soft, frame.cut, frame.seconds) = (lies(&mut bed, second, 1), cut, second);
             room.draw(&frame);
-            let (motion, size) = room.renderer.as_ref().unwrap().read_motion(&mut room.gpu).unwrap();
+            let (motion, size) = {
+                let (gpu, renderer) = room.parts();
+                renderer.read_motion(gpu).unwrap()
+            };
             let read = |at: Vec3| {
                 let at = pixel(&frame.camera, size, at);
                 Vec2::from(motion[at.y as usize * size[0] as usize + at.x as usize])
@@ -567,7 +573,7 @@ fn differ(a: &[Vec3], b: &[Vec3]) -> f32 {
 fn more_than_eight_beds_each_lie_on_their_own_ground() {
     let Some(mut room) = Room::new(Settle::Patience(32), SIZE) else { return };
     // Light straight from the lamp has hardly any noise.
-    room.renderer.as_mut().unwrap().straight = true;
+    room.renderer_mut().straight = true;
     let slope = room.land(LANDS[1].1, false, matte(), 1);
     // It throws no shadow, or nobody would see what is wrong below it.
     let plate = Thing { shadow: false, ..room.land(Land { half: 0.3, many: 1, high: |_| 0.3 }, false, matte(), 2) };
@@ -588,7 +594,7 @@ fn more_than_eight_beds_each_lie_on_their_own_ground() {
 fn a_roof_over_fine_ground_stays_as_it_is() {
     let Some(mut room) = Room::new(Settle::Patience(32), SIZE) else { return };
     // Light straight from the lamp has hardly any noise.
-    room.renderer.as_mut().unwrap().straight = true;
+    room.renderer_mut().straight = true;
     let house = room.stand(&sheets(Land { half: 0.5, many: 200, high: flat }, &[(0.0, true), (0.3, true)]), covered_with("powder_snow"), 1);
     let mut soft = lies(&mut bed("powder_snow", 0.004, &shoe(Vec2::ZERO, 0.0, 0.0)), 2.0, 1);
     soft[0].below = 0.15;
@@ -604,7 +610,7 @@ fn a_roof_over_fine_ground_stays_as_it_is() {
 fn the_underside_of_a_cushion_is_not_trodden() {
     let Some(mut room) = Room::new(Settle::Patience(32), SIZE) else { return };
     // Light straight from the lamp has hardly any noise.
-    room.renderer.as_mut().unwrap().straight = true;
+    room.renderer_mut().straight = true;
     let cushion = room.stand(&sheets(Land { half: 0.5, many: 200, high: flat }, &[(0.0, true), (-0.2, false)]), covered_with("powder_snow"), 1);
     let soft = lies(&mut bed("powder_snow", 0.004, &shoe(Vec2::ZERO, 0.0, 0.0)), 2.0, 1);
     let mut frame = scene(Vec3::new(0.0, -0.3, -0.8), Vec3::Z * -0.2, &[&cushion], &soft);
@@ -624,7 +630,7 @@ fn how_large_a_shape_stands_decides_who_needs_a_patch() {
         let place = Affine3A::from_scale(Vec3::splat(scale));
         let floor = Thing { place, ..room.land(Land { half, many, high: flat }, false, matte(), 1) };
         room.draw(&scene(Vec3::new(0.0, -0.5, 0.5), Vec3::ZERO, &[&floor], &soft));
-        let tiles = room.renderer.as_ref().unwrap().pressed().tiles;
+        let tiles = room.renderer().pressed().tiles;
         assert_eq!(tiles > 0, patched, "{half} metres, {scale} times as large: {tiles} tiles");
     }
 }
@@ -633,7 +639,7 @@ fn how_large_a_shape_stands_decides_who_needs_a_patch() {
 fn a_tangent_that_says_nothing_does_no_harm() {
     let Some(mut room) = Room::new(Settle::Patience(32), SIZE) else { return };
     // Light straight from the lamp has hardly any noise.
-    room.renderer.as_mut().unwrap().straight = true;
+    room.renderer_mut().straight = true;
     let soft = lies(&mut bed("powder_snow", 0.004, &shoe(Vec2::ZERO, 0.3, 0.0)), 2.0, 1);
     for many in [8, 250] {
         let good = ground(Land { half: 0.5, many, high: flat }, false);
@@ -662,7 +668,7 @@ fn ground_that_nobody_touched_needs_no_points_of_its_own() {
     let mut bed = bed("powder_snow", 0.004, &[stamp(5.0)]);
     let mut bodies = |second: f32| {
         room.draw(&scene(Vec3::new(0.0, -0.5, 0.5), Vec3::ZERO, &[&floor], &lies(&mut bed, second, 1)));
-        room.renderer.as_ref().unwrap().memory_state().4
+        room.renderer().memory_state().4
     };
     assert_eq!(bodies(1.0), 0);
     assert_eq!(bodies(6.0), 1);
@@ -673,14 +679,14 @@ fn ground_that_nobody_touched_needs_no_points_of_its_own() {
 fn a_fine_shape_and_a_patch_give_the_same_print() {
     let Some(mut room) = Room::new(Settle::Patience(64), SIZE) else { return };
     // Light straight from the lamp has hardly any noise.
-    room.renderer.as_mut().unwrap().straight = true;
+    room.renderer_mut().straight = true;
     for (name, paint) in [("dry_sand", matte()), ("powder_snow", covered_with("powder_snow")), ("mud", covered_with("mud"))] {
         let mut bed = bed(name, 0.004, &shoe(Vec2::ZERO, 0.3, 0.0));
         let soft = lies(&mut bed, 2.0, 1);
         let [patch, fine] = [8, 500].map(|many| {
             let floor = room.land(Land { half: 1.0, many, high: flat }, false, paint.clone(), 1);
             let light = room.draw(&scene(Vec3::new(0.1, -0.5, 0.5), Vec3::ZERO, &[&floor], &soft));
-            assert_eq!(room.renderer.as_ref().unwrap().pressed().tiles == 0, many == 500);
+            assert_eq!(room.renderer().pressed().tiles == 0, many == 500);
             light
         });
         // The walls by themselves, where the ground broke and crumbs lie in its looks.
@@ -729,9 +735,11 @@ fn a_bed_may_stand_somewhere_else_and_turned() {
 fn clods_lie_on_the_ground_with_a_shadow_and_dust_hangs_over_it() {
     let Some(mut room) = Room::new(Settle::Patience(32), SIZE) else { return };
     let floor = room.land(LANDS[0].1, false, matte(), 1);
-    let renderer = room.renderer.as_mut().unwrap();
-    let dark = renderer.material(paint("plain", &[("color", &[0.02; 3]), ("rough", &[1.0]), ("specular", &[0.0])]));
-    let crumb = renderer.shape(&mut room.gpu, "clod", &clod().unwrap(), vec![dark]).unwrap();
+    let crumb = {
+        let (gpu, renderer) = room.parts();
+        let dark = renderer.material(paint("plain", &[("color", &[0.02; 3]), ("rough", &[1.0]), ("specular", &[0.0])]));
+        renderer.shape(gpu, "clod", &clod().unwrap(), vec![dark]).unwrap()
+    };
     let mut frame = scene(Vec3::new(0.0, -0.7, 0.7), Vec3::ZERO, &[&floor], &[]);
     let bare = room.draw(&frame);
     // Two rows of them, so that whoever draws many at once has to put each in its own place.

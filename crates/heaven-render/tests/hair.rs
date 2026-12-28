@@ -15,7 +15,26 @@ use heaven_gpu::Gpu;
 use heaven_render::{Camera, Frame, GuidePoint, Hair, HairLook, Lamp, LampKind, Quality, Renderer, Settle, Thing};
 
 /// DLSS keeps one state for the whole program, so only one studio is open at a time.
-static TURN: Mutex<()> = Mutex::new(());
+static STUDIO: Mutex<Option<(Gpu, Renderer)>> = Mutex::new(None);
+
+fn with_studio<R>(settle: Settle, f: impl FnOnce(&mut Gpu, &mut Renderer) -> R) -> Option<R> {
+    if std::env::var_os("HEAVEN_NO_CARD").is_some() {
+        return None;
+    }
+    let mut guard = STUDIO.lock().unwrap_or_else(PoisonError::into_inner);
+    match guard.as_mut() {
+        Some((gpu, renderer)) => renderer.reset(gpu, settle).unwrap(),
+        None => {
+            let mut gpu = Gpu::new(None).unwrap();
+            let renderer = Renderer::new(&mut gpu, &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders"), SIZE, settle).unwrap();
+            *guard = Some((gpu, renderer));
+        }
+    }
+    let (gpu, renderer) = guard.as_mut().unwrap();
+    let out = f(gpu, renderer);
+    gpu.mistake().unwrap();
+    Some(out)
+}
 
 const SIZE: [u32; 2] = [256, 144];
 
@@ -53,48 +72,41 @@ fn curtain() -> pack::Hair {
 
 /// Pictures of the curtain, one for each list of guides, as brightness from 0 to 1.
 fn pictures(settle: Settle, place: Affine3A, melanin: f32, all: &[Vec<GuidePoint>]) -> Option<Vec<Vec<f32>>> {
-    if std::env::var_os("HEAVEN_NO_CARD").is_some() {
-        return None;
-    }
-    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut gpu = Gpu::new(None).unwrap();
-    let mut renderer = Renderer::new(&mut gpu, &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders"), SIZE, settle).unwrap();
-    let material =
-        renderer.material(pack::Material { kind: "strand".into(), values: BTreeMap::from([("melanin".into(), vec![melanin])]), ..Default::default() });
-    let shape = renderer.hair(&mut gpu, "curtain", &curtain()).unwrap();
-    let at = place.transform_point3(Vec3::ZERO);
-    let mut frame = Frame {
-        camera: Camera::looking(at + Vec3::new(0.0, -0.6, 0.0), at, 0.5),
-        lamps: vec![Lamp {
-            kind: LampKind::Sphere,
-            at: at + Vec3::new(0.3, -1.0, 0.5),
-            ahead: Vec3::NEG_Z,
-            power: Vec3::splat(4.0),
-            radius: 0.05,
-            reach: 100.0,
-            shadow: true,
-            people_only: false,
-            mirrored: 1.0,
-            housing: 0.0,
-        }],
-        ..Default::default()
-    };
-    let out = all
-        .iter()
-        .map(|guides| {
-            let look = HairLook { material, width: 0.0001, root: 1.0, tip: 1.0 };
-            frame.hair = vec![Hair { id: 1, shape, place, looks: vec![look], guides: guides.clone(), skin: None, head: 1, seen: true, shadow: true }];
-            frame.cut = true;
-            renderer.draw(&mut gpu, &frame).unwrap();
-            frame.cut = false;
-            if matches!(settle, Settle::Network(_)) {
-                (0..8).for_each(|_| drop(renderer.draw(&mut gpu, &frame).unwrap()));
-            }
-            renderer.read_light(&mut gpu).unwrap().iter().map(|it| (it[0] + it[1] + it[2]) / 3.0).collect()
-        })
-        .collect();
-    renderer.close(&gpu);
-    Some(out)
+    with_studio(settle, |gpu, renderer| {
+        let material =
+            renderer.material(pack::Material { kind: "strand".into(), values: BTreeMap::from([("melanin".into(), vec![melanin])]), ..Default::default() });
+        let shape = renderer.hair(gpu, "curtain", &curtain()).unwrap();
+        let at = place.transform_point3(Vec3::ZERO);
+        let mut frame = Frame {
+            camera: Camera::looking(at + Vec3::new(0.0, -0.6, 0.0), at, 0.5),
+            lamps: vec![Lamp {
+                kind: LampKind::Sphere,
+                at: at + Vec3::new(0.3, -1.0, 0.5),
+                ahead: Vec3::NEG_Z,
+                power: Vec3::splat(4.0),
+                radius: 0.05,
+                reach: 100.0,
+                shadow: true,
+                people_only: false,
+                mirrored: 1.0,
+                housing: 0.0,
+            }],
+            ..Default::default()
+        };
+        all.iter()
+            .map(|guides| {
+                let look = HairLook { material, width: 0.0001, root: 1.0, tip: 1.0 };
+                frame.hair = vec![Hair { id: 1, shape, place, looks: vec![look], guides: guides.clone(), skin: None, head: 1, seen: true, shadow: true }];
+                frame.cut = true;
+                renderer.draw(gpu, &frame).unwrap();
+                frame.cut = false;
+                if matches!(settle, Settle::Network(_)) {
+                    (0..8).for_each(|_| drop(renderer.draw(gpu, &frame).unwrap()));
+                }
+                renderer.read_light(gpu).unwrap().iter().map(|it| (it[0] + it[1] + it[2]) / 3.0).collect()
+            })
+            .collect()
+    })
 }
 
 /// The guides where a stiff head carries them, and then moved.
@@ -144,90 +156,88 @@ fn light_hair_gives_back_more_than_black_hair() {
 /// A face and its hair once came out of two exports while somebody swapped the files, and the card never finished the picture.
 #[test]
 fn hair_of_another_face_hangs_from_the_head_and_stops_nobody() {
-    if std::env::var_os("HEAVEN_NO_CARD").is_some() {
-        return;
-    }
-    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut gpu = Gpu::new(None).unwrap();
-    let mut renderer = Renderer::new(&mut gpu, &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders"), SIZE, Settle::Patience(4)).unwrap();
-    let material = renderer.material(pack::Material { kind: "strand".into(), values: BTreeMap::from([("melanin".into(), vec![0.3])]), ..Default::default() });
-    // A face of one triangle.
-    let mut out = Writer::default();
-    let points = [Vec3::new(-0.1, 0.02, 0.0), Vec3::new(0.1, 0.02, 0.0), Vec3::new(0.0, 0.02, 0.1)];
-    out.put("points", "f32x3", &points).put("frames", "u32x2", &[pack::frame(Vec3::NEG_Y, Vec3::X.extend(1.0)); 3]).put("uv", "f32x2", &[[0.0f32; 2]; 3]).put(
-        "indices",
-        "u32",
-        &[0u32, 1, 2],
-    );
-    let path = std::env::temp_dir().join(format!("heaven-face-{}", std::process::id()));
-    let part = pack::MeshPart { slot: "all".into(), first: 0, count: 3, casts_shadow: true, ..Default::default() };
-    out.save(
-        &path,
-        "mesh",
-        &pack::Mesh { stamp: String::new(), parts: vec![part], min: points[0].into(), max: points[2].into(), influences: 0, bones: vec![] },
-    )
-    .unwrap();
-    let face = renderer.shape(&mut gpu, "face", &Blobs::open(&path).unwrap(), vec![material]).unwrap();
-    std::fs::remove_file(path).unwrap();
-    let look = || HairLook { material, width: 0.0001, root: 1.0, tip: 1.0 };
-    let hairs: Vec<_> = [0, 1, 40_000_000]
-        .map(|triangle| {
-            let mut hair = curtain();
-            hair.strands.iter_mut().for_each(|it| it.triangle = triangle);
-            renderer.hair(&mut gpu, "hair", &hair).unwrap()
-        })
-        .to_vec();
-    let mut frame = Frame {
-        camera: Camera::looking(Vec3::new(0.0, -0.6, 0.0), Vec3::ZERO, 0.5),
-        lamps: vec![Lamp {
-            kind: LampKind::Sphere,
-            at: Vec3::new(0.3, -1.0, 0.5),
-            ahead: Vec3::NEG_Z,
-            power: Vec3::splat(4.0),
-            radius: 0.05,
-            reach: 100.0,
-            shadow: true,
-            people_only: false,
-            mirrored: 1.0,
-            housing: 0.0,
-        }],
-        ..Default::default()
-    };
-    frame.things = vec![Thing { id: 7, shape: face, place: Affine3A::IDENTITY, materials: vec![], bend: None, seen: false, shadow: false, person: true }];
-    for shape in hairs {
-        frame.hair =
-            vec![Hair { id: 1, shape, place: Affine3A::IDENTITY, looks: vec![look()], guides: vec![], skin: Some(7), head: 1, seen: true, shadow: true }];
-        frame.cut = true;
-        for _ in 0..4 {
-            renderer.draw(&mut gpu, &frame).unwrap();
-        }
-        let light = renderer.read_light(&mut gpu).unwrap();
-        assert!(light.iter().all(|it| it.iter().all(|it| it.is_finite())) && light.iter().map(|it| it[0]).sum::<f32>() > 1.0, "there is hair in the picture");
-    }
-    // What is let go gives its number to the next one.
-    renderer.let_go(face);
-    let mut again = Writer::default();
-    again
-        .put("points", "f32x3", &points)
-        .put("frames", "u32x2", &[pack::frame(Vec3::NEG_Y, Vec3::X.extend(1.0)); 3])
-        .put("uv", "f32x2", &[[0.0f32; 2]; 3])
-        .put("indices", "u32", &[0u32, 1, 2]);
-    let path = std::env::temp_dir().join(format!("heaven-face-again-{}", std::process::id()));
-    again
-        .save(
+    with_studio(Settle::Patience(4), |gpu, renderer| {
+        let material =
+            renderer.material(pack::Material { kind: "strand".into(), values: BTreeMap::from([("melanin".into(), vec![0.3])]), ..Default::default() });
+        // A face of one triangle.
+        let mut out = Writer::default();
+        let points = [Vec3::new(-0.1, 0.02, 0.0), Vec3::new(0.1, 0.02, 0.0), Vec3::new(0.0, 0.02, 0.1)];
+        out.put("points", "f32x3", &points)
+            .put("frames", "u32x2", &[pack::frame(Vec3::NEG_Y, Vec3::X.extend(1.0)); 3])
+            .put("uv", "f32x2", &[[0.0f32; 2]; 3])
+            .put("indices", "u32", &[0u32, 1, 2]);
+        let path = std::env::temp_dir().join(format!("heaven-face-{}", std::process::id()));
+        let part = pack::MeshPart { slot: "all".into(), first: 0, count: 3, casts_shadow: true, ..Default::default() };
+        out.save(
             &path,
             "mesh",
-            &pack::Mesh {
-                stamp: String::new(),
-                parts: vec![pack::MeshPart { slot: "all".into(), first: 0, count: 3, ..Default::default() }],
-                min: points[0].into(),
-                max: points[2].into(),
-                influences: 0,
-                bones: vec![],
-            },
+            &pack::Mesh { stamp: String::new(), parts: vec![part], min: points[0].into(), max: points[2].into(), influences: 0, bones: vec![] },
         )
         .unwrap();
-    assert_eq!(renderer.shape(&mut gpu, "another", &Blobs::open(&path).unwrap(), vec![material]).unwrap(), face);
-    std::fs::remove_file(path).unwrap();
-    renderer.close(&gpu);
+        let face = renderer.shape(gpu, "face", &Blobs::open(&path).unwrap(), vec![material]).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let look = || HairLook { material, width: 0.0001, root: 1.0, tip: 1.0 };
+        let hairs: Vec<_> = [0, 1, 40_000_000]
+            .map(|triangle| {
+                let mut hair = curtain();
+                hair.strands.iter_mut().for_each(|it| it.triangle = triangle);
+                renderer.hair(gpu, "hair", &hair).unwrap()
+            })
+            .to_vec();
+        let mut frame = Frame {
+            camera: Camera::looking(Vec3::new(0.0, -0.6, 0.0), Vec3::ZERO, 0.5),
+            lamps: vec![Lamp {
+                kind: LampKind::Sphere,
+                at: Vec3::new(0.3, -1.0, 0.5),
+                ahead: Vec3::NEG_Z,
+                power: Vec3::splat(4.0),
+                radius: 0.05,
+                reach: 100.0,
+                shadow: true,
+                people_only: false,
+                mirrored: 1.0,
+                housing: 0.0,
+            }],
+            ..Default::default()
+        };
+        frame.things = vec![Thing { id: 7, shape: face, place: Affine3A::IDENTITY, materials: vec![], bend: None, seen: false, shadow: false, person: true }];
+        for shape in hairs {
+            frame.hair =
+                vec![Hair { id: 1, shape, place: Affine3A::IDENTITY, looks: vec![look()], guides: vec![], skin: Some(7), head: 1, seen: true, shadow: true }];
+            frame.cut = true;
+            for _ in 0..4 {
+                renderer.draw(gpu, &frame).unwrap();
+            }
+            let light = renderer.read_light(gpu).unwrap();
+            assert!(
+                light.iter().all(|it| it.iter().all(|it| it.is_finite())) && light.iter().map(|it| it[0]).sum::<f32>() > 1.0,
+                "there is hair in the picture"
+            );
+        }
+        // What is let go gives its number to the next one.
+        renderer.let_go(face);
+        let mut again = Writer::default();
+        again
+            .put("points", "f32x3", &points)
+            .put("frames", "u32x2", &[pack::frame(Vec3::NEG_Y, Vec3::X.extend(1.0)); 3])
+            .put("uv", "f32x2", &[[0.0f32; 2]; 3])
+            .put("indices", "u32", &[0u32, 1, 2]);
+        let path = std::env::temp_dir().join(format!("heaven-face-again-{}", std::process::id()));
+        again
+            .save(
+                &path,
+                "mesh",
+                &pack::Mesh {
+                    stamp: String::new(),
+                    parts: vec![pack::MeshPart { slot: "all".into(), first: 0, count: 3, ..Default::default() }],
+                    min: points[0].into(),
+                    max: points[2].into(),
+                    influences: 0,
+                    bones: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(renderer.shape(gpu, "another", &Blobs::open(&path).unwrap(), vec![material]).unwrap(), face);
+        std::fs::remove_file(path).unwrap();
+    });
 }
