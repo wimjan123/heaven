@@ -32,6 +32,7 @@ use crate::{
     prints::{Brought, Gives, Prints},
     shelter::Shelter,
     snow::{Snow, shape},
+    tracks::Tracks,
 };
 
 /// How wide a player who walks sees, in radians.
@@ -199,6 +200,12 @@ pub struct Stage {
     pub whole: bool,
     /// Where the picture is seen from, when that is on its way between the staged camera and his own eyes. Whoever it comes from behind has a head.
     pub lens: Option<Vec3>,
+    /// What somebody who plays left in the ground of a place, lent for a picture. It is only there in that place.
+    pub tracks: Option<Tracks>,
+    /// The eyes that he sees this picture with, when they are his own.
+    pub eyes: Option<Vec3>,
+    /// He walks by himself in this scene, so where the staging would have had him walk there are no prints.
+    pub walks: bool,
     /// How those are built, in the order of the cast, as soon as something carries them.
     built: Vec<Option<Built>>,
     people: Cast,
@@ -246,6 +253,9 @@ impl Stage {
         self.carry = None;
         self.whole = false;
         self.lens = None;
+        self.tracks = None;
+        self.eyes = None;
+        self.walks = false;
     }
 
     /// `root` is the checkout: BuildData beside Saved/Scenes with the plan.
@@ -419,6 +429,9 @@ impl Stage {
             carry: None,
             whole: false,
             lens: None,
+            tracks: None,
+            eyes: None,
+            walks: false,
             built: Vec::new(),
             people,
             lit: Mood::default(),
@@ -592,10 +605,14 @@ impl Stage {
             frame.camera = Camera::looking(mark.at, near.map_or(mark.at + mark.turn * Vec3::X, |it| it.0), PLAYER);
         }
         frame.soft.clear();
+        let eye = self.eyes.unwrap_or(frame.camera.eye);
+        // Nobody waits for a picture that begins anew, or in which nothing goes on.
+        let all = frame.cut || self.passed.is_none_or(|it| it == 0.0);
+        let own = self.tracks.as_mut().filter(|it| it.place == self.was).map(|it| it.lay(eye, all)).unwrap_or_default();
         if let Some(prints) = self.prints.iter_mut().find(|it| it.place == self.was) {
             let mut way = way;
             way.extend(self.plan.beat_at(second).filter(|it| !way.contains(it)));
-            frame.soft.extend(prints.lay(&way, self.plan.behind(second), second, frame.camera.eye));
+            frame.soft.extend(prints.lay(&way, self.plan.behind(second), second, eye, &own, self.walks));
         }
         // A thing of the scene has a number of its own, and one that belongs to the place has that of the place where everybody is now.
         let (props, next) = (&self.props, next.map(|it| &self.next[it]));
@@ -736,7 +753,9 @@ impl Stage {
         for (mesh, place) in parts.filter(|it| snow.is_runner(it.0)) {
             let (scale, turn, at) = place.to_scale_rotation_translation();
             let was = heaven_anim::Place { at, turn, scale };
-            if let Some(lies) = snow.lay(mesh, was) {
+            if let Some(mut lies) = snow.lay(mesh, was) {
+                // Into the snow that fell since, as its track goes.
+                lies.at.z -= self.tracks.as_ref().filter(|it| it.place == snow.place).map_or(0.0, |it| it.deeper(&snow.ground.solids, lies.at));
                 *place = lies.matrix();
                 lain.push((was, lies));
             }

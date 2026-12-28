@@ -28,6 +28,7 @@ mod snow;
 pub mod solid;
 mod stage;
 mod surface;
+pub mod tracks;
 mod weather;
 
 pub use atlas::{Atlas, Lies};

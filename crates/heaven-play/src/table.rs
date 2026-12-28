@@ -352,7 +352,12 @@ impl Table {
         let directed = game.is_directed(&stage.plan);
         // The one we look through walks himself, so his staged body is not there beside him.
         stage.alone = !directed;
-        stage.doors = game.roam.as_ref().map(|it| it.moved()).unwrap_or_default();
+        let place = stage.plan.place_at(second);
+        stage.doors = game.moved(place);
+        // What he left in the ground is drawn together with what the staging leaves there, and comes back after the picture.
+        game.traces.goes_to(&self.host.root.join("BuildData"), place);
+        stage.tracks = game.traces.tracks.take();
+        stage.walks = game.play.scene.free && game.roam.is_some();
         let before = self.frame.camera;
         self.frame.cut = cut;
         stage.moves = if directed { Vec::new() } else { game.ride.as_ref().map(|it| it.others()).unwrap_or_default() };
@@ -381,7 +386,9 @@ impl Table {
             let staged = stage.plan.beat_at(second).and_then(|it| game.staging.hands.get(&stage.plan.beats()[it].id).copied()).filter(|_| !lifts);
             (lifts || staged.is_some()).then(|| Carry { feet, eyes: camera.eye, looks: camera.turn * round, hands, staged })
         });
+        stage.eyes = own.as_ref().map(|it| it.0.eye);
         stage.frame(second, &mut self.frame);
+        game.traces.tracks = stage.tracks.take();
         self.around = stage.around();
         let (camera, changed) = own.unwrap_or_else(|| game.view(&stage.plan, self.frame.camera, &self.around, passed));
         let camera = if stage.mounts.is_empty() { camera } else { self.sits.sees(camera) };
@@ -431,6 +438,9 @@ impl Table {
         }
         self.frame.words.clear();
         open.weather(second, passed, &mut self.frame)?;
+        if let Some(settles) = open.settles() {
+            game.traces.weather = settles;
+        }
         let Open { gpu, renderer, stage, .. } = &mut open;
         let size = Vec2::from(renderer.size().map(|it| it as f32));
         let faces: Vec<_> = stage.faces().collect();
