@@ -394,9 +394,10 @@ pub struct Renderer {
     /// Numbers of shapes that were let go.
     empty: Vec<u32>,
     materials: Vec<pack::Material>,
-    material_bytes: Vec<[u8; looks::BYTES]>,
     material_buffer: Option<Buffer>,
-    stale_materials: bool,
+    /// What the card does not know yet: materials that are new or changed, and names that stand for another texture now.
+    stale_materials: HashSet<MaterialId>,
+    stale_textures: HashSet<String>,
     kinds: Kinds,
     followed: Followed,
     textures: HashMap<String, Arc<Image>>,
@@ -741,9 +742,9 @@ impl Renderer {
             shapes: Vec::new(),
             empty: Vec::new(),
             materials: Vec::new(),
-            material_bytes: Vec::new(),
             material_buffer: None,
-            stale_materials: true,
+            stale_materials: HashSet::new(),
+            stale_textures: HashSet::new(),
             kinds: Kinds::new(packed().is_none() && std::env::var_os("HEAVEN_PRUNE_KINDS").is_some()),
             followed: Followed::default(),
             textures: HashMap::new(),
@@ -846,7 +847,7 @@ impl Renderer {
             let most = self.sharpener.add(name, file.clone(), self.sharpest.min(most), sharpen::BASE, self.number)?;
             let image = self.truck.texture(gpu, name, &file, most)?;
             self.textures.insert(name.into(), image);
-            self.stale_materials = true;
+            self.stale_textures.insert(name.into());
             self.unload_when_full(gpu)?;
         }
         Ok(())
@@ -856,8 +857,9 @@ impl Renderer {
     pub fn material(&mut self, material: pack::Material) -> MaterialId {
         self.kinds.wear(&material.kind);
         self.materials.push(material);
-        self.stale_materials = true;
-        MaterialId(self.materials.len() as u32 - 1)
+        let id = MaterialId(self.materials.len() as u32 - 1);
+        self.stale_materials.insert(id);
+        id
     }
 
     pub fn painted(&self, id: MaterialId) -> &pack::Material {
@@ -871,7 +873,7 @@ impl Renderer {
         if let Some(it) = self.placed.get_mut(id.0 as usize) {
             *it = false;
         }
-        self.stale_materials = true;
+        self.stale_materials.insert(id);
     }
 
     /// `materials` has one for each part of the mesh.
@@ -1033,9 +1035,6 @@ impl Renderer {
                 }
             }
         }
-        if self.stale_materials {
-            self.dress(gpu)?;
-        }
         if let Some(names) = self.kinds.defines() {
             let mut defs: Vec<(&str, &str)> = names.iter().map(|it| (it.as_str(), "1")).collect();
             passes.gather.set_defines(&defs);
@@ -1047,21 +1046,47 @@ impl Renderer {
         Ok(())
     }
 
-    /// Tell the card what every material is now.
-    fn dress(&mut self, gpu: &Gpu) -> Result<()> {
-        self.stale_materials = false;
-        self.material_bytes.clear();
-        for material in &self.materials {
+    fn stale(&self) -> bool {
+        !self.stale_materials.is_empty() || !self.stale_textures.is_empty()
+    }
+
+    /// The bytes of `all` materials, or only of those that the card does not know yet.
+    fn packed_materials(&self, all: bool) -> Result<Vec<(usize, [u8; looks::BYTES])>> {
+        let stale = |index: usize, it: &pack::Material| {
+            self.stale_materials.contains(&MaterialId(index as u32)) || it.textures.values().any(|name| self.stale_textures.contains(name))
+        };
+        let mut out = Vec::new();
+        for (index, material) in self.materials.iter().enumerate().filter(|(index, it)| all || stale(*index, it)) {
             let (bytes, strange) = self.looks.bytes(material, |name| self.textures.get(name).map(|it| it.sampled))?;
             if !strange.is_empty() && cfg!(debug_assertions) {
                 eprintln!("the look {} does not know {}", material.kind, strange.join(", "));
             }
-            self.material_bytes.push(bytes);
+            out.push((index, bytes));
         }
-        let bytes = self.material_bytes.as_flattened();
-        let mut buffer = gpu.buffer("materials", bytes.len() as u64, Reach::Write)?;
-        buffer.write(0, bytes);
+        Ok(out)
+    }
+
+    /// Tell the card what changed about the materials. They stay in one buffer until it is too small. It changes between two
+    /// pictures on the card itself, because the last one may still read it.
+    fn dress(&mut self, cmd: &mut Cmd) -> Result<()> {
+        if self.material_buffer.is_some() && !self.stale() {
+            return Ok(());
+        }
+        // When something goes wrong halfway there is no buffer, and the next picture tells the card everything again.
+        let kept = self.material_buffer.take().filter(|it| (self.materials.len() * looks::BYTES) as u64 <= it.size);
+        let packed = self.packed_materials(kept.is_none())?;
+        let buffer = match kept {
+            Some(it) => it,
+            None => cmd.gpu.buffer("materials", (self.materials.len().next_power_of_two() * looks::BYTES) as u64, Reach::Card)?,
+        };
+        for run in packed.chunk_by(|a, b| a.0 + 1 == b.0) {
+            let bytes: Vec<_> = run.iter().map(|it| it.1).collect();
+            cmd.write(bytes.as_flattened(), &buffer, (run[0].0 * looks::BYTES) as u64)?;
+        }
+        cmd.after();
         self.material_buffer = Some(buffer);
+        self.stale_materials.clear();
+        self.stale_textures.clear();
         Ok(())
     }
 
@@ -1074,12 +1099,12 @@ impl Renderer {
                 write_kinds(dir, &looks)?;
             }
             self.looks = looks;
-            self.stale_materials = true;
+            self.stale_materials.extend((0..self.materials.len() as u32).map(MaterialId));
         }
         let changed = self.shaders.refresh(gpu);
         // Somebody can write all of it while the shaders compile, and then this program has the wrong ones already.
         self.foreign = own(&self.folder).is_err();
-        Ok(changed? || (self.tracing.is_some() && self.stale_materials))
+        Ok(changed? || (self.tracing.is_some() && self.stale()))
     }
 
     /// Create the pipelines ahead of a visible plume, without reserving the volume textures.
@@ -1145,9 +1170,7 @@ impl Renderer {
     /// Give its memory back. A stroke that still asks for it shows nothing, and so does a material that wears it.
     pub fn drop_image(&mut self, id: ImageId) {
         if let Some(image) = self.words.found(id) {
-            let count = self.textures.len();
-            self.textures.retain(|_, it| !Arc::ptr_eq(it, image));
-            self.stale_materials |= self.textures.len() != count;
+            self.stale_textures.extend(self.textures.extract_if(|_, it| Arc::ptr_eq(it, image)).map(|(name, _)| name));
         }
         self.words.drop_image(id);
     }
@@ -1158,7 +1181,7 @@ impl Renderer {
         ensure!(image.kind.format == vk::Format::R8G8B8A8_SRGB, "materials need RGBA");
         self.sharpener.forget(name);
         self.textures.insert(name.into(), image.clone());
-        self.stale_materials = true;
+        self.stale_textures.insert(name.into());
         Ok(())
     }
 
@@ -1354,13 +1377,11 @@ impl Renderer {
             self.heed(gpu, frame, trace, false)?;
             let (sharpener, textures) = (&mut self.sharpener, &mut self.textures);
             let number = self.number;
-            if gpu.once(|cmd| {
+            self.stale_textures.extend(gpu.once(|cmd| {
                 let new = sharpener.arrive(cmd, number, true, textures)?;
                 cmd.after();
                 Ok(new)
-            })? {
-                self.dress(gpu)?;
-            }
+            })?);
             self.blocks.blind();
             self.bring(gpu, frame)?;
             let way = match self.settle {
@@ -1374,13 +1395,11 @@ impl Renderer {
             self.blocks.forget_the_last();
             let (sharpener, textures) = (&mut self.sharpener, &mut self.textures);
             let number = self.number;
-            if gpu.once(|cmd| {
+            self.stale_textures.extend(gpu.once(|cmd| {
                 let new = sharpener.arrive(cmd, number, true, textures)?;
                 cmd.after();
                 Ok(new)
-            })? {
-                self.dress(gpu)?;
-            }
+            })?);
             // The next one begins again as well. From one shot to the next the light in the room stays, see `looks_new`.
             self.fresh = begins;
             self.view = before;
@@ -1662,10 +1681,8 @@ impl Renderer {
             let mut batches = Vec::new();
             let eye = self.eye(frame);
             self.blocks.arrive(&mut cmd, number, false)?;
-            if self.sharpener.arrive(&cmd, number, false, &mut self.textures)? {
-                cmd.after();
-                self.dress(cmd.gpu)?;
-            }
+            self.stale_textures.extend(self.sharpener.arrive(&cmd, number, false, &mut self.textures)?);
+            self.dress(&mut cmd)?;
             let wishes = trace.wishes.begin(&cmd);
             for thing in &frame.things {
                 let Some(entry) = self.shapes.get(thing.shape.0 as usize).and_then(Option::as_ref) else { continue };
@@ -2834,6 +2851,8 @@ fn inside(view: &shared::View, at: Vec3, radius: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
@@ -2854,5 +2873,68 @@ mod tests {
         assert_eq!(kinds.defines().unwrap(), ["PRUNE_KINDS", "KIND_plain", "KIND_skin"]);
         kinds.wear("skin");
         assert_eq!(kinds.defines(), None, "nothing new");
+    }
+
+    /// On a machine without a graphics card set HEAVEN_NO_CARD=1.
+    #[test]
+    fn only_materials_that_changed_go_to_the_card_again() {
+        if std::env::var_os("HEAVEN_NO_CARD").is_some() {
+            return;
+        }
+        let mut gpu = Gpu::new(None).unwrap();
+        let mut renderer = Renderer::new(&mut gpu, &engine_shaders_dir(), [64, 64], Settle::Patience(1)).unwrap();
+        let plain = |bright: f32| pack::Material { kind: "plain".into(), values: BTreeMap::from([("color".into(), vec![bright; 3])]), ..Default::default() };
+        let mut wears = plain(0.5);
+        wears.textures.insert("color_map".into(), "sign".into());
+        let ids = [plain(0.1), wears, plain(0.2), plain(0.3)].map(|it| renderer.material(it));
+        let frame = Frame { camera: Camera::looking(Vec3::new(0.0, -3.0, 1.0), Vec3::ZERO, 0.4), ..Default::default() };
+        // Draws, and says where the materials are after a look at whether the card knows all of them.
+        let draw = |gpu: &mut Gpu, renderer: &mut Renderer| {
+            renderer.draw(gpu, &frame).unwrap();
+            assert!(renderer.packed_materials(false).unwrap().is_empty(), "nothing is left to tell");
+            let wanted: Vec<_> = renderer.packed_materials(true).unwrap().into_iter().map(|it| it.1).collect();
+            let size = wanted.as_flattened().len();
+            let back = gpu.buffer("back", size as u64, Reach::Read).unwrap();
+            let buffer = renderer.material_buffer.as_ref().unwrap();
+            gpu.once(|cmd| {
+                cmd.copy(buffer, 0, &back, 0, size as u64);
+                cmd.after();
+                Ok(())
+            })
+            .unwrap();
+            assert!(back.read()[..size] == *wanted.as_flattened(), "the card knows every material as it is");
+            buffer.address
+        };
+        let stale = |renderer: &Renderer| renderer.packed_materials(false).unwrap().into_iter().map(|it| it.0).collect::<Vec<_>>();
+
+        let first = draw(&mut gpu, &mut renderer);
+        renderer.repaint(ids[0], plain(0.9));
+        renderer.repaint(ids[2], plain(0.8));
+        renderer.repaint(ids[3], plain(0.7));
+        assert_eq!(stale(&renderer), [0, 2, 3], "only what was painted");
+        assert_eq!(draw(&mut gpu, &mut renderer), first, "the buffer stays");
+
+        let sign = renderer.canvas(&gpu, [4, 4]).unwrap();
+        renderer.name_image("sign", sign).unwrap();
+        assert_eq!(stale(&renderer), [1], "only who wears the texture");
+        assert_eq!(draw(&mut gpu, &mut renderer), first, "the buffer stays");
+        renderer.drop_image(sign);
+        assert_eq!(stale(&renderer), [1], "it is gone for who wore it");
+        assert_eq!(draw(&mut gpu, &mut renderer), first, "the buffer stays");
+
+        renderer.repaint(ids[2], pack::Material { kind: "nothing".into(), ..Default::default() });
+        for _ in 0..2 {
+            assert!(renderer.draw(&mut gpu, &frame).is_err(), "a look that is not there is told until somebody repairs it");
+        }
+        renderer.repaint(ids[2], plain(0.6));
+        draw(&mut gpu, &mut renderer);
+
+        // One more than there is room for, and then one that fits again.
+        renderer.material(plain(0.4));
+        let larger = draw(&mut gpu, &mut renderer);
+        renderer.material(plain(0.45));
+        assert_eq!(stale(&renderer), [5]);
+        assert_eq!(draw(&mut gpu, &mut renderer), larger, "there is room for more");
+        renderer.close(&gpu);
     }
 }

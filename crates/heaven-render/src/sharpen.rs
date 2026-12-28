@@ -183,8 +183,9 @@ impl Sharpener {
     }
 
     /// Take in what was fetched, up to a per-frame byte budget, or with `patient` all that are on their way.
-    pub fn arrive(&mut self, cmd: &Cmd, number: u64, patient: bool, images: &mut HashMap<String, Arc<Image>>) -> Result<bool> {
-        let mut new = false;
+    /// Gives back the names that stand for another picture now.
+    pub fn arrive(&mut self, cmd: &Cmd, number: u64, patient: bool, images: &mut HashMap<String, Arc<Image>>) -> Result<Vec<String>> {
+        let mut new = Vec::new();
         let mut bytes = 0u64;
         while self.travelling > 0 {
             let parcel = if patient { Some(self.come.recv()?) } else { self.come.try_recv().ok() };
@@ -201,8 +202,8 @@ impl Sharpener {
             bytes += cargo.bytes();
             cargo.load(cmd);
             (it.now, it.travels, it.since, it.asked, it.lately) = (mip, false, number, number, usize::MAX);
-            images.insert(name, cargo.image);
-            new = true;
+            images.insert(name.clone(), cargo.image);
+            new.push(name);
             if !patient && bytes >= BYTES_A_PICTURE {
                 break;
             }

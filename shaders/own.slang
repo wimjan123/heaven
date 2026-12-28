@@ -460,13 +460,12 @@ void calm(uint3 id : SV_DispatchThreadID)
     int2 pixel = int2(id.xy);
     if (any(id.xy >= frame.size)) return;
     Guide here = guide_at(own.guide, pixel);
-    float4 matte = textures[push.matte_in][pixel], shine = textures[push.shine_in][pixel], way = textures[push.way_in][pixel], gleam = textures[push.gleam_in][pixel];
     if (here.far <= 0)
     {
-        images[push.matte_out][pixel] = matte;
-        images[push.shine_out][pixel] = shine;
-        images[push.way_out][pixel] = way;
-        images[push.gleam_out][pixel] = gleam;
+        images[push.matte_out][pixel] = textures[push.matte_in][pixel];
+        images[push.shine_out][pixel] = textures[push.shine_in][pixel];
+        images[push.way_out][pixel] = textures[push.way_in][pixel];
+        images[push.gleam_out][pixel] = textures[push.gleam_in][pixel];
         return;
     }
     bool first = push.step == 1;
@@ -506,7 +505,7 @@ void calm(uint3 id : SV_DispatchThreadID)
         all += share;
     }
     unsure = sqrt(unsure / all);
-    float2 bright = float2(luminance(matte.rgb), luminance(shine.rgb));
+    float2 bright = float2(luminance(textures[push.matte_in][pixel].rgb), luminance(textures[push.shine_in][pixel].rgb));
     float2 loose = 1.0 / (float2(3.0, 2.0) * unsure + 0.01 * bright + 1e-4);
     // Whoever knows only a few answers cannot judge by brightness. One that got a dark answer would refuse its bright neighbours,
     // while those take it in, and everything would stay too dark for half a second after a cut.
@@ -519,6 +518,9 @@ void calm(uint3 id : SV_DispatchThreadID)
     static const float KERNEL[3] = { 0.375, 0.25, 0.0625 };
     float4 matte_sum = 0, shine_sum = 0, way_sum = 0, gleam_sum = 0;
     float matte_all = 0, shine_all = 0;
+    // Keep only the centre's variance across the loop. Read unfiltered colours and directions again
+    // where needed so four extra float4s do not spill on drivers that limit registers.
+    float matte_variance = 0, shine_variance = 0;
     for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++)
     {
         // The corners hardly weigh in, and without them it takes half the time.
@@ -555,14 +557,30 @@ void calm(uint3 id : SV_DispatchThreadID)
         shine_all += weight.y;
         if (x == 0 && y == 0)
         {
-            matte.a = m.a;
-            shine.a = s.a;
+            matte_variance = m.a;
+            shine_variance = s.a;
         }
     }
-    images[push.matte_out][pixel] = soft_matte ? float4(matte_sum.rgb / matte_all, matte_sum.a / (matte_all * matte_all)) : matte;
-    images[push.way_out][pixel] = soft_matte ? way_sum / matte_all : way;
-    images[push.gleam_out][pixel] = soft_shine ? gleam_sum / shine_all : gleam;
-    images[push.shine_out][pixel] = soft_shine ? float4(shine_sum.rgb / shine_all, shine_sum.a / (shine_all * shine_all)) : shine;
+    if (soft_matte)
+    {
+        images[push.matte_out][pixel] = float4(matte_sum.rgb / matte_all, matte_sum.a / (matte_all * matte_all));
+        images[push.way_out][pixel] = way_sum / matte_all;
+    }
+    else
+    {
+        images[push.matte_out][pixel] = float4(textures[push.matte_in][pixel].rgb, matte_variance);
+        images[push.way_out][pixel] = textures[push.way_in][pixel];
+    }
+    if (soft_shine)
+    {
+        images[push.gleam_out][pixel] = gleam_sum / shine_all;
+        images[push.shine_out][pixel] = float4(shine_sum.rgb / shine_all, shine_sum.a / (shine_all * shine_all));
+    }
+    else
+    {
+        images[push.gleam_out][pixel] = textures[push.gleam_in][pixel];
+        images[push.shine_out][pixel] = float4(textures[push.shine_in][pixel].rgb, shine_variance);
+    }
 }
 
 [shader("compute")]
