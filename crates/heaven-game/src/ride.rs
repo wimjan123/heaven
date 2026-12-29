@@ -101,6 +101,11 @@ pub trait Ride: Send {
         Vec::new()
     }
 
+    /// While he walks with equipment in his hands, his mounted torso can follow a downward look.
+    fn bends_on_foot(&self) -> bool {
+        false
+    }
+
     /// Material thrown up by moving parts, in world space, and its linear colour.
     fn dust(&self) -> Option<(&[heaven_asset::Puff], Vec3)> {
         None

@@ -153,6 +153,7 @@ impl Roam {
             mapped: Vec::new(),
             put: Vec::new(),
         };
+        made.walker.leans_over = about.walk.body;
         made.maps();
         made.put(start);
         Ok(made)

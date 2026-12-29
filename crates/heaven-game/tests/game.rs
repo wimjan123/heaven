@@ -198,24 +198,35 @@ fn he_looks_at_things_in_any_order_and_the_story_goes_on() {
 
 /// Something that he can ride from the start, and whose motor starts when somebody turns the key.
 #[derive(Default)]
-struct Cart(std::sync::Arc<std::sync::atomic::AtomicBool>);
+struct Cart {
+    key: Arc<AtomicBool>,
+    rider: Option<heaven_scene::Mount>,
+    view: Option<heaven_asset::Camera>,
+    bends: bool,
+}
 
 impl Ride for Cart {
     fn begins(&mut self, _: &str, _: Option<&Value>, _: Spots) -> Result<()> {
         Ok(())
     }
     fn tick(&mut self, _: &Held, _: Vec3, _: Vec3, _: f32, _: Spots) -> Vec<String> {
-        self.0.swap(false, Relaxed).then(|| "Starts".into()).into_iter().collect()
+        self.key.swap(false, Relaxed).then(|| "Starts".into()).into_iter().collect()
     }
     fn prompt(&self, _: Vec3) -> Option<String> {
         None
     }
     fn uses(&mut self) {}
     fn view(&self) -> Option<heaven_asset::Camera> {
-        None
+        self.view
+    }
+    fn mounts(&self) -> Vec<(String, heaven_scene::Mount)> {
+        self.rider.map(|it| ("One".into(), it)).into_iter().collect()
+    }
+    fn bends_on_foot(&self) -> bool {
+        self.bends
     }
     fn stands(&self) -> Option<heaven_scene::Lies> {
-        None
+        self.view.map(|_| Lies::default())
     }
     fn drawn(&self) -> Drawn {
         Drawn::default()
@@ -231,6 +242,45 @@ impl Ride for Cart {
     }
 }
 
+#[test]
+fn a_ride_can_take_his_body_before_it_takes_his_view() {
+    use heaven_anim::{Place, mannequin, mount};
+    let (_folder, mut game, plan) = game("getting_on").unwrap();
+    game.traces.drawn_feet = true;
+    let mut now = 0.0;
+    go(&mut game, &plan, &mut now, 0.1);
+    let walker = &mut game.roam.as_mut().unwrap().walker;
+    let upright = walker.camera();
+    walker.pitch = -1.55;
+    go(&mut game, &plan, &mut now, 0.6);
+    let mut eye = game.roam.as_ref().unwrap().walker.seen().eye;
+    assert!(eye.distance(upright.eye) > 0.15);
+    let rider = mount::standing(&mannequin::human(), Place::HERE, upright.eye, glam::Quat::IDENTITY);
+    // Carrying equipment can leave him free to lean, without moving either grip or boot.
+    game.ride = Some(Box::new(Cart { rider: Some(rider), bends: true, ..Cart::default() }));
+    go(&mut game, &plan, &mut now, 0.3);
+    let walking = game.mounts()[0].1;
+    assert_eq!(walking.soles, rider.soles);
+    assert!(walking.chest.angle_between(rider.chest) > 0.4);
+    assert!(walking.eyes.unwrap().distance(eye) < 0.015);
+    for frame in 0..60 {
+        if frame == 0 || frame == 4 {
+            game.ride = Some(Box::new(Cart { rider: Some(rider), view: (frame == 4).then_some(upright), ..Cart::default() }));
+        }
+        now += 1.0 / 60.0;
+        let there = around(&plan, game.play.second(&plan));
+        game.until(&plan, now, &there);
+        assert!(!game.roam.as_ref().unwrap().walker.leans_over);
+        let view = game.view(&plan, upright, &there, 1.0 / 60.0).0;
+        let aboard = game.mounts()[0].1;
+        assert_eq!(aboard.soles, rider.soles);
+        assert!(aboard.eyes.unwrap().distance(view.eye) < 0.015);
+        assert!(eye.distance(view.eye) < 0.03, "{frame}: from {eye} to {}", view.eye);
+        eye = view.eye;
+    }
+    assert!(eye.distance(upright.eye) < 0.001);
+}
+
 /// The name of the line or cue that is on after he stood at the door for a while, and after the motor started.
 fn at_the_door(name: &str, goes_on: &Value) -> [String; 2] {
     let (folder, mut game, _) = game(name).unwrap();
@@ -242,7 +292,7 @@ fn at_the_door(name: &str, goes_on: &Value) -> [String; 2] {
     let key = Arc::<AtomicBool>::default();
     let mut now = 0.0;
     game.enter("Second", Story::default(), now).unwrap();
-    game.ride = Some(Box::new(Cart(key.clone())));
+    game.ride = Some(Box::new(Cart { key: key.clone(), ..Cart::default() }));
     game.roam.as_mut().unwrap().put(heaven_scene::Lies::new([0.0, 3.0, 0.0].into(), 0.0));
     let mut then = |started: bool| {
         key.store(started, Relaxed);
@@ -430,6 +480,27 @@ fn with_his_hands(name: &str, done: f64, seconds: f64) -> (String, f64) {
 fn whoever_takes_long_with_his_hands_misses_nothing_of_what_comes_after() {
     let (at, since) = with_his_hands("hands", 20.0, 20.5);
     assert!(at == "second_a" && (since - 20.0).abs() < 0.1, "{at} began at {since:.1} s, and he was busy for 20 s");
+}
+
+#[test]
+fn a_wait_keeps_the_grip_of_the_picture_that_is_still_on() {
+    let (folder, mut game, _) = game("wait_grip").unwrap();
+    let beats = [("she_waits", "Cue", 3, Some(30), -1), ("he_lights", "Cue", 2, None, 0), ("second_a", "Line", 3, None, 1)];
+    let plan = folder.plan("Second", &beats, json!([]));
+    game.enter("Second", Story::default(), 0.0).unwrap();
+    game.handles = Some(Box::new(Buckle("he_lights", Arc::default())));
+    game.traces.drawn_feet = true;
+    Arc::make_mut(&mut game.staging).hands.insert("she_waits".into(), true);
+    game.roam.as_mut().unwrap().put(Lies::new(Vec3::Y * 3.0, 0.0));
+    let mut now = 0.0;
+    go(&mut game, &plan, &mut now, 4.0);
+    game.roam.as_mut().unwrap().walker.pitch = -1.55;
+    for _ in 0..180 {
+        go(&mut game, &plan, &mut now, 1.0 / 60.0);
+        assert_eq!(game.play.held(&plan).unwrap().0, "he_lights");
+        assert_eq!(game.staged_hands(&plan), Some(true));
+        assert!(!game.roam.as_ref().unwrap().walker.leans_over);
+    }
 }
 
 #[test]
@@ -1063,7 +1134,7 @@ fn his_hands_begin_in_a_cue_with_a_vehicle_that_asks_nothing_of_him() {
             let plan = folder.plan("Second", &beats, json!([]));
             let (starts, done) = (Arc::new(AtomicBool::new(true)), Arc::<AtomicBool>::default());
             game.enter("Second", Story::default(), 0.0).unwrap();
-            game.ride = Some(Box::new(Cart(starts)));
+            game.ride = Some(Box::new(Cart { key: starts, ..Cart::default() }));
             game.handles = Some(Box::new(Buckle(cue, done.clone())));
             let mut now = 0.0;
             go(&mut game, &plan, &mut now, 6.0);

@@ -404,7 +404,7 @@ impl Table {
         let before = self.frame.camera;
         self.frame.cut = cut;
         stage.moves = if directed { Vec::new() } else { game.ride.as_ref().map(|it| it.others()).unwrap_or_default() };
-        stage.mounts = if directed { Vec::new() } else { game.ride.as_ref().map(|it| it.mounts()).unwrap_or_default() };
+        stage.mounts = if directed { Vec::new() } else { game.mounts() };
         stage.reacts = game.companion.reacts.clone().filter(|_| !directed);
         let mut drawn = game.ride.as_ref().map(|it| it.drawn()).unwrap_or_default();
         stage.glide(second, drawn.meshes.iter_mut().map(|it| (it.mesh.as_str(), &mut it.place)));
@@ -429,8 +429,14 @@ impl Table {
                 let round = Quat::from_rotation_z(std::f32::consts::PI);
                 let feet = heaven_scene::Stands::new(roam.walker.feet, Quat::from_rotation_z(roam.walker.yaw) * round);
                 let lifts = hands.iter().any(Option::is_some);
-                let staged = stage.plan.beat_at(second).and_then(|it| game.staging.hands.get(&stage.plan.beats()[it].id).copied()).filter(|_| !lifts);
-                (lifts || staged.is_some()).then(|| Carry { feet, eyes: camera.eye, looks: camera.turn * round, hands, staged })
+                let staged = game.staged_hands(&stage.plan).filter(|_| !lifts);
+                (lifts || staged.is_some()).then(|| Carry {
+                    feet,
+                    eyes: roam.walker.carry_eye(camera, staged.is_some()),
+                    looks: camera.turn * round,
+                    hands,
+                    staged,
+                })
             })
         };
         if game.traces.drawn_feet {

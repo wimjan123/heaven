@@ -262,6 +262,9 @@ pub struct Walker {
     /// The camera is so near that he would fill the picture.
     pub too_near: bool,
     view: Option<Camera>,
+    /// Let the shoulders follow a deep downward look over a visible body.
+    pub leans_over: bool,
+    lean: Vec2,
     /// What he drives, and how far he sits, from 0 to 1.
     pub seat: Option<Cabin>,
     pub sits: f32,
@@ -309,6 +312,8 @@ impl Walker {
             other: false,
             too_near: false,
             view: None,
+            leans_over: false,
+            lean: Vec2::ZERO,
             seat: None,
             sits: 0.0,
         }
@@ -323,6 +328,7 @@ impl Walker {
         (self.eyes, self.looked, self.swing, self.leans) = (Soft::default(), self.yaw, 0.0, 0.0);
         (self.films, self.jumps_from) = (Soft::default(), lies.at.z);
         (self.drop, self.goal_drop) = (0.0, 0.0);
+        self.straighten();
         self.leap.put(lies.at);
         (self.wants_low, self.low, self.lowered) = (false, false, 0.0);
         (self.seat, self.sits) = (None, 0.0);
@@ -334,6 +340,7 @@ impl Walker {
         let high = by.at.z;
         self.takes(glam::Affine3A::from_translation(by.at) * glam::Affine3A::from_rotation_z(by.yaw));
         self.feet = by.point(self.feet);
+        self.lean = Vec2::from_angle(by.yaw).rotate(self.lean);
         self.speed = Lies::new(Vec3::ZERO, by.yaw).point(self.speed);
         (self.yaw, self.looked, self.body) = (around(self.yaw + by.yaw), around(self.looked + by.yaw), around(self.body + by.yaw));
         (self.on, self.under) = (None, None);
@@ -352,8 +359,44 @@ impl Walker {
         if self.own_eyes { self.yaw } else { self.body }
     }
 
+    /// Past a downward glance the shoulders follow the gaze. Limit their speed
+    /// even when the mouse turns all the way around in one frame.
+    fn lean_over(&mut self, seconds: f32) {
+        let much = crate::ink::soft((-self.pitch - 0.8) / (PITCH - 0.8));
+        let free = self.leans_over && self.own_eyes && self.seat.is_none() && self.goal_drop == 0.0;
+        let target = if free { ahead(self.yaw).xy() * (Goes::LEAN * much) } else { Vec2::ZERO };
+        let dt = seconds.max(0.0);
+        self.lean += ((target - self.lean) * (1.0 - (-16.0 * dt).exp())).clamp_length_max(dt);
+    }
+
+    pub(crate) fn straighten(&mut self) {
+        self.lean = Vec2::ZERO;
+    }
+
+    pub(crate) fn bow(&self) -> Vec3 {
+        if self.own_eyes { self.lean.extend(-0.06 * self.lean.length() / Goes::LEAN) } else { Vec3::ZERO }
+    }
+
+    /// The mount solves the hands and feet after this, against their original grips and soles.
+    pub fn bend_mount(&self, mount: &mut heaven_scene::Mount) {
+        let Some(eyes) = &mut mount.eyes else { return };
+        let bow = self.bow();
+        if bow == Vec3::ZERO {
+            return;
+        }
+        *eyes += bow;
+        let tilt = Vec3::Z.cross(bow) * (Goes::BEND / Goes::LEAN);
+        mount.hips.turn = Quat::from_scaled_axis(tilt * 0.5) * mount.hips.turn;
+        mount.chest = Quat::from_scaled_axis(tilt) * mount.chest;
+    }
+
+    /// Staged grips stay put even while he straightens up at the start of a cue.
+    pub fn carry_eye(&self, camera: &Camera, staged: bool) -> Vec3 {
+        if staged { camera.eye - self.bow() } else { camera.eye }
+    }
+
     pub fn eye(&self) -> Vec3 {
-        self.feet + Vec3::Z * (self.tall() - self.drop)
+        self.feet + Vec3::Z * (self.tall() - self.drop) + self.bow()
     }
 
     /// How high his eyes are over his feet, standing or crouching.
@@ -373,9 +416,11 @@ impl Walker {
 
     /// Something that he drives has him: his feet are there, it turned by so much, and he looks around on top of that. His head does not turn
     /// further than a neck goes.
-    pub(crate) fn carried(&mut self, feet: Vec3, look: Vec2, turned: f32) {
+    pub(crate) fn carried(&mut self, feet: Vec3, look: Vec2, turned: f32, seconds: f32) {
         self.yaw = around(self.yaw + look.x + turned);
         self.pitch = (self.pitch + look.y).clamp(-1.1, 1.1);
+        self.leans_over = false;
+        self.lean_over(seconds);
         (self.feet, self.speed, self.on, self.under) = (feet, Vec3::ZERO, Some(0), None);
         self.leap.put(feet);
     }
@@ -431,6 +476,7 @@ impl Walker {
     pub fn step(&mut self, solids: &Solids, others: &[Vec3], steer: &Steer, seconds: f32) -> bool {
         self.yaw = around(self.yaw + steer.look.x);
         self.pitch = (self.pitch + steer.look.y).clamp(-PITCH, PITCH);
+        self.lean_over(seconds);
         self.ride(solids);
         let was = self.feet;
         self.leap.numbers = self.gait.leap;
@@ -947,7 +993,7 @@ impl Walker {
         self.drop = near(self.drop, target, seconds, self.drop_rate);
         let still = 1.0 - self.swing.min(1.0);
         let right = ahead(self.yaw - pi / 2.0);
-        let eye = self.feet.with_z(soft + self.tall() - self.drop + up + 0.003 * calm) + right * (aside + still * 0.007 * rove);
+        let eye = self.eye() + Vec3::Z * (soft - self.feet.z + up + 0.003 * calm) + right * (aside + still * 0.007 * rove);
         // His eyes hold on to what is ahead of him, so most of the nod is taken out of the picture again.
         let pitch = self.pitch - (up / 3.5).atan() * 0.8 + ((0.05 + 0.14 * still) * calm).to_radians();
         let yaw = self.yaw + (aside / 3.5).atan() * 0.8 - ((0.04 + 0.2 * still) * rove).to_radians();
@@ -1189,6 +1235,85 @@ mod tests {
 
     fn body() -> Own {
         Own::new(Arc::new(Moves::plain(mannequin::human())))
+    }
+
+    #[test]
+    fn a_deep_look_leans_over_the_feet_without_moving_them() {
+        let (solids, _) = place();
+        let (mut walker, mut own) = (walker(Vec3::ZERO), body());
+        walker.leans_over = true;
+        let human = mannequin::human();
+        let mut frame = picture(&mut walker, Some(&mut own), &solids, Vec2::ZERO);
+        let soles = [LEFT, RIGHT].map(|side| human.sole(frame.posed.as_ref().unwrap(), side));
+        for pitch in [-0.8, -PITCH, 0.0] {
+            walker.pitch = pitch;
+            for _ in 0..60 {
+                let was = frame.eye.eye;
+                frame = picture(&mut walker, Some(&mut own), &solids, Vec2::ZERO);
+                assert!(frame.eye.eye.distance(was) < 0.02);
+                assert!(frame.eye.eye.distance(walker.camera().eye) < 0.015);
+                let posed = frame.posed.as_ref().unwrap();
+                for side in [LEFT, RIGHT] {
+                    for (at, start) in human.sole(posed, side).into_iter().zip(soles[side]) {
+                        assert!(at.distance(start) < 0.005, "foot {side} went from {start} to {at}");
+                    }
+                }
+            }
+            let forward = (frame.eye.eye - frame.feet).dot(ahead(walker.yaw));
+            if pitch == -PITCH {
+                assert!((0.14..BODY[2].2 - 0.02).contains(&forward));
+                let posed = frame.posed.as_ref().unwrap();
+                let trunk = posed.bone(human.chest()).at - human.hips(posed);
+                assert!(trunk.dot(ahead(walker.yaw)) > 0.06, "upright torso {trunk}");
+            } else {
+                assert!(forward.abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fixed_grip_does_not_follow_the_eyes_even_when_it_begins_mid_bow() {
+        let (solids, _) = place();
+        let (mut player, mut upright) = (walker(Vec3::ZERO), walker(Vec3::ZERO));
+        player.pitch = -PITCH;
+        for frame in 0..180 {
+            player.leans_over = frame < 60;
+            if frame == 120 {
+                player.pitch = 0.0;
+            }
+            let view = picture(&mut player, None, &solids, Vec2::ZERO);
+            let still = picture(&mut upright, None, &solids, Vec2::ZERO);
+            assert_eq!(view.feet, still.feet);
+            assert!(player.carry_eye(&view.eye, true).distance(still.eye.eye) < 1e-5);
+            assert_eq!(player.carry_eye(&view.eye, false), view.eye.eye);
+            if frame == 60 {
+                assert!(view.eye.eye.distance(still.eye.eye) > 0.14);
+            } else if frame >= 119 {
+                assert!(view.eye.eye.distance(still.eye.eye) < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_during_a_bow_and_the_return_to_walking_are_continuous() {
+        let (solids, _) = place();
+        let mut walker = walker(Vec3::ZERO);
+        walker.pitch = -PITCH;
+        walker.leans_over = true;
+        let mut eye = walker.eye();
+        for frame in 0..150 {
+            if frame == 50 {
+                walker.yaw += std::f32::consts::PI;
+            }
+            if frame == 100 {
+                walker.hold_eye(Some(0.6), 0.5);
+            }
+            walker.step(&solids, &[], &Steer::default(), DT);
+            let now = walker.eye();
+            assert!(eye.distance(now) < 0.02);
+            eye = now;
+        }
+        assert!(eye.xy().distance(walker.feet.xy()) < 0.001);
     }
 
     #[test]

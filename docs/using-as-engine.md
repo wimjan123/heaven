@@ -400,12 +400,14 @@ Without this, a player who walks through his own eyes sees no body unless his ha
 `body` is `false` when it is left out, and then nothing about a picture changes. With it:
 
 * He sees his trunk, legs and feet when he looks down, with what he wears, and his whole shadow has a head. The one in the cast of the scene whose eyes the camera is needs a body there, as for hands that lift something.
-* The camera stays where it was. His body goes below it and never moves him. Only the nod of a step and its sound now come when a foot lands that one can see.
+* Looking steeply down brings his eyes forward over his feet. The hips and spine bend while the arms swing from the shoulders. The feet stay planted. Aiming and drawing use the same lean. The nod of a step and its sound come when a visible foot lands.
 * Each foot stands on the ground that stops him (`heaven_game::walker::ground`), also on a stair and on something that moves.
 * Hands of `Handles::hands` come out of the swing of his arms by their `much`, and go back into it. Staged hands keep the staged body, and his legs walk on below it unless they are at something that has its place. A `Ride` that `mounts` him has him as before, and while its `much` is below 1 he comes from how he stood.
 * Between a directed shot and his own eyes his body takes as long as the `glide` of the plan and at most 0.45 seconds. With a `glide` of 0, and after every cut, it is there at once.
 
 Set `walk.recordings` to `false` for a game with no locomotion clips. The engine then generates a gait for the player's skeleton without opening any clips. In a loop of your own, call `stage.embodies(None)` for that gait.
+
+A ride can position the player's hands on equipment while he still walks. Return `true` from `Ride::bends_on_foot` if his back can bend freely then. Give his mount the upright eye position. `Game::mounts` applies the lean to his eyes, hips and chest, leaving the grip and sole targets in place. Once the ride takes his view the lean eases out.
 
 **Recordings.** By default, how he goes comes from `BuildData/Motion/moves.json`, the file that `heaven_clip::moves` reads, fitted to him when his first scene opens. For a crouch, a jump and a climb with recordings of their own, name him under `own` in that file and have the clips of `Motion/leaps.json`:
 
@@ -420,6 +422,10 @@ The name is that of his character, so `One` for `/Game/Cast/BP_One`. Without `ow
 ```rust
 // Before the game takes its first step in this scene.
 game.traces.drawn_feet = stage.embodies(Some(&root.join("BuildData")));
+// For free steps only. Turn this off for staged hands and rides.
+walker.leans_over = game.traces.drawn_feet;
+// In Carry, use walker.carry_eye(&camera, staged.is_some()) for eyes.
+// For a ride, use game.mounts() so his head follows the view as he straightens.
 // In every picture, after `passed` and `mounts` and before `frame`. None while something else has him.
 let goes = walker.goes(&camera);
 let beat = stage.walks(Some(&goes), &|at| heaven_game::walker::ground(&solids, walker.feet, at));

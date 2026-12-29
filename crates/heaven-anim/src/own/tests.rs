@@ -18,6 +18,7 @@ struct Leg {
     goes: Vec2,
     turns: f32,
     down: f32,
+    leans: bool,
     low: bool,
 }
 
@@ -57,11 +58,13 @@ impl Game {
         let high = self.high.get_or_insert(under);
         *high += (under - *high) * (10.0 * DT);
         self.eyes += (HIGH[usize::from(leg.low)] - self.eyes) * (9.0 * DT);
+        let bow = if leg.leans { smooth((self.down - 0.8) / 0.75) } else { 0.0 };
+        let lean = Quat::from_rotation_z(self.faces) * AHEAD * Goes::LEAN - Vec3::Z * 0.06;
         Goes {
             feet: self.at.extend(under),
             speed: self.speed,
             faces: self.faces,
-            eyes: self.at.extend(*high + self.eyes),
+            eyes: self.at.extend(*high + self.eyes) + lean * bow,
             looks: Quat::from_rotation_z(self.faces) * Quat::from_rotation_x(self.down),
             low: leg.low,
             air: Air { high: under, ..Air::default() },
@@ -102,7 +105,7 @@ fn cellar(at: Vec2) -> f32 {
     -stair(at)
 }
 
-const STANDS: Leg = Leg { seconds: 1.2, goes: Vec2::ZERO, turns: 0.0, down: 0.0, low: false };
+const STANDS: Leg = Leg { seconds: 1.2, goes: Vec2::ZERO, turns: 0.0, down: 0.0, leans: false, low: false };
 
 fn goes(left: f32, ahead: f32) -> Leg {
     Leg { seconds: 3.0, goes: Vec2::new(left, ahead), ..STANDS }
@@ -113,7 +116,15 @@ type Ground = fn(Vec2) -> f32;
 /// Everything that somebody does on his feet.
 fn courses() -> Vec<(&'static str, Vec<Leg>, Ground)> {
     let one = |leg: Leg| vec![STANDS, leg, STANDS];
+    let bent = |speed| {
+        let still = Leg { down: 1.55, leans: true, ..STANDS };
+        vec![still, Leg { goes: Vec2::new(0.0, speed), seconds: 3.0, ..still }, still]
+    };
     vec![
+        ("bent forward", bent(1.4), flat),
+        ("running", bent(3.0), flat),
+        ("up a stair", bent(1.4), stair),
+        ("down a stair", bent(1.4), cellar),
         ("ahead", one(goes(0.0, 1.4)), flat),
         ("looking down", one(Leg { down: 1.5, ..goes(0.0, 1.4) }), flat),
         ("looking up", one(Leg { down: -1.5, ..goes(0.0, 1.4) }), flat),
@@ -290,6 +301,18 @@ fn whoever_crouches_bends_his_knees_and_his_back() {
         assert!((knee - (hip + ankle) / 2.0).dot(ahead) > 0.15, "a knee goes ahead");
     }
     assert!(lean(low) > lean(up) + 0.25 && (eyes(human, &low.posed).z - HIGH[1]).abs() < 0.02);
+}
+
+#[test]
+fn a_sudden_look_up_does_not_straighten_the_back_in_one_picture() {
+    let mut game = Game::new();
+    let down = Leg { down: 1.55, leans: true, ..STANDS };
+    let before = game.walks(&[down], &flat).pop().unwrap();
+    let after = game.picture(Goes { looks: Quat::from_rotation_z(before.to.faces), ..before.to }, &flat);
+    let human = game.own.human();
+    let tilt = |it: &Seen| human.turned(&it.posed, human.chest()) * AHEAD;
+    assert!(tilt(&before).z < -0.3);
+    assert!(tilt(&before).angle_between(tilt(&after)) < 0.1);
 }
 
 #[test]
