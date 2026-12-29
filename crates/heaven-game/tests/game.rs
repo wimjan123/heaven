@@ -2006,3 +2006,120 @@ fn f10_debug_menu_places_people_memory_and_tools_work() {
     game.key(&plan, Key::Debug);
     assert!(!game.is_flying() && game.debug_cut);
 }
+
+#[test]
+fn debug_seek_from_directed_to_free_and_back_across_places_lands_accurately() {
+    let (folder, mut game, plan) = game("debug-seek-directed").unwrap();
+    let mut now = 0.0;
+    // Advance into the directed stretch [120, 240] (4.0..8.0 s) so `directed` and `seen` are set.
+    game.seek(&plan, 5.0).unwrap();
+    go(&mut game, &plan, &mut now, 0.2);
+    assert!(game.is_directed(&plan));
+
+    // Seek back to the free part at 1.5 s and place viewer; next `until` must keep the placed position instead of snapping to old `seen`.
+    game.seek(&plan, 1.5).unwrap();
+    game.place_viewer(&plan, 1.5);
+    game.roam.as_mut().unwrap().put(heaven_scene::Lies::new(Vec3::new(-4.0, -4.0, 0.0), 0.0));
+    go(&mut game, &plan, &mut now, 0.1);
+    let feet = game.roam.as_ref().unwrap().walker.feet;
+    assert!(feet.distance(Vec3::new(-4.0, -4.0, 0.0)) < 0.3, "expected viewer to stay at placed spot, got {feet}");
+
+    // Two connected places 10 m apart: seeking back from Place B to Place A (start) must switch ground back to Place A.
+    folder.write(
+        "BuildData/Places/HallA.json",
+        r#"{"joined": {"Shared": {"at": [0, 0, 0]}}, "spots": {"start": {"at": [0, 0, 0]}},
+            "boxes": [{"at": [0, 0, -0.1], "size": [40, 40, 0.2]}]}"#,
+    );
+    folder.write(
+        "BuildData/Places/HallB.json",
+        r#"{"joined": {"Shared": {"at": [10, 0, 0]}}, "spots": {"start": {"at": [0, 0, 0]}},
+            "boxes": [{"at": [0, 0, -0.1], "size": [40, 40, 0.2]}]}"#,
+    );
+    folder.write(
+        "BuildData/Story/TwoPlaces/TwoPlaces.yarn",
+        "title: TwoPlaces\nplace: HallA\ncast: One\nkind: story\ncontrol: free\n---\n<<cue part_a>>\n<<cue part_b>>\n===\n",
+    );
+    folder.write("BuildData/Story/TwoPlaces/montage.json", r#"{"player": {"at": "start"}}"#);
+    let mut camera = Vec::new();
+    for _ in 0..=180 {
+        // Camera at [1, 1, 1.6] in HallA axes (cm: [100, -100, 160])
+        camera.extend(
+            [100.0f32, -100.0, 160.0, 0.0, 0.0, -0.707_106_77, 0.707_106_77, 74.0, 4.0, 200.0, 0.0, 1.0, 1.0, 0.0].into_iter().flat_map(f32::to_le_bytes),
+        );
+    }
+    folder.write("Saved/Scenes/TwoPlaces/Camera.bin", camera);
+    let two_plan_json = json!({
+        "scene": "TwoPlaces", "key": "k2", "fps": 30, "frames": 180, "place": "HallA", "origin": [0, 0, 0], "yaw": 0,
+        "goes": [{"at": 90, "to": "HallB"}],
+        "beats": [
+            {"id": "part_a", "kind": "Cue", "in": 0, "out": 90, "speak": 0, "hush": 90, "loop": -1, "runsOn": false, "ends": false, "before": -1},
+            {"id": "part_b", "kind": "Cue", "in": 90, "out": 180, "speak": 90, "hush": 180, "loop": -1, "runsOn": false, "ends": false, "before": 0}
+        ],
+        "cast": [], "sounds": [], "background": null, "lamps": [], "directs": [], "glide": 0.0,
+        "camera": {"file": "Camera.bin", "channels": ["fov", "fstop", "focus", "blur", "light", "lids", "smear"]}
+    });
+    folder.write("Saved/Scenes/TwoPlaces/plan.json", two_plan_json.to_string());
+    let two_plan = Plan::open(&folder.0.join("Saved/Scenes/TwoPlaces/plan.json"), |_| anyhow::bail!("no clips")).unwrap();
+    let home = folder.0.join("home2");
+    let mut game2 = Game::new(Files::new(&folder.0, &home), &home, Fonts::empty(), "TwoPlaces", Story::default()).unwrap();
+    // Move to HallB at 4.0 s, then seek back to HallA at 1.0 s.
+    game2.place_viewer(&two_plan, 4.0);
+    assert_eq!(game2.roam.as_ref().unwrap().ground.name, "HallB");
+    assert!(game2.roam.as_ref().unwrap().walker.feet.distance(Vec3::new(11.0, 1.0, 0.0)) < 0.2);
+    game2.place_viewer(&two_plan, 1.0);
+    assert_eq!(game2.roam.as_ref().unwrap().ground.name, "HallA");
+    let back = game2.roam.as_ref().unwrap().walker.feet;
+    assert!(back.distance(Vec3::new(1.0, 1.0, 0.0)) < 0.2, "expected [1, 1, 0] in HallA, got {back}");
+}
+
+#[test]
+fn debug_freeze_blocks_play_keys_and_clears_look_and_mutations_mark_debugged() {
+    let (_folder, mut game, plan) = game("debug-freeze-autosave").unwrap();
+    let mut now = 0.0;
+    go(&mut game, &plan, &mut now, 1.5);
+    assert!(!game.debugged);
+
+    // Non-mutating debug toggles (Times, Freeze) do not mark `debugged`.
+    game.key(&plan, Key::Debug);
+    for _ in 0..4 {
+        game.key(&plan, Key::Tab);
+    }
+    // Toggle Freeze (row 1).
+    game.roam.as_mut().unwrap().look = glam::vec2(0.5, 0.2);
+    game.key(&plan, Key::Down);
+    game.key(&plan, Key::Enter);
+    assert!(game.frozen && !game.debugged);
+    assert_eq!(game.roam.as_ref().unwrap().look, glam::Vec2::ZERO);
+    game.key(&plan, Key::Debug);
+
+    // While frozen without free camera, play keys like Crouch/Jump/Use are ignored, while Esc/F10 still work.
+    assert!(!game.roam.as_ref().unwrap().walker.wants_low);
+    game.key(&plan, Key::Crouch);
+    assert!(!game.roam.as_ref().unwrap().walker.wants_low);
+
+    // Skip step advances the story and marks `debugged = true`.
+    game.key(&plan, Key::Debug);
+    for _ in 0..4 {
+        game.key(&plan, Key::Tab);
+    }
+    for ch in "Skip current".chars() {
+        game.key(&plan, Key::Letter(ch));
+    }
+    let before_at = game.play.story.now.as_ref().map(|it| it.at.clone());
+    game.key(&plan, Key::Enter);
+    assert!(game.debugged);
+    assert_ne!(game.play.story.now.as_ref().map(|it| it.at.clone()), before_at);
+}
+
+#[test]
+fn desk_scene_map_includes_staged_starts_after_for_pretend() {
+    let (folder, _game, _plan) = game("debug-starts-after").unwrap();
+    // Third has no `after:` in yarn, only `"starts": {"after": "Second"}` in montage.json.
+    folder.write("BuildData/Story/Third/Third.yarn", "title: Third\nplace: Box\ncast: One\nkind: story\ncontrol: free\n---\nOne: Third. #line:third_a\n===\n");
+    folder.write("BuildData/Story/Third/montage.json", r#"{"starts": {"after": "Second"}, "player": {"at": "start"}}"#);
+    let home = folder.0.join("home3");
+    let game = Game::new(Files::new(&folder.0, &home), &home, Fonts::empty(), "First", Story::default()).unwrap();
+    let map = heaven_game::desk::scene_map(&game.scenes);
+    let story = heaven_game::routes::pretend(&map, &game.play.story, "Third");
+    assert!(story.finished.contains("First") && story.finished.contains("Second"), "{:?}", story.finished);
+}

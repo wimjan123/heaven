@@ -210,6 +210,8 @@ pub struct Game {
     pub frozen: bool,
     /// Set by debug camera transitions so the next rendered frame cuts cleanly.
     pub debug_cut: bool,
+    /// Set once a state-mutating F10 debug action is used, preventing autosaves from overwriting player progress.
+    pub debugged: bool,
     pub happened: Vec<Event>,
     /// The scene that was on, while nobody knows yet whether the next one works.
     before: Option<Box<Before>>,
@@ -336,6 +338,7 @@ impl Game {
             times: false,
             frozen: false,
             debug_cut: false,
+            debugged: false,
             happened: Vec::new(),
             before: None,
             home: home.into(),
@@ -380,15 +383,40 @@ impl Game {
         Ok(())
     }
 
-    /// Seeks the active scene to `second` on its strip, resetting per-cue latches cleanly.
+    /// Seeks the active scene to `second` on its strip, resetting per-cue latches and camera handoff state cleanly.
     pub fn seek(&mut self, plan: &Plan, second: f64) -> Result<()> {
         let before = Story { facts: self.play.story.facts.clone(), finished: self.play.story.finished.clone(), now: None };
         let max = (f64::from(plan.frames()) / plan.fps().max(1.0) - 0.05).max(0.0);
         let target = second.clamp(0.0, max);
         anyhow::ensure!(self.play.seek(&before, plan, target), "no way through {} leads to {target:.1} s", self.play.scene.name);
-        (self.came, self.handled, self.rides) = (None, None, None);
+        (self.came, self.handled, self.rides, self.cuts, self.seen, self.directed) = (None, None, None, None, None, false);
+        self.guide.starts_over();
+        let scene = self.play.scene.name.clone();
+        self.takes_up(&scene, None);
         self.debug_cut = true;
         Ok(())
+    }
+
+    /// Places the walking player where `plan` leaves them at `second`, switching ground maps across connected places as needed.
+    pub fn place_viewer(&mut self, plan: &Plan, second: f64) {
+        if self.roam.is_none() {
+            return;
+        }
+        let Some(mut lies) = plan.leaves(second) else { return };
+        let target = plan.place_at(second).to_owned();
+        let start = self.play.scene.place.clone();
+        if target != start {
+            if let Some(across) = self.atlas.across(&target, &start) {
+                lies = lies.within(&across);
+            }
+        }
+        self.moves_to(&target);
+        if let Some(roam) = &mut self.roam {
+            roam.put(lies);
+            roam.walker.pitch = 0.0;
+            roam.look = Vec2::ZERO;
+        }
+        (self.seen, self.directed) = (None, false);
     }
 
     /// The same in a scene that is open already, so nothing can go wrong any more.
@@ -1280,6 +1308,14 @@ impl Game {
             }
             return None;
         }
+        if self.frozen {
+            match key {
+                Key::Escape => self.rests(),
+                Key::Debug => self.show_debug(plan, front::Page::Scenes),
+                _ => {}
+            }
+            return None;
+        }
         match key {
             Key::Escape => self.rests(),
             Key::Debug => self.show_debug(plan, front::Page::Scenes),
@@ -1346,7 +1382,7 @@ impl Game {
             let turned = self.menu.click(at);
             return self.turned(turned);
         }
-        if self.flies.is_some() {
+        if self.flies.is_some() || self.frozen {
             return None;
         }
         match self.screen.answer_at(at) {
@@ -1362,6 +1398,7 @@ impl Game {
             self.tags = Some(desk::tags(&self.files.root));
         }
         let mut front = Front::new(page, &self.play.scene.name);
+        front.planned = desk::planned_scenes(&self.files.root, &self.scenes);
         front.chosen = self.debug_rows(&front, plan).iter().rposition(|row| row.here).unwrap_or(0);
         self.front = Some(front);
     }
@@ -1399,19 +1436,23 @@ impl Game {
                 (front.scene, front.search, front.status) = (scene, String::new(), String::new());
             }
             Act::Go { scene, at } => {
+                self.debugged = true;
                 let map = desk::scene_map(&self.scenes);
                 let story = routes::pretend(&map, &self.play.story, &scene);
                 return Some(Wish::Open { scene, at, story: Box::new(story) });
             }
             Act::Spot { place, spot } => {
+                self.debugged = true;
                 self.go_to_spot(plan, &place, &spot);
                 return None;
             }
             Act::Beside(who) => {
+                self.debugged = true;
                 self.go_beside(plan, &who);
                 return None;
             }
             Act::Fact(tag) => {
+                self.debugged = true;
                 if self.play.story.facts.iter().any(|it| it == tag) {
                     self.play.story.facts.forget(&tag);
                 } else {
@@ -1419,11 +1460,13 @@ impl Game {
                 }
             }
             Act::Forget => {
+                self.debugged = true;
                 self.play.story.facts = Default::default();
                 self.play.story.finished.clear();
                 front.status = "Cleared all memories and finished scenes.".into();
             }
             Act::Over(name) => {
+                self.debugged = true;
                 if !self.play.story.finished.remove(&name) {
                     self.play.story.finished.insert(name);
                 }
@@ -1433,7 +1476,13 @@ impl Game {
                 let next = if by == 0 { (at + 1).rem_euclid(SPEEDS.len() as i64) } else { (at + by).clamp(0, SPEEDS.len() as i64 - 1) };
                 self.speed = SPEEDS[next as usize];
             }
-            Act::Freeze => self.frozen = !self.frozen,
+            Act::Freeze => {
+                self.frozen = !self.frozen;
+                if let Some(roam) = &mut self.roam {
+                    roam.look = Vec2::ZERO;
+                    roam.held = Held::default();
+                }
+            }
             Act::Fly => {
                 if self.flies.is_some() {
                     self.flies = None;
@@ -1445,24 +1494,33 @@ impl Game {
             }
             Act::Times => self.times = !self.times,
             Act::Skip => {
+                self.debugged = true;
                 if self.play.skip_step(plan, &mut self.happened) {
                     (self.came, self.handled) = (None, None);
                 } else if !self.listed().is_empty() {
                     self.answer(plan, 1);
+                } else {
+                    let open = self.play.story.open(&self.play.scene);
+                    if let Some(id) = open.iter().find(|it| !it.once).or_else(|| open.first()).map(|it| it.id.clone()) {
+                        self.play.answer(plan, &id, &mut self.happened);
+                    }
                 }
                 return None;
             }
             Act::Seek(delta) => {
+                self.debugged = true;
                 let target = (self.play.second(plan) + delta).max(0.0);
                 return Some(Wish::Seek(target));
             }
             Act::Restart => {
+                self.debugged = true;
                 let scene = self.play.scene.name.clone();
                 let map = desk::scene_map(&self.scenes);
                 let story = routes::pretend(&map, &self.play.story, &scene);
                 return Some(Wish::Open { scene, at: None, story: Box::new(story) });
             }
             Act::NextScene(scene) => {
+                self.debugged = true;
                 let map = desk::scene_map(&self.scenes);
                 let story = routes::pretend(&map, &self.play.story, &scene);
                 return Some(Wish::Open { scene, at: None, story: Box::new(story) });
@@ -1486,6 +1544,7 @@ impl Game {
             }
             Act::Back => {
                 if let Some(kept) = self.kept.clone() {
+                    self.debugged = true;
                     return Some(Wish::Restore(Box::new(kept)));
                 }
                 front.status = "No debug checkpoint saved yet.".into();
@@ -1604,7 +1663,7 @@ impl Game {
 
     fn debug_rows(&self, front: &Front, plan: &Plan) -> Vec<Row> {
         match front.page {
-            front::Page::Scenes => desk::moments(&self.files.root, &self.scenes, &self.about.first, &self.play.story, &self.play.scene.name, front, Some(plan)),
+            front::Page::Scenes => desk::moments(&self.scenes, &self.about.first, &self.play.story, &self.play.scene.name, front, Some(plan)),
             front::Page::Places => desk::spots(&self.atlas, self.current_place(), front),
             front::Page::People => {
                 let origin = self.fly_camera().map_or_else(|| self.roam.as_ref().map_or(self.last_camera.eye, |it| it.walker.feet), |it| it.eye);

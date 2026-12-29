@@ -33,7 +33,29 @@ pub fn tags(root: &Path) -> BTreeSet<String> {
 
 /// Builds a map of scene names to `Arc<Scene>` with combined predecessor links from `.yarn` `after` and `montage.json` `starts.after`.
 pub fn scene_map(scenes: &Scenes) -> BTreeMap<String, Arc<Scene>> {
-    scenes.iter().map(|(name, (scene, _))| (name.clone(), scene.clone())).collect()
+    scenes
+        .iter()
+        .map(|(name, (scene, staging))| {
+            let extra = match &staging.begins {
+                Some(Begins::After(other)) if !scene.after.contains(other) => Some(other.clone()),
+                _ => None,
+            };
+            let scene = match extra {
+                Some(other) => {
+                    let mut combined = (**scene).clone();
+                    combined.after.push(other);
+                    Arc::new(combined)
+                }
+                None => scene.clone(),
+            };
+            (name.clone(), scene)
+        })
+        .collect()
+}
+
+/// Scenes that currently have a solved `plan.json` on disk.
+pub fn planned_scenes(root: &Path, scenes: &Scenes) -> BTreeSet<String> {
+    scenes.keys().filter(|name| root.join(format!("Saved/Scenes/{name}/plan.json")).exists()).cloned().collect()
 }
 
 /// All predecessor scene names before `name`, combining `.yarn` `after` and `montage.json` `starts.after`.
@@ -84,14 +106,14 @@ pub fn next_scene(scenes: &Scenes, first: &str, current: &str) -> Option<String>
 }
 
 /// Every scene, and the moments of the selected one. `plan` is the strip of the scene that plays.
-pub fn moments(root: &Path, scenes: &Scenes, first: &str, story: &Story, plays: &str, front: &Front, plan: Option<&Plan>) -> Vec<Row> {
+pub fn moments(scenes: &Scenes, first: &str, story: &Story, plays: &str, front: &Front, plan: Option<&Plan>) -> Vec<Row> {
     let ordered = in_order(scenes, first);
     let mut out = Vec::new();
     let mut number = 0u32;
     if front.search.is_empty() {
         for (scene, main) in &ordered {
             let name = &scene.name;
-            let has_plan = name == plays || root.join(format!("Saved/Scenes/{name}/plan.json")).exists();
+            let has_plan = name == plays || front.planned.contains(name);
             let note = if name == plays {
                 "plays now"
             } else if story.finished.contains(name) {
@@ -197,7 +219,7 @@ pub fn memories(scenes: &Scenes, first: &str, known_tags: &BTreeSet<String>, sto
     out
 }
 
-/// `Memory.Ep1.RacedWarmup` or `World.Storm` as readable words.
+/// `Memory.Chapter.MetKeeper` or `World.BridgeOpen` as readable words.
 fn says(tag: &str) -> String {
     let parts: Vec<&str> = tag.split('.').collect();
     match parts[..] {

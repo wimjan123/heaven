@@ -112,6 +112,8 @@ pub struct Front {
     pub scene: String,
     /// Feedback from the last debug action or failure.
     pub status: String,
+    /// Scenes that had a solved plan on disk when the debug screen opened.
+    pub planned: std::collections::BTreeSet<String>,
     /// The first row of a long list that can be seen.
     first: usize,
     /// Where the rows and the page tabs were in the last picture.
@@ -121,7 +123,17 @@ pub struct Front {
 
 impl Front {
     pub fn new(page: Page, scene: &str) -> Self {
-        Self { page, chosen: 0, search: String::new(), scene: scene.into(), status: String::new(), first: 0, places: Vec::new(), pages: Vec::new() }
+        Self {
+            page,
+            chosen: 0,
+            search: String::new(),
+            scene: scene.into(),
+            status: String::new(),
+            planned: Default::default(),
+            first: 0,
+            places: Vec::new(),
+            pages: Vec::new(),
+        }
     }
 
     /// Moves the selection up or down, clamping at both ends.
@@ -242,7 +254,9 @@ impl Front {
         let top = divider_y + 0.45 * em;
         let pitch = 1.62 * em;
         let fits = ((footer_top - top) / pitch).floor().max(1.0) as usize;
-        self.first = self.first.clamp((self.chosen + 3).saturating_sub(fits), self.chosen.saturating_sub(2));
+        let min_first = (self.chosen + 3).saturating_sub(fits);
+        let max_first = self.chosen.saturating_sub(2);
+        self.first = self.first.max(min_first).min(max_first).min(rows.len().saturating_sub(fits));
         let end = (self.first + fits).min(rows.len());
 
         let count_text = if rows.len() > fits {
@@ -373,5 +387,23 @@ mod tests {
         let out = fit("Hello world from a long line", 10.0, |it| it.chars().count() as f32);
         assert_eq!(out, "Hello w...");
         assert_eq!(fit("Short", 10.0, |it| it.chars().count() as f32), "Short");
+    }
+
+    #[test]
+    fn drawing_in_a_very_small_window_never_panics() {
+        let rows: Vec<Row> = (0..12).map(|i| Row::new(format!("Row {i}"), "note", Act::None)).collect();
+        for height in [40.0, 60.0, 120.0, 184.0, 210.0] {
+            for with_status in [false, true] {
+                let mut front = Front::new(Page::Tools, "First");
+                front.chosen = 6;
+                if with_status {
+                    front.status = "Status message".into();
+                }
+                let mut fonts = heaven_asset::Fonts::empty();
+                let mut strokes = Vec::new();
+                front.draw(vec2(320.0, height), "Summary", &rows, &mut Pen { fonts: &mut fonts, out: &mut strokes });
+                assert!(!strokes.is_empty());
+            }
+        }
     }
 }

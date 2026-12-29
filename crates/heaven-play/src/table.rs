@@ -265,13 +265,10 @@ impl Table {
         self.enter(name, story, now)?;
         if let Some(at) = at {
             anyhow::ensure!(self.game.play.jump(&before, at), "no way through {name} leads to {at}");
-            let second = {
-                let plan = &self.session.stage(name)?.stage.plan;
-                let second = self.game.play.second(plan);
-                self.around = around(plan, second);
-                second
-            };
-            self.place_viewer(name, second)?;
+            let plan = &self.session.stage(name)?.stage.plan;
+            let second = self.game.play.second(plan);
+            self.around = around(plan, second);
+            self.game.place_viewer(plan, second);
             self.glides = None;
         }
         Ok(())
@@ -280,43 +277,19 @@ impl Table {
     /// Seeks the active scene to `second` on its strip for the F10 debug menu, repositioning the player when on foot.
     pub fn seek_to(&mut self, second: f64) -> Result<()> {
         let name = self.scene().to_owned();
-        let actual = {
+        {
             let plan = &self.session.stage(&name)?.stage.plan;
             self.game.seek(plan, second)?;
             let actual = self.game.play.second(plan);
             self.around = around(plan, actual);
-            actual
-        };
+            self.game.place_viewer(plan, actual);
+        }
         if self.game.ride.is_some() {
             if let Some(open) = self.host.rides {
                 self.game.ride = Some(open(&self.host.root)?);
             }
         }
-        self.place_viewer(&name, actual)?;
         self.glides = None;
-        Ok(())
-    }
-
-    fn place_viewer(&mut self, name: &str, second: f64) -> Result<()> {
-        if self.game.roam.is_none() {
-            return Ok(());
-        }
-        let (lies, target) = {
-            let plan = &self.session.stage(name)?.stage.plan;
-            (plan.leaves(second), plan.place_at(second).to_owned())
-        };
-        let Some(mut lies) = lies else { return Ok(()) };
-        let start = self.game.play.scene.place.clone();
-        if target != start {
-            if let Some(across) = self.game.atlas.across(&target, &start) {
-                lies = lies.within(&across);
-            }
-            self.game.moves_to(&target);
-        }
-        if let Some(roam) = &mut self.game.roam {
-            roam.put(lies);
-            roam.walker.pitch = 0.0;
-        }
         Ok(())
     }
 
@@ -519,9 +492,9 @@ impl Table {
         } else {
             self.frame.camera = camera;
             let glide = stage.plan.glide();
-            if changed && glide > 0.0 && passed > 0.0 && before.eye.distance(camera.eye) < FAR {
+            if !debug_cut && changed && glide > 0.0 && passed > 0.0 && before.eye.distance(camera.eye) < FAR {
                 self.glides = Some((before, glide, 0.0));
-            } else if changed {
+            } else if changed || debug_cut {
                 self.frame.cut = true;
             }
             if let Some((from, whole, gone)) = self.glides {

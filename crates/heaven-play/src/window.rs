@@ -417,11 +417,16 @@ impl Playing {
         menu.notes.drain(..).for_each(|it| tell::log(&it));
     }
 
+    /// Whether automatic saves may write to the player's autosave slots. Debug mutations block autosaves until New game or Load.
+    fn autosaves(&self) -> bool {
+        !self.tries && !self.table.game.debugged
+    }
+
     /// He quits, and finds this moment back. False when it cannot be kept and he did not know that yet, so a page tells him first.
     fn leaves(&mut self) -> bool {
         // One that is still on its way can fail, and then there is something to keep after all.
         self.table.game.menu.listens();
-        let keeps = !self.tries && self.table.game.menu.is_new();
+        let keeps = self.autosaves() && self.table.game.menu.is_new();
         if keeps {
             self.keeps_itself();
         }
@@ -497,6 +502,9 @@ impl Playing {
                 self.speaker.change(self.table.score.clone());
             }
             (Some(played), Went::On) => {
+                if !aside.debug {
+                    self.table.game.debugged = false;
+                }
                 self.speaker.change(self.table.score.clone());
                 self.table.game.menu.begins(played);
             }
@@ -531,6 +539,7 @@ impl Playing {
                 aside.waits.says("Closing as soon as this is done");
             }
             WindowEvent::Resized(_) => self.resized = Some(Instant::now()),
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     aside.keys.push((format!("{code:?}"), event.state == ElementState::Pressed));
@@ -565,7 +574,7 @@ impl Playing {
         }
         self.hears();
         let paused = self.table.game.menu.is_open();
-        if paused && !std::mem::replace(&mut self.paused, paused) && !self.tries && self.table.game.menu.is_due() {
+        if paused && !std::mem::replace(&mut self.paused, paused) && self.autosaves() && self.table.game.menu.is_due() {
             self.keeps_itself();
         }
         self.paused = paused;
@@ -586,7 +595,7 @@ impl Playing {
             pads.rumble(game.ride.as_ref().filter(|_| active).map(|it| it.rumble()).unwrap_or_default());
         }
         self.table.game.notes.drain(..).for_each(|it| tell::log(&it));
-        if !self.table.game.menu.holds_back() && !self.table.game.frozen {
+        if !self.table.game.menu.holds_back() && !self.table.game.frozen && !self.table.game.is_debug_open() {
             self.goes = self.goes.take().or(self.table.over(second)?.map(Goes::On));
         }
         self.table.sounds((second - before) as f32, &mut self.orders)?;
@@ -619,6 +628,10 @@ impl Playing {
             if let Some(roam) = &mut self.table.game.roam {
                 roam.held = Held::default();
             }
+        } else if self.table.game.frozen {
+            if let Some(roam) = &mut self.table.game.roam {
+                roam.held = Held::default();
+            }
         } else if let Some(roam) = &mut self.table.game.roam {
             roam.held = held;
         }
@@ -636,7 +649,7 @@ impl Playing {
         let name = self.table.scene().to_owned();
         let table = &mut *self.table;
         let Ok(open) = table.session.stage(&name) else { return false };
-        (table.game.is_flying() || !table.game.is_directed(&open.stage.plan)) && !table.game.stands_still()
+        !table.game.stands_still() && (table.game.is_flying() || (!table.game.frozen && !table.game.is_directed(&open.stage.plan)))
     }
 
     fn look(&mut self) -> Result<()> {
@@ -685,7 +698,7 @@ impl Playing {
             }
             self.stale = false;
         }
-        if !self.tries && self.table.game.menu.settles() {
+        if self.autosaves() && self.table.game.menu.settles() {
             // Before the next picture and not after it, because the photo has no words and nobody may see it. He plays already, so the
             // disk does not hold him up.
             self.keeps_itself();
@@ -890,7 +903,7 @@ impl Playing {
                         Does::Jump => Key::Jump,
                         _ => Key::Crouch,
                     };
-                    if down && !again && !self.table.game.stands_still() && !self.table.game.is_flying() && !self.key(key)? {
+                    if down && !again && !self.table.game.stands_still() && !self.table.game.is_flying() && !self.table.game.frozen && !self.key(key)? {
                         return Ok(false);
                     }
                 }
@@ -964,8 +977,10 @@ impl Playing {
         if walks && plays {
             if self.table.game.is_flying() {
                 self.table.game.fly_look(look);
-            } else if let Some(roam) = &mut self.table.game.roam {
-                roam.look += look;
+            } else if !self.table.game.frozen {
+                if let Some(roam) = &mut self.table.game.roam {
+                    roam.look += look;
+                }
             }
         }
         Ok(true)
@@ -1207,8 +1222,10 @@ impl ApplicationHandler for Player {
         let look = turns.turn(vec2(by.x, -by.y)) * MOUSE * vec2(-1.0, 1.0);
         if open.table.game.is_flying() {
             open.table.game.fly_look(look);
-        } else if let Some(roam) = &mut open.table.game.roam {
-            roam.look += look;
+        } else if !open.table.game.frozen {
+            if let Some(roam) = &mut open.table.game.roam {
+                roam.look += look;
+            }
         }
         if by.length() > 2.0 {
             open.holds(None);
@@ -1264,18 +1281,31 @@ fn mouse(button: MouseButton) -> &'static str {
 /// What a key on the keyboard always means, whatever he put on it. `still` is with something in front of the game, and `types` is while
 /// typing into the debug search box.
 fn keys(event: &KeyEvent, still: bool, types: bool, shift: bool, ctrl_or_alt: bool) -> Vec<Key> {
-    if let winit::keyboard::Key::Named(named) = event.logical_key {
+    map_key(&event.logical_key, event.physical_key, event.text.as_deref(), event.repeat, still, types, shift, ctrl_or_alt)
+}
+
+fn map_key(
+    logical: &winit::keyboard::Key,
+    physical: PhysicalKey,
+    text: Option<&str>,
+    repeat: bool,
+    still: bool,
+    types: bool,
+    shift: bool,
+    ctrl_or_alt: bool,
+) -> Vec<Key> {
+    if let winit::keyboard::Key::Named(named) = logical {
         let mapped = match named {
-            NamedKey::Escape if !event.repeat => Some(Key::Escape),
-            NamedKey::F10 if !event.repeat => Some(Key::Debug),
+            NamedKey::Escape if !repeat => Some(Key::Escape),
+            NamedKey::F10 if !repeat => Some(Key::Debug),
             NamedKey::ArrowUp => Some(Key::Up),
             NamedKey::ArrowDown => Some(Key::Down),
             NamedKey::ArrowLeft => Some(Key::Left),
             NamedKey::ArrowRight => Some(Key::Right),
             NamedKey::PageUp => Some(Key::Far(-1)),
             NamedKey::PageDown => Some(Key::Far(1)),
-            NamedKey::Enter if !event.repeat => Some(Key::Enter),
-            NamedKey::Tab if still && !event.repeat => Some(if shift { Key::Before } else { Key::Tab }),
+            NamedKey::Enter if !repeat => Some(Key::Enter),
+            NamedKey::Tab if still && !repeat => Some(if shift { Key::Before } else { Key::Tab }),
             NamedKey::Backspace => Some(Key::Back),
             _ => None,
         };
@@ -1283,20 +1313,20 @@ fn keys(event: &KeyEvent, still: bool, types: bool, shift: bool, ctrl_or_alt: bo
             return vec![key];
         }
     }
-    if !event.repeat && matches!(event.physical_key, PhysicalKey::Code(KeyCode::F10)) {
+    if !repeat && matches!(physical, PhysicalKey::Code(KeyCode::F10)) {
         return vec![Key::Debug];
     }
     if types {
         if ctrl_or_alt {
             return Vec::new();
         }
-        return event.text.iter().flat_map(|text| text.chars()).filter(|it| !it.is_control()).map(Key::Letter).collect();
+        return text.into_iter().flat_map(|text| text.chars()).filter(|it| !it.is_control()).map(Key::Letter).collect();
     }
-    if event.repeat {
+    if repeat {
         return Vec::new();
     }
     // The place of a key counts and not what is printed on it, so numbers work on every keyboard.
-    let PhysicalKey::Code(code) = event.physical_key else { return Vec::new() };
+    let PhysicalKey::Code(code) = physical else { return Vec::new() };
     let number = match code {
         KeyCode::Digit1 | KeyCode::Numpad1 => 1,
         KeyCode::Digit2 | KeyCode::Numpad2 => 2,
@@ -1307,7 +1337,7 @@ fn keys(event: &KeyEvent, still: bool, types: bool, shift: bool, ctrl_or_alt: bo
         KeyCode::Digit7 | KeyCode::Numpad7 => 7,
         KeyCode::Digit8 | KeyCode::Numpad8 => 8,
         KeyCode::Digit9 | KeyCode::Numpad9 => 9,
-        _ => return event.text.as_ref().filter(|_| still && !ctrl_or_alt).and_then(|it| it.chars().next()).map(Key::Letter).into_iter().collect(),
+        _ => return text.filter(|_| still && !ctrl_or_alt).and_then(|it| it.chars().next()).map(Key::Letter).into_iter().collect(),
     };
     vec![Key::Number(number)]
 }
@@ -1323,5 +1353,26 @@ mod tests {
         assert!(!is_played(&StandIn::default(), false, true), "a try");
         let film = StandIn { otherwise: Some(1), ..StandIn::default() };
         assert!(!is_played(&film, false, false) && !is_played(&StandIn::new("1,2"), false, false), "answers that were given before");
+    }
+
+    #[test]
+    fn debug_key_mapping_handles_f10_tabs_and_search_typing() {
+        let named = winit::keyboard::Key::Named;
+        // F10 opens/closes debug, and repeats are ignored.
+        assert_eq!(map_key(&named(NamedKey::F10), PhysicalKey::Code(KeyCode::F10), None, false, false, false, false, false), vec![Key::Debug]);
+        assert!(map_key(&named(NamedKey::F10), PhysicalKey::Code(KeyCode::F10), None, true, true, true, false, false).is_empty());
+
+        // Tab and Shift+Tab switch pages when an overlay is open.
+        assert_eq!(map_key(&named(NamedKey::Tab), PhysicalKey::Code(KeyCode::Tab), None, false, true, true, false, false), vec![Key::Tab]);
+        assert_eq!(map_key(&named(NamedKey::Tab), PhysicalKey::Code(KeyCode::Tab), None, false, true, true, true, false), vec![Key::Before]);
+
+        // While typing in the debug search box, digits and spaces are letters, and Ctrl combos are ignored.
+        let ch_one = winit::keyboard::Key::Character("1".into());
+        assert_eq!(map_key(&ch_one, PhysicalKey::Code(KeyCode::Digit1), Some("1"), false, true, true, false, false), vec![Key::Letter('1')]);
+        assert_eq!(map_key(&ch_one, PhysicalKey::Code(KeyCode::Digit1), Some("1"), false, false, false, false, false), vec![Key::Number(1)]);
+        assert_eq!(map_key(&named(NamedKey::Space), PhysicalKey::Code(KeyCode::Space), Some(" "), false, true, true, false, false), vec![Key::Letter(' ')]);
+        let ch_a = winit::keyboard::Key::Character("a".into());
+        assert!(map_key(&ch_a, PhysicalKey::Code(KeyCode::KeyA), Some("a"), false, true, true, false, true).is_empty());
+        assert!(map_key(&ch_a, PhysicalKey::Code(KeyCode::KeyA), Some("a"), false, false, false, false, false).is_empty());
     }
 }
