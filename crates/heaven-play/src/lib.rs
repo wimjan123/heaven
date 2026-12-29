@@ -8,6 +8,7 @@ mod pack;
 mod pads;
 mod picture;
 mod place;
+mod regie;
 mod rehearse;
 mod session;
 mod shot;
@@ -20,7 +21,7 @@ mod watched;
 mod weather;
 mod window;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use heaven_render::{Fonts, Quality, RenderConfig, Settle};
@@ -190,8 +191,14 @@ impl Shot {
     }
 }
 
+/// Path to Heaven Engine's `tools/` directory (including the `regie` desktop workspace).
+pub fn tools_dir() -> PathBuf {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools");
+    path.canonicalize().unwrap_or(path)
+}
+
 /// The commands that this crate knows, for a game that has others beside them.
-pub const COMMANDS: [&str; 8] = ["play", "try", "rehearse", "sync", "shot", "film", "films", "place"];
+pub const COMMANDS: [&str; 10] = ["play", "try", "rehearse", "sync", "shot", "film", "films", "place", "regie-view", "regie-tools"];
 
 /// Does what stands on the command line, such as `play Cellar --from 12`.
 pub fn run(host: &Host, list: Vec<String>) -> Result<()> {
@@ -205,6 +212,12 @@ pub fn run(host: &Host, list: Vec<String>) -> Result<()> {
         Some("film") => film::run(host, words),
         Some("films") => batch::run(host, words),
         Some("place") => place::run(host, words),
+        Some("regie-view") => regie::run(host, words),
+        Some("regie-tools") => {
+            words.done()?;
+            println!("{}", tools_dir().display());
+            Ok(())
+        }
         other => bail!("{} is not a command. There is {}", other.unwrap_or("nothing"), COMMANDS.join(", ")),
     }
 }
