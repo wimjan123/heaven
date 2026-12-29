@@ -132,7 +132,10 @@ impl Watched {
         let offers = game.offers().into_iter().map(
             |(id, text, number, thing)| json!({"id": id, "text": text, "number": number, "at": thing.map(|it| list(it.0)), "within": thing.map(|it| it.1)}),
         );
-        let page = game.menu.reads().map(|(title, rows, chosen, says)| json!({"title": title, "rows": rows, "chosen": chosen, "says": says}));
+        let page = game
+            .debug_reads(plan)
+            .or_else(|| game.menu.reads())
+            .map(|(title, rows, chosen, says)| json!({"title": title, "rows": rows, "chosen": chosen, "says": says}));
         let ride = game.ride.as_ref().map(|it| {
             json!({
                 "stands": it.stands().map(|it| json!({"at": list(it.at), "yaw": it.yaw})),
@@ -144,6 +147,7 @@ impl Watched {
             "clock": window.second, "focus": window.focus, "grabbed": window.grabbed, "ms": window.ms,
             "scene": name, "second": second, "cue": moment.map(|it| &it.at), "past": moment.map_or(0, |it| it.past.len()),
             "over": game.play.is_over(), "directed": game.is_directed(plan), "still": game.stands_still(), "speed": game.speed,
+            "debug": game.is_debug_open(), "flying": game.is_flying(), "frozen": game.frozen,
             "page": page, "notice": game.menu.notice(), "says": game.says(plan), "prompt": game.prompt(), "offers": offers.collect::<Vec<_>>(),
             "dark": plan.dark(second), "titles": plan.titles(second).count(), "stuck": game.stuck, "wrong": table.wrong,
             "waits": moment.is_some_and(|it| game.staging.waits.contains_key(&it.at)),

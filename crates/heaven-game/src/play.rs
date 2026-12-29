@@ -203,6 +203,28 @@ impl Play {
         }
     }
 
+    /// Goes past the current line or waiting cue at once, for debugging. True when the story advanced.
+    pub fn skip_step(&mut self, plan: &Plan, out: &mut Vec<Event>) -> bool {
+        if self.held(plan).is_some() {
+            self.goes(plan, out);
+            return true;
+        }
+        match self.story.step(&self.scene) {
+            Some(Step::Line { .. } | Step::Cue { .. }) => {
+                self.rest = self.frame(plan);
+                self.did.clear();
+                self.held = None;
+                self.melts = None;
+                self.cut = true;
+                self.story.go_on(&self.scene, self.now);
+                self.steps();
+                self.tell(plan, out);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The player walks away, so the scene is over, and everything that waits for it can go on.
     pub fn leave(&mut self, out: &mut Vec<Event>) {
         self.story.finished.insert(self.scene.name.clone());

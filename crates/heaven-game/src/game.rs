@@ -2,14 +2,15 @@
 //! It needs neither a window nor a card, so a test can play it too.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::{Context, Result};
-use glam::{Affine3A, Vec2, Vec3, Vec3Swizzles, vec2};
-use heaven_asset::{Camera, Eyes, Fonts, Rect, Stroke, live, seen::Seen};
+use glam::{Affine3A, Quat, Vec2, Vec3, Vec3Swizzles, vec2};
+use heaven_asset::{Camera, Eyes, Fonts, Hand, Rect, Stroke, live, seen::Seen};
 use heaven_scene::{
     Around, Atlas, Lies, Store,
     atlas::Spot,
@@ -18,19 +19,21 @@ use heaven_scene::{
 use serde_json::Value;
 
 use crate::{
-    About, Companion, Handles, Ride, Roam, captions,
+    About, Companion, Handles, Held, Ride, Roam, captions, desk,
+    front::{self, Act, Front, Row},
     guide::Guide,
     handles::{Pressed, Tells},
-    ink::{Pen, SILVER},
-    keys::Press,
+    ink::{BONE, INK, Pen, ROSE, SILVER, with},
+    keys::{Press, spaced},
     menu::{self, Leaf, Menu},
     play::{Event, Play},
     ride::Sounds,
     roam::Aims,
-    saves::{Mark, Saved, Slot},
+    routes,
+    saves::{self, Kept, Mark, Saved, Slot},
     scene::{self, Scene, Step},
     screen::{self, Choice, Hint, Line, Screen},
-    settings::Captions,
+    settings::{self, Captions},
     staging::{Begins, Reach, Staging, Where},
     story::Story,
     traces::{Traces, World},
@@ -44,6 +47,8 @@ pub enum Key {
     /// E, or whatever he put it on.
     Use,
     Escape,
+    /// F10.
+    Debug,
     Up,
     Down,
     Left,
@@ -74,6 +79,16 @@ pub enum Wish {
     Load(Slot),
     /// Begin again from the start, with nothing done yet.
     New,
+    /// Open another scene (or restart this one), optionally jumping to a beat id.
+    Open {
+        scene: String,
+        at: Option<String>,
+        story: Box<Story>,
+    },
+    /// Seek to a second on the strip of the current scene.
+    Seek(f64),
+    /// Restore a debug checkpoint saved outside player save slots.
+    Restore(Box<Kept>),
 }
 
 /// Where the files of a game are.
@@ -191,9 +206,34 @@ pub struct Game {
     pub speed: f64,
     /// Say in every picture how long it took.
     pub times: bool,
+    /// Pause the simulation clock while allowing free camera movement.
+    pub frozen: bool,
+    /// Set by debug camera transitions so the next rendered frame cuts cleanly.
+    pub debug_cut: bool,
+    /// Set once a state-mutating F10 debug action is used, preventing autosaves from overwriting player progress.
+    pub debugged: bool,
     pub happened: Vec<Event>,
     /// The scene that was on, while nobody knows yet whether the next one works.
     before: Option<Box<Before>>,
+    home: PathBuf,
+    front: Option<Front>,
+    tags: Option<BTreeSet<String>>,
+    kept: Option<Kept>,
+    around_people: Vec<(String, Vec3)>,
+    last_camera: Camera,
+    flies: Option<Fly>,
+}
+
+/// Free camera state for the F10 debug menu.
+#[derive(Clone, Copy, Debug)]
+struct Fly {
+    at: Vec3,
+    yaw: f32,
+    pitch: f32,
+    held: Held,
+    up: bool,
+    down: bool,
+    look: Vec2,
 }
 
 /// A scene that was set aside with everything of it that is on no disk.
@@ -232,6 +272,12 @@ const THINKS: f32 = 6.0;
 const LEADS: f32 = 14.0;
 /// Seconds after which a cue goes on without what he had to do in it, for somebody who stands in for a player.
 const PATIENT: f64 = 60.0;
+/// Debug checkpoint filename stored beside settings without touching player save slots.
+const KEPT: &str = "kept.json";
+/// Playback speeds available in the debug menu.
+const SPEEDS: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+/// Base free camera speed in metres a second (multiplied by 4 while Shift is held).
+const FLY_SPEED: f32 = 6.0;
 
 /// What a plan has where at a second, before anybody drew it.
 pub fn around(plan: &Plan, second: f64) -> Around {
@@ -290,8 +336,18 @@ impl Game {
             wrong: String::new(),
             speed: 1.0,
             times: false,
+            frozen: false,
+            debug_cut: false,
+            debugged: false,
             happened: Vec::new(),
             before: None,
+            home: home.into(),
+            front: None,
+            tags: None,
+            kept: settings::load(&home.join(KEPT)),
+            around_people: Vec::new(),
+            last_camera: Camera::default(),
+            flies: None,
         };
         made.arrive(None);
         Ok(made)
@@ -316,6 +372,8 @@ impl Game {
         (self.stuck, self.seen, self.directed) = (None, None, false);
         (self.led_to, self.rustles, self.calls) = (None, Vec::new(), Vec::new());
         self.glance = Default::default();
+        self.flies = None;
+        self.frozen = false;
     }
 
     /// Goes on in another scene, at this second of the clock. When it fails, the scene that was on goes on as it was.
@@ -323,6 +381,42 @@ impl Game {
         let opened = self.open(name)?;
         self.begin(opened, story, now);
         Ok(())
+    }
+
+    /// Seeks the active scene to `second` on its strip, resetting per-cue latches and camera handoff state cleanly.
+    pub fn seek(&mut self, plan: &Plan, second: f64) -> Result<()> {
+        let before = Story { facts: self.play.story.facts.clone(), finished: self.play.story.finished.clone(), now: None };
+        let max = (f64::from(plan.frames()) / plan.fps().max(1.0) - 0.05).max(0.0);
+        let target = second.clamp(0.0, max);
+        anyhow::ensure!(self.play.seek(&before, plan, target), "no way through {} leads to {target:.1} s", self.play.scene.name);
+        (self.came, self.handled, self.rides, self.cuts, self.seen, self.directed) = (None, None, None, None, None, false);
+        self.guide.starts_over();
+        let scene = self.play.scene.name.clone();
+        self.takes_up(&scene, None);
+        self.debug_cut = true;
+        Ok(())
+    }
+
+    /// Places the walking player where `plan` leaves them at `second`, switching ground maps across connected places as needed.
+    pub fn place_viewer(&mut self, plan: &Plan, second: f64) {
+        if self.roam.is_none() {
+            return;
+        }
+        let Some(mut lies) = plan.leaves(second) else { return };
+        let target = plan.place_at(second).to_owned();
+        let start = self.play.scene.place.clone();
+        if target != start {
+            if let Some(across) = self.atlas.across(&target, &start) {
+                lies = lies.within(&across);
+            }
+        }
+        self.moves_to(&target);
+        if let Some(roam) = &mut self.roam {
+            roam.put(lies);
+            roam.walker.pitch = 0.0;
+            roam.look = Vec2::ZERO;
+        }
+        (self.seen, self.directed) = (None, false);
     }
 
     /// The same in a scene that is open already, so nothing can go wrong any more.
@@ -344,6 +438,9 @@ impl Game {
         }
         (self.rides, self.parked) = (None, Value::Null);
         self.looks.clear();
+        self.front = None;
+        self.flies = None;
+        self.frozen = false;
         self.arrive(Some(was));
     }
 
@@ -499,12 +596,132 @@ impl Game {
 
     /// While something stands in front of it, the game stands still.
     pub fn stands_still(&self) -> bool {
-        self.menu.is_open()
+        self.front.is_some() || self.menu.is_open()
+    }
+
+    /// Whether the F10 debug screen is currently open.
+    pub fn is_debug_open(&self) -> bool {
+        self.front.is_some()
+    }
+
+    /// Whether printable keyboard input should go to the debug search box.
+    pub fn types(&self) -> bool {
+        self.front.is_some()
+    }
+
+    /// Whether the debug free camera is active.
+    pub fn is_flying(&self) -> bool {
+        self.flies.is_some()
+    }
+
+    /// The debug free camera, when active.
+    pub fn fly_camera(&self) -> Option<Camera> {
+        let fly = self.flies?;
+        let turn = Quat::from_rotation_z(fly.yaw) * Quat::from_rotation_x(fly.pitch);
+        Some(Camera { eye: fly.at, turn, width: 85.0_f32.to_radians(), lens: None })
+    }
+
+    /// Updates movement inputs for the free camera.
+    pub fn fly_input(&mut self, held: Held, up: bool, down: bool) {
+        if let Some(fly) = &mut self.flies {
+            (fly.held, fly.up, fly.down) = (held, up, down);
+        }
+    }
+
+    /// Adds yaw and pitch look deltas to the free camera.
+    pub fn fly_look(&mut self, look: Vec2) {
+        if let Some(fly) = &mut self.flies {
+            fly.look += look;
+        }
+    }
+
+    /// Advances the free camera using wall-clock seconds, even while scene time is frozen.
+    pub fn step_fly(&mut self, seconds: f32) {
+        let Some(fly) = &mut self.flies else { return };
+        let way = fly.held.goes();
+        let look = std::mem::take(&mut fly.look);
+        fly.yaw = crate::walker::around(fly.yaw + look.x);
+        fly.pitch = (fly.pitch + look.y).clamp(-1.5, 1.5);
+        let ahead = heaven_scene::atlas::ahead(fly.yaw) * fly.pitch.cos() + Vec3::Z * fly.pitch.sin();
+        let right = heaven_scene::atlas::ahead(fly.yaw - std::f32::consts::FRAC_PI_2);
+        let rise = f32::from(fly.up) - f32::from(fly.down);
+        let speed = FLY_SPEED * if fly.held.hurries { 4.0 } else { 1.0 };
+        fly.at += (ahead * way.y + right * way.x + Vec3::Z * rise) * speed * seconds;
+    }
+
+    /// Identifies the active overlay page so held keys and sticks reset cleanly across transitions.
+    pub fn page(&self) -> u64 {
+        let mut sum = DefaultHasher::new();
+        (self.menu.page(), self.front.as_ref().map(|it| it.page), self.flies.is_some()).hash(&mut sum);
+        sum.finish()
+    }
+
+    /// Displays a status or error message on the F10 debug screen, opening it if closed.
+    pub fn debug_notice(&mut self, message: impl Into<String>) {
+        if self.front.is_none() {
+            let mut front = Front::new(front::Page::Scenes, &self.play.scene.name);
+            front.planned = desk::planned_scenes(&self.files.root, &self.scenes);
+            self.front = Some(front);
+        }
+        if let Some(front) = &mut self.front {
+            front.status = message.into();
+        }
+    }
+
+    /// What stands on the F10 debug screen, for automated inspection via `--tells`.
+    pub fn debug_reads(&self, plan: &Plan) -> Option<(String, Vec<(String, String)>, usize, String)> {
+        let front = self.front.as_ref()?;
+        let rows = self.debug_rows(front, plan);
+        let chosen = front.chosen.min(rows.len().saturating_sub(1));
+        let note = if front.status.is_empty() { front.search.clone() } else { front.status.clone() };
+        Some((format!("Debug - {}", front.page.title()), rows.into_iter().map(|it| (it.text, it.note)).collect(), chosen, note))
+    }
+
+    /// One-line telemetry summary for the F10 debug header.
+    pub fn summary(&self, plan: &Plan) -> String {
+        let second = self.play.second(plan);
+        let beat = self.play.story.now.as_ref().map_or("end", |it| it.at.as_str());
+        let place = self.current_place();
+        let (at, yaw_deg) = if let Some(fly) = &self.flies {
+            (fly.at, (-fly.yaw.to_degrees()).rem_euclid(360.0))
+        } else if let Some(roam) = &self.roam {
+            (roam.walker.feet, (-roam.walker.yaw.to_degrees()).rem_euclid(360.0))
+        } else {
+            let ahead = self.last_camera.turn * Vec3::Y;
+            (self.last_camera.eye, (-crate::walker::course(ahead).to_degrees()).rem_euclid(360.0))
+        };
+        let mode = if self.flies.is_some() {
+            "Fly"
+        } else if self.is_directed(plan) {
+            "Directed"
+        } else if self.ride.as_ref().is_some_and(|it| it.stands().is_some()) {
+            "Ride"
+        } else {
+            "Free"
+        };
+        let frozen = if self.frozen { "  FROZEN" } else { "" };
+        format!(
+            "{}  {}:{:02} ({beat})  |  {place}  [{:.1}, {:.1}, {:.1}]  {:.0} deg  |  {mode}  {}x{frozen}",
+            self.play.scene.name,
+            second as u32 / 60,
+            second as u32 % 60,
+            at.x,
+            at.y,
+            at.z,
+            yaw_deg,
+            self.speed
+        )
+    }
+
+    /// Telemetry HUD line shown in the corner when `times` is enabled.
+    pub fn hud_note(&self, plan: &Plan, frame_ms: f64, longest: (f64, f64), vram_mb: u64) -> String {
+        let fps = if frame_ms > 0.05 { 1000.0 / frame_ms } else { 0.0 };
+        format!("{frame_ms:.1} ms ({fps:.0} fps), max {:.1} ms at {:.1}s  |  {}  |  {vram_mb} MB", longest.0 * 1000.0, longest.1, self.summary(plan))
     }
 
     /// Whoever plays went away, so the game waits for him on its first page. A page that is there already stays.
     pub fn rests(&mut self) {
-        if !self.menu.is_open() {
+        if !self.stands_still() {
             self.menu.show(Leaf::Pause);
         }
     }
@@ -512,6 +729,7 @@ impl Game {
     /// Lets the player walk until this second of the clock, and then the story. Call it before the picture of that second. `around` says
     /// where everybody was in the last one.
     pub fn until(&mut self, plan: &Plan, now: f64, around: &Around) {
+        self.around_people.clone_from(&around.people);
         self.place(plan);
         let seconds = (now - self.walked).clamp(0.0, 0.25) as f32;
         self.walked = now;
@@ -1077,12 +1295,36 @@ impl Game {
     }
 
     pub fn key(&mut self, plan: &Plan, key: Key) -> Option<Wish> {
+        if self.front.is_some() {
+            return self.key_in_front(plan, key);
+        }
         if self.menu.is_open() {
+            if key == Key::Debug && !self.menu.tries() && !self.menu.busy && !self.menu.waits() {
+                self.menu.key(Key::Shut);
+                self.show_debug(plan, front::Page::Scenes);
+                return None;
+            }
             let turned = self.menu.key(key);
             return self.turned(turned);
         }
+        if self.flies.is_some() {
+            if matches!(key, Key::Debug | Key::Escape) {
+                self.flies = None;
+                self.debug_cut = true;
+            }
+            return None;
+        }
+        if self.frozen {
+            match key {
+                Key::Escape => self.rests(),
+                Key::Debug => self.show_debug(plan, front::Page::Scenes),
+                _ => {}
+            }
+            return None;
+        }
         match key {
             Key::Escape => self.rests(),
+            Key::Debug => self.show_debug(plan, front::Page::Scenes),
             Key::Number(number) => self.answer(plan, number),
             Key::Up => self.menu.list.step(-1),
             Key::Down => self.menu.list.step(1),
@@ -1131,13 +1373,23 @@ impl Game {
     }
 
     pub fn point(&mut self, at: Vec2) {
+        if let Some(front) = &mut self.front {
+            front.point(at);
+            return;
+        }
         self.menu.point(at);
     }
 
     pub fn click(&mut self, plan: &Plan, at: Vec2) -> Option<Wish> {
+        if let Some(front) = &mut self.front {
+            return front.click(at).then(|| self.key_in_front(plan, Key::Enter)).flatten();
+        }
         if self.menu.is_open() {
             let turned = self.menu.click(at);
             return self.turned(turned);
+        }
+        if self.flies.is_some() || self.frozen {
+            return None;
         }
         match self.screen.answer_at(at) {
             Some(number) => self.answer(plan, number),
@@ -1147,9 +1399,335 @@ impl Game {
         None
     }
 
+    fn show_debug(&mut self, plan: &Plan, page: front::Page) {
+        if self.tags.is_none() {
+            self.tags = Some(desk::tags(&self.files.root));
+        }
+        let mut front = Front::new(page, &self.play.scene.name);
+        front.planned = desk::planned_scenes(&self.files.root, &self.scenes);
+        front.chosen = self.debug_rows(&front, plan).iter().rposition(|row| row.here).unwrap_or(0);
+        self.front = Some(front);
+    }
+
+    fn key_in_front(&mut self, plan: &Plan, key: Key) -> Option<Wish> {
+        let mut front = self.front.take()?;
+        let rows = self.debug_rows(&front, plan);
+        match front.press(key, rows.len()) {
+            front::Turned::Shut => return None,
+            front::Turned::Picks => {
+                let Some(act) = rows.get(front.chosen).map(|row| row.act.clone()) else {
+                    self.front = Some(front);
+                    return None;
+                };
+                return self.debug_act(plan, act, 0, front);
+            }
+            front::Turned::Turns(by) => {
+                let Some(act) = rows.get(front.chosen).map(|row| row.act.clone()) else {
+                    self.front = Some(front);
+                    return None;
+                };
+                if matches!(act, Act::Speed | Act::Freeze | Act::Times | Act::Fact(_) | Act::Over(_)) {
+                    return self.debug_act(plan, act, by, front);
+                }
+            }
+            front::Turned::Stays => {}
+        }
+        self.front = Some(front);
+        None
+    }
+
+    fn debug_act(&mut self, plan: &Plan, act: Act, by: i64, mut front: Front) -> Option<Wish> {
+        match act {
+            Act::Show(scene) => {
+                (front.scene, front.search, front.status) = (scene, String::new(), String::new());
+            }
+            Act::Go { scene, at } => {
+                self.debugged = true;
+                let map = desk::scene_map(&self.scenes);
+                let story = routes::pretend(&map, &self.play.story, &scene);
+                return Some(Wish::Open { scene, at, story: Box::new(story) });
+            }
+            Act::Spot { place, spot } => {
+                self.debugged = true;
+                self.go_to_spot(plan, &place, &spot);
+                return None;
+            }
+            Act::Beside(who) => {
+                self.debugged = true;
+                self.go_beside(plan, &who);
+                return None;
+            }
+            Act::Fact(tag) => {
+                self.debugged = true;
+                if self.play.story.facts.iter().any(|it| it == tag) {
+                    self.play.story.facts.forget(&tag);
+                } else {
+                    self.play.story.facts.learn(&tag);
+                }
+            }
+            Act::Forget => {
+                self.debugged = true;
+                self.play.story.facts = Default::default();
+                self.play.story.finished.clear();
+                front.status = "Cleared all memories and finished scenes.".into();
+            }
+            Act::Over(name) => {
+                self.debugged = true;
+                if !self.play.story.finished.remove(&name) {
+                    self.play.story.finished.insert(name);
+                }
+            }
+            Act::Speed => {
+                let at = SPEEDS.iter().position(|it| (*it - self.speed).abs() < 1e-6).unwrap_or(2) as i64;
+                let next = if by == 0 { (at + 1).rem_euclid(SPEEDS.len() as i64) } else { (at + by).clamp(0, SPEEDS.len() as i64 - 1) };
+                self.speed = SPEEDS[next as usize];
+            }
+            Act::Freeze => {
+                self.frozen = !self.frozen;
+                if let Some(roam) = &mut self.roam {
+                    roam.look = Vec2::ZERO;
+                    roam.held = Held::default();
+                }
+            }
+            Act::Fly => {
+                if self.flies.is_some() {
+                    self.flies = None;
+                } else {
+                    self.start_fly();
+                }
+                self.debug_cut = true;
+                return None;
+            }
+            Act::Times => self.times = !self.times,
+            Act::Skip => {
+                self.debugged = true;
+                if self.play.skip_step(plan, &mut self.happened) {
+                    self.came = None;
+                } else if !self.listed().is_empty() {
+                    self.answer(plan, 1);
+                } else {
+                    let open = self.play.story.open(&self.play.scene);
+                    if let Some(id) = open.iter().find(|it| !it.once).or_else(|| open.first()).map(|it| it.id.clone()) {
+                        self.play.answer(plan, &id, &mut self.happened);
+                    }
+                }
+                return None;
+            }
+            Act::Seek(delta) => {
+                self.debugged = true;
+                let target = (self.play.second(plan) + delta).max(0.0);
+                return Some(Wish::Seek(target));
+            }
+            Act::Restart => {
+                self.debugged = true;
+                let scene = self.play.scene.name.clone();
+                let map = desk::scene_map(&self.scenes);
+                let story = routes::pretend(&map, &self.play.story, &scene);
+                return Some(Wish::Open { scene, at: None, story: Box::new(story) });
+            }
+            Act::NextScene(scene) => {
+                self.debugged = true;
+                let map = desk::scene_map(&self.scenes);
+                let story = routes::pretend(&map, &self.play.story, &scene);
+                return Some(Wish::Open { scene, at: None, story: Box::new(story) });
+            }
+            Act::Keep => {
+                let kept = Kept {
+                    place: spaced(&self.play.scene.name),
+                    played: self.menu.played,
+                    at: saves::now(),
+                    scene: self.play.scene.name.clone(),
+                    saved: self.save(),
+                    ..Kept::default()
+                };
+                match settings::save(&self.home.join(KEPT), &kept) {
+                    Ok(()) => {
+                        front.status = format!("Saved debug checkpoint at {}.", checkpoint_label(&kept));
+                        self.kept = Some(kept);
+                    }
+                    Err(why) => front.status = format!("Could not save checkpoint: {why:#}"),
+                }
+            }
+            Act::Back => {
+                if let Some(kept) = self.kept.clone() {
+                    self.debugged = true;
+                    return Some(Wish::Restore(Box::new(kept)));
+                }
+                front.status = "No debug checkpoint saved yet.".into();
+            }
+            Act::Where => {
+                let report = self.debug_report(plan);
+                println!("{report}");
+                front.status = format!("Printed to terminal: {}", self.summary(plan));
+            }
+            Act::None => {}
+        }
+        self.front = Some(front);
+        None
+    }
+
+    fn current_place(&self) -> &str {
+        self.roam.as_ref().map_or(self.play.scene.place.as_str(), |it| it.ground.name.as_str())
+    }
+
+    fn start_fly(&mut self) {
+        let camera = self.last_camera;
+        let ahead = camera.turn * Vec3::Y;
+        let yaw = crate::walker::course(ahead);
+        let pitch = ahead.z.clamp(-1.0, 1.0).asin().clamp(-1.5, 1.5);
+        self.flies = Some(Fly { at: camera.eye, yaw, pitch, held: Held::default(), up: false, down: false, look: Vec2::ZERO });
+    }
+
+    fn go_to_spot(&mut self, plan: &Plan, place: &str, name: &str) {
+        let here = self.current_place().to_owned();
+        let Some(mut spot) = self.atlas.find(place).and_then(|it| it.spots.get(name)).cloned() else { return };
+        let on_foot = !self.is_directed(plan) && self.roam.is_some() && self.ride.as_ref().is_none_or(|it| it.stands().is_none());
+        if on_foot {
+            if place != here {
+                self.moves_to(place);
+            }
+            if let Some(roam) = &mut self.roam {
+                if roam.ground.name != place {
+                    if let Some(across) = self.atlas.across(&roam.ground.name, place) {
+                        spot.lies = spot.lies.within(&across);
+                    }
+                }
+                roam.put(spot.lies);
+                roam.walker.pitch = 0.0;
+            }
+            self.flies = None;
+        } else {
+            if place != here {
+                if let Some(across) = self.atlas.across(&here, place) {
+                    spot.lies = spot.lies.within(&across);
+                }
+            }
+            self.flies = Some(Fly {
+                at: spot.lies.at + Vec3::Z * crate::walker::EYES,
+                yaw: spot.lies.yaw,
+                pitch: 0.0,
+                held: Held::default(),
+                up: false,
+                down: false,
+                look: Vec2::ZERO,
+            });
+        }
+        self.debug_cut = true;
+    }
+
+    fn go_beside(&mut self, plan: &Plan, who: &str) {
+        let Some(at) = self.around_people.iter().find(|(name, _)| name == who).map(|(_, at)| *at) else { return };
+        let on_foot = !self.is_directed(plan) && self.roam.is_some() && self.ride.as_ref().is_none_or(|it| it.stands().is_none());
+        if on_foot {
+            if let Some(roam) = &mut self.roam {
+                let offset = (roam.walker.feet - at).with_z(0.0).normalize_or(Vec3::NEG_Y) * 1.25;
+                let near = crate::roam::beside(roam, at + offset, 0.3).unwrap_or(at + offset);
+                roam.put(Lies::new(near, crate::walker::course(at - near)));
+                roam.walker.pitch = 0.0;
+            }
+            self.flies = None;
+        } else {
+            let offset = (self.last_camera.eye - at).with_z(0.0).normalize_or(Vec3::NEG_Y) * 1.6;
+            let eye = at + offset + Vec3::Z * crate::walker::EYES;
+            let way = (at + Vec3::Z * 1.45) - eye;
+            let yaw = crate::walker::course(way);
+            let pitch = way.z.atan2(way.xy().length()).clamp(-1.4, 1.4);
+            self.flies = Some(Fly { at: eye, yaw, pitch, held: Held::default(), up: false, down: false, look: Vec2::ZERO });
+        }
+        self.debug_cut = true;
+    }
+
+    fn debug_report(&self, plan: &Plan) -> String {
+        let second = self.play.second(plan);
+        let beat = self.play.story.now.as_ref().map_or("end", |it| it.at.as_str());
+        let place = self.current_place();
+        let eye = self.fly_camera().map_or(self.last_camera.eye, |it| it.eye);
+        let feet = self.roam.as_ref().map(|it| it.walker.feet);
+        let facts: Vec<&str> = self.play.story.facts.iter().filter(|it| !it.starts_with("Talk.")).collect();
+        let feet_text = feet.map_or_else(|| "none".into(), |it| format!("[{:.3}, {:.3}, {:.3}]", it.x, it.y, it.z));
+        let yaw_deg = self.roam.as_ref().map_or_else(
+            || (-crate::walker::course(self.last_camera.turn * Vec3::Y).to_degrees()).rem_euclid(360.0),
+            |it| (-it.walker.yaw.to_degrees()).rem_euclid(360.0),
+        );
+        format!(
+            "[debug] scene={} second={:.2} beat={} place={} feet={} bearing={:.1} eye=[{:.3}, {:.3}, {:.3}] speed={}x frozen={} flying={} facts={:?}",
+            self.play.scene.name,
+            second,
+            beat,
+            place,
+            feet_text,
+            yaw_deg,
+            eye.x,
+            eye.y,
+            eye.z,
+            self.speed,
+            self.frozen,
+            self.flies.is_some(),
+            facts
+        )
+    }
+
+    fn debug_rows(&self, front: &Front, plan: &Plan) -> Vec<Row> {
+        match front.page {
+            front::Page::Scenes => desk::moments(&self.scenes, &self.about.first, &self.play.story, &self.play.scene.name, front, Some(plan)),
+            front::Page::Places => desk::spots(&self.atlas, self.current_place(), front),
+            front::Page::People => {
+                let origin = self.fly_camera().map_or_else(|| self.roam.as_ref().map_or(self.last_camera.eye, |it| it.walker.feet), |it| it.eye);
+                let mut people: Vec<_> = self.around_people.iter().map(|(name, at)| (name, *at, at.distance(origin))).collect();
+                people.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(b.0)));
+                let mut out: Vec<Row> = people
+                    .into_iter()
+                    .filter(|(name, ..)| front.fits(name))
+                    .map(|(name, at, far)| {
+                        Row::new(format!("{name}   [{:.1}, {:.1}, {:.1}]", at.x, at.y, at.z), format!("{far:.1} m"), Act::Beside(name.clone()))
+                    })
+                    .collect();
+                if out.is_empty() && front.search.is_empty() {
+                    out.push(Row::new("No other people in this moment", "", Act::None));
+                }
+                out
+            }
+            front::Page::Memory => {
+                let empty = BTreeSet::new();
+                let known = self.tags.as_ref().unwrap_or(&empty);
+                desk::memories(&self.scenes, &self.about.first, known, &self.play.story, front)
+            }
+            front::Page::Tools => {
+                let second = self.play.second(plan);
+                let total = f64::from(plan.frames()) / plan.fps().max(1.0);
+                let step_label = self.play.story.now.as_ref().map_or_else(|| "none".into(), |it| it.at.clone());
+                let kept_label = self.kept.as_ref().map_or_else(|| "-".into(), checkpoint_label);
+                let mut out = vec![
+                    Row::new("Playback speed (Left / Right)", format!("{}x", self.speed), Act::Speed),
+                    Row::new("Freeze scene simulation", desk::tick(self.frozen), Act::Freeze),
+                    Row::new("Free camera (WASD, Space/C, Shift fast, F10 exit)", desk::tick(self.flies.is_some()), Act::Fly),
+                    Row::new("Show frame times and telemetry HUD", desk::tick(self.times), Act::Times),
+                    Row::new(format!("Skip current step ({step_label})"), "step", Act::Skip),
+                    Row::new("Seek forward +10 s", format!("-> {}", format_clock((second + 10.0).min(total))), Act::Seek(10.0)),
+                    Row::new("Seek backward -10 s", format!("-> {}", format_clock((second - 10.0).max(0.0))), Act::Seek(-10.0)),
+                    Row::new(format!("Restart {}", spaced(&self.play.scene.name)), "0:00", Act::Restart),
+                ];
+                if let Some(next) = desk::next_scene(&self.scenes, &self.about.first, &self.play.scene.name) {
+                    out.push(Row::new(format!("Jump to next scene ({})", spaced(&next)), "next", Act::NextScene(next)));
+                }
+                out.push(Row::new("Keep debug checkpoint", "", Act::Keep));
+                out.push(Row::new(format!("Restore debug checkpoint ({kept_label})"), "", Act::Back));
+                out.push(Row::new("Print debug state and coordinates", "", Act::Where));
+                out.retain(|it| front.fits(&format!("{} {}", it.text, it.note)));
+                out
+            }
+        }
+    }
+
     /// The view of this picture. `staged` is that of the staging, and `seconds` passed since the last picture. True when somebody else has
     /// the view than in the picture before.
     pub fn view(&mut self, plan: &Plan, staged: Camera, around: &Around, seconds: f32) -> (Camera, bool) {
+        let (camera, changed) = self.own_view(plan, staged, around, seconds);
+        self.last_camera = camera;
+        (camera, changed)
+    }
+
+    fn own_view(&mut self, plan: &Plan, staged: Camera, around: &Around, seconds: f32) -> (Camera, bool) {
         let directed = self.is_directed(plan);
         let others: Vec<Vec3> = around.people.iter().map(|it| it.1).collect();
         if directed {
@@ -1234,11 +1812,35 @@ impl Game {
             faces: &faces,
             dark: plan.dark(second).max(self.cuts.as_ref().map_or(0.0, |it| (1.0 - (2.0 * it.0 / CUTS - 1.0).abs()) * 2.0).min(1.0)),
             thought: self.guide.thinks().filter(|_| !self.menu.settings.alone),
-            covered: self.stands_still(),
+            covered: self.stands_still() || self.flies.is_some(),
             hints: &hints,
         };
         let passed = if self.stands_still() { 0.0 } else { passed };
         self.screen.draw(&screen::Page { size, caption }, &now, &keys, plan.titles(second), passed, out);
+        if !self.stands_still() && (self.flies.is_some() || self.frozen) {
+            let banner = match (self.flies.is_some(), self.frozen) {
+                (true, true) => "FREE CAMERA | FROZEN   WASD move, Space/C up/down, Shift fast, F10 exit",
+                (true, false) => "FREE CAMERA   WASD move, Space/C up/down, Shift fast, F10 exit",
+                (false, true) => "SIMULATION FROZEN   F10 -> Tools to resume",
+                (false, false) => "",
+            };
+            let mut pen = Pen { fonts: &mut self.screen.fonts, out };
+            let em = (0.018 * size.y).clamp(12.0, 20.0);
+            let wide = pen.wide(banner, Hand::Reading, em);
+            let pad = vec2(0.7 * em, 0.4 * em);
+            let top = if self.times { 2.55 * em } else { 0.65 * em };
+            let low = vec2(size.x - wide - 2.0 * pad.x - 0.8 * em, top);
+            let rect = Rect::new(low, low + vec2(wide + 2.0 * pad.x, em + 2.0 * pad.y));
+            pen.out.push(Stroke::Plain { rect, ink: with(INK, 0.76) });
+            pen.out.push(Stroke::Plain { rect: Rect::new(low, vec2(low.x + 3.0, rect.high.y)), ink: ROSE });
+            pen.write(banner, Hand::Reading, em, vec2(low.x + pad.x, low.y + pad.y + 0.8 * em), BONE);
+        }
+        if let Some(mut front) = self.front.take() {
+            let summary = self.summary(plan);
+            let rows = self.debug_rows(&front, plan);
+            front.draw(size, &summary, &rows, &mut Pen { fonts: &mut self.screen.fonts, out });
+            self.front = Some(front);
+        }
         self.menu.draw(size, captions.line(), &mut Pen { fonts: &mut self.screen.fonts, out });
         eyes
     }
@@ -1317,9 +1919,25 @@ impl Game {
 
     /// A line in the corner, for how long a picture took.
     pub fn note(&mut self, text: &str, size: Vec2, out: &mut Vec<Stroke>) {
-        let em = 0.022 * size.y;
-        Pen { fonts: &mut self.screen.fonts, out }.write(text, heaven_asset::Hand::Reading, em, vec2(em, 1.5 * em), SILVER);
+        let em = (0.018 * size.y).clamp(12.0, 20.0);
+        let mut pen = Pen { fonts: &mut self.screen.fonts, out };
+        let wide = pen.wide(text, Hand::Reading, em);
+        let pad = vec2(0.6 * em, 0.35 * em);
+        let low = vec2(0.6 * em, 0.55 * em);
+        let rect = Rect::new(low, low + vec2(wide + 2.0 * pad.x, em + 2.0 * pad.y));
+        pen.out.push(Stroke::Plain { rect, ink: with(INK, 0.74) });
+        pen.write(text, Hand::Reading, em, vec2(low.x + pad.x, low.y + pad.y + 0.8 * em), SILVER);
     }
+}
+
+fn format_clock(second: f64) -> String {
+    let cur = second.max(0.0) as u32;
+    format!("{}:{:02}", cur / 60, cur % 60)
+}
+
+fn checkpoint_label(kept: &Kept) -> String {
+    let beat = kept.saved.story.now.as_ref().map(|it| it.at.as_str()).unwrap_or("end");
+    format!("{} ({beat})", kept.place)
 }
 
 /// Whether somebody talks at this second of the strip. A caption waits for the voice and stays a moment after it.
