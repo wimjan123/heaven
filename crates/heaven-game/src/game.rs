@@ -741,7 +741,7 @@ impl Game {
             let happened = self.drives(plan, Some(seconds));
             self.guides(plan, around, seconds);
             if self.ride.as_ref().is_none_or(|it| it.stands().is_none()) && !held {
-                self.walk(seconds, around);
+                self.walk(plan, seconds, around);
             }
             self.treads(seconds);
             self.wait(now, around, &happened);
@@ -750,6 +750,9 @@ impl Game {
         } else {
             if let Some(ride) = &mut self.ride {
                 ride.clear_feedback();
+            }
+            if let Some(roam) = &mut self.roam {
+                roam.walker.straighten();
             }
             // Wherever the staging has him meanwhile, no track leads there.
             self.traces.lifts();
@@ -919,7 +922,7 @@ impl Game {
                 // His body goes along, and his eyes keep turning against the way it faces.
                 let look = std::mem::take(&mut roam.look);
                 let turned = crate::walker::around(lies.yaw - was.map_or(lies.yaw, |it| it.yaw));
-                roam.walker.carried(lies.at, look, turned);
+                roam.walker.carried(lies.at, look, turned, seconds);
             }
             (None, Some(lies)) => roam.put(lies),
             (None, None) => {}
@@ -935,7 +938,14 @@ impl Game {
         }
     }
 
-    fn walk(&mut self, seconds: f32, around: &Around) {
+    /// Whose hands are shown in this picture. The next cue can be waiting while the previous one still plays.
+    pub fn staged_hands(&self, plan: &Plan) -> Option<bool> {
+        let beat = plan.beat_at(self.play.second(plan))?;
+        self.staging.hands.get(&plan.beats()[beat].id).copied()
+    }
+
+    fn walk(&mut self, plan: &Plan, seconds: f32, around: &Around) {
+        let staged = self.staged_hands(plan).is_some();
         let Some(roam) = &mut self.roam else { return };
         let others: Vec<Vec3> = around.people.iter().map(|it| it.1).collect();
         roam.staged(&around.things);
@@ -947,6 +957,13 @@ impl Game {
         }
         self.directed = false;
         if seconds > 0.0 {
+            // A ride can already have his body while he is still on foot.
+            roam.walker.leans_over = self.traces.drawn_feet
+                && !staged
+                && !self
+                    .ride
+                    .as_ref()
+                    .is_some_and(|ride| ride.view().is_some() || !ride.bends_on_foot() && ride.mounts().iter().any(|(who, _)| who == &roam.walker.gait.name));
             roam.tick(&others, seconds);
         }
     }
@@ -1719,6 +1736,19 @@ impl Game {
         }
     }
 
+    /// Keep a rider's head with his view while he straightens up. The grips and soles stay on the ride.
+    pub fn mounts(&self) -> Vec<(String, heaven_scene::Mount)> {
+        let mut mounts = self.ride.as_ref().map(|it| it.mounts()).unwrap_or_default();
+        if let Some(roam) = &self.roam {
+            for (who, mount) in &mut mounts {
+                if *who == roam.walker.gait.name {
+                    roam.walker.bend_mount(mount);
+                }
+            }
+        }
+        mounts
+    }
+
     /// The view of this picture. `staged` is that of the staging, and `seconds` passed since the last picture. True when somebody else has
     /// the view than in the picture before.
     pub fn view(&mut self, plan: &Plan, staged: Camera, around: &Around, seconds: f32) -> (Camera, bool) {
@@ -1743,11 +1773,12 @@ impl Game {
                 let aside = crate::walker::around(it.walker.yaw - self.ride.as_ref().and_then(|it| it.stands()).map_or(it.walker.yaw, |it| it.yaw));
                 glam::Quat::from_rotation_z(aside) * glam::Quat::from_rotation_x(it.walker.pitch)
             });
-            return (Camera { turn: view.turn * head, ..view }, changed);
+            let eye = view.eye + roam.map_or(Vec3::ZERO, |it| it.walker.bow());
+            return (Camera { eye, turn: view.turn * head, ..view }, changed);
         }
         if changed {
             // The story turned within this picture, and he has not walked since.
-            self.walk(0.0, around);
+            self.walk(plan, 0.0, around);
         }
         let own = self.roam.as_mut().map_or(staged, |it| it.view(&others, seconds));
         (self.handles.as_ref().map_or(own, |it| it.view(own)), changed)

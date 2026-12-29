@@ -65,6 +65,21 @@ pub struct Goes {
     pub rode: Option<Affine3A>,
 }
 
+impl Goes {
+    /// Forward travel of the eyes for a full bend in metres, within the
+    /// clearance of the head even at the widest sway of a step.
+    pub const LEAN: f32 = 0.165;
+    /// Radians the chest tips forward when the eyes are this far ahead.
+    pub const BEND: f32 = 0.46;
+
+    /// A sideways sway or a closer look at an object at eye height is not a bow.
+    fn bow(&self) -> f32 {
+        let reach = (self.eyes - self.feet).dot(Quat::from_rotation_z(self.faces) * AHEAD);
+        let down = -(self.looks * AHEAD).z;
+        (reach / Self::LEAN).clamp(0.0, 1.0) * smooth((down - 0.65) / 0.25)
+    }
+}
+
 /// The steps of somebody who walks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Beat {
@@ -114,6 +129,8 @@ pub struct Own {
     sinks: Spring<f32>,
     /// How much of a nod his back makes room for, and not his hips.
     bows: Spring<f32>,
+    /// How far his back has followed a downward look.
+    bend: f32,
     pose: Pose,
     posed: Posed,
     /// Who had him in the last picture, and how he was seen in it.
@@ -177,6 +194,7 @@ impl Own {
             hangs: None,
             sinks: Spring::default(),
             bows: Spring::default(),
+            bend: 0.0,
             had: None,
             shown: None,
             moves,
@@ -263,6 +281,7 @@ impl Own {
                 None => self.walker.stand(&now, &ground),
             }
             (self.walks, self.sinks, self.bows) = (true, Spring::default(), Spring::default());
+            self.bend = to.bow();
         }
         let was = self.walker.phase();
         let hangs = moves.leaps.is_none() && (to.air.flies.is_some() || to.air.hauls.is_some());
@@ -348,7 +367,11 @@ impl Own {
         pose.place(&human.skeleton, &mut posed);
         // Somebody whose eyes are low bends his back as well as his knees.
         let low = human.hips(&posed).z + self.over - to.eyes.z;
-        let folds = FOLDS.0 * smooth(low / FOLDS.1);
+        // Even when he turns round in one picture, straighten at the pace of the eyes (one metre a second).
+        let limit = dt / Goes::LEAN;
+        self.bend += (to.bow() - self.bend).clamp(-limit, limit);
+        let bow = self.bend;
+        let folds = (FOLDS.0 * smooth(low / FOLDS.1)).max(Goes::BEND * bow);
         if folds > 1e-4 {
             let left = Quat::from_rotation_z(to.faces) * Vec3::X;
             let each = Quat::from_axis_angle(left, 0.5 * folds);
@@ -359,12 +382,19 @@ impl Own {
                 human.stand(&mut pose, &posed, *bone, each * posed.bone(*bone).turn);
                 pose.place(&human.skeleton, &mut posed);
             }
+            // The arms hang from the shoulders and keep swinging as the back bends.
+            let hang = Quat::from_axis_angle(left, -folds * bow);
+            for arm in &human.arm {
+                human.stand(&mut pose, &posed, arm.root, hang * posed.bone(arm.root).turn);
+            }
         }
         let chest = heading(human.turned(&posed, human.chest()) * AHEAD);
-        // How high his trunk is does not depend on where he looks, or he would stretch his legs to see his feet.
+        // In a stride the spine takes up the nod to keep the hips within reach of the planted foot.
+        // At a deep bow leave part of the nod in the shoulders so the collar stays below the eyes.
         let level = nods(human, &mut pose, &mut posed, head(to.looks, chest, true));
         let eyes = nods(human, &mut pose, &mut posed, head(to.looks, chest, false));
-        let bows = (eyes - level).with_z(0.0) * self.bows.go(smooth(to.speed.length() / STRIDES), CHANGES, dt);
+        let stride = self.bows.go(smooth(to.speed.length() / STRIDES), CHANGES, dt);
+        let bows = (eyes - level).with_z(0.0) * stride * (1.0 - 0.4 * bow);
         let long = posed.bone(human.head()).at.z - posed.bone(human.pelvis).at.z;
         let eyes = if bows.length() > 1e-4 && long > 0.1 {
             // The upper bones carry less of it, and together they bring his head back by all of that.
@@ -377,8 +407,10 @@ impl Own {
         } else {
             eyes
         };
-        // And no higher than he walks, because that is as far as his legs go.
-        let by = (to.eyes - eyes).with_z(if self.hangs.is_some() { to.eyes.z - level.z } else { (to.eyes.z - level.z).min(0.0) });
+        // Standing, let the view follow the nod without also bending the knees.
+        // In a stride leave the legs their full reach, especially on stairs.
+        let height = to.eyes.z - level.lerp(eyes, bow * (1.0 - 0.5 * stride)).z;
+        let by = (to.eyes - eyes).with_z(if self.hangs.is_some() { height } else { height.min(0.0) });
         human.shift(&mut pose, by);
         pose.place(&human.skeleton, &mut posed);
         // A foot that stands stays there. Before a leg tears it off the hips come down, and nobody sees that his head does as well.
