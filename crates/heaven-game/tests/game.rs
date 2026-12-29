@@ -489,6 +489,27 @@ fn a_film_goes_on_without_what_nobody_gets_done_and_a_player_has_all_the_time() 
 }
 
 #[test]
+fn sound_stays_in_the_loop_when_a_line_hands_over_to_a_waiting_cue() {
+    let (folder, mut game, _) = game("wait_sound").unwrap();
+    folder.write("BuildData/Story/Second/Second.yarn", AFTER_A_LINE);
+    let beats = [("second_b", "Line", 1, None, -1), ("she_waits", "Cue", 3, Some(30), 0), ("second_a", "Line", 9, None, 1)];
+    let plan = folder.plan("Second", &beats, json!([]));
+    game.enter("Second", Story::default(), 0.0).unwrap();
+    game.until(&plan, 0.0, &around(&plan, 0.0));
+    game.until(&plan, 1.0, &around(&plan, 1.0));
+    // The mixer asks on the change of cue, one tick before the first position check.
+    let ahead = game.play.ahead(&plan, 9.0);
+    assert!(ahead.len() > 1 && ahead.iter().all(|it| it.strip.end <= 4.0), "{ahead:?}");
+    game.until(&plan, 6.0, &around(&plan, 2.0));
+    assert_eq!(game.play.on(&plan), Some("she_waits"));
+    game.roam.as_mut().unwrap().put(Lies::new([0.0, 3.0, 0.0].into(), 0.0));
+    game.until(&plan, 6.1, &around(&plan, 2.1));
+    let resumed = game.play.ahead(&plan, 9.0);
+    assert_eq!(resumed[0].strip.start, 4.0);
+    assert_eq!(resumed[0].at, 6.1);
+}
+
+#[test]
 fn a_cue_that_loops_from_its_first_picture_waits_for_him_after_a_line() {
     let (folder, mut game, _) = game("loops").unwrap();
     folder.write("BuildData/Story/Second/Second.yarn", AFTER_A_LINE);

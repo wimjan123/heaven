@@ -13,7 +13,7 @@ use heaven_asset::{Camera, trail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Echo, Order, Tone, Wave};
+use super::{Echo, Order, Part, Tone, Wave};
 use crate::ride::{Hums, Sounds};
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -23,6 +23,8 @@ struct About {
     /// The peak at arm's length, in dB under the loudest there is.
     level: f32,
     loops: bool,
+    /// Live music follows the player's music volume, even when a vehicle drives it.
+    music: bool,
 }
 
 /// What there is to hear around him in one picture.
@@ -134,7 +136,7 @@ impl World {
     }
 
     /// The next recording of a sound, and how loud it plays to have its level.
-    fn wave(&mut self, name: &str) -> Option<(Arc<Wave>, f32)> {
+    fn wave(&mut self, name: &str) -> Option<(Arc<Wave>, f32, Part)> {
         let about = self.known.get(name)?;
         let turn = self.turns.entry(name.into()).or_default();
         let file = about.files.get(*turn % about.files.len().max(1))?.clone();
@@ -153,7 +155,7 @@ impl World {
             })
             .clone()?;
         let loud = level / wave.peak().max(1e-3);
-        Some((wave, loud))
+        Some((wave, loud, if about.music { Part::Music } else { Part::Effects }))
     }
 
     fn key(&mut self) -> u64 {
@@ -186,15 +188,15 @@ impl World {
         if let Some(shoe) = heard.shoe {
             for step in heard.steps {
                 let floor = room["floors"].as_array().into_iter().flatten().find(|it| within(it, *step)).unwrap_or(&room)["floor"].as_str();
-                let Some((wave, loud)) = floor.and_then(|floor| self.wave(&format!("{shoe}On{floor}"))) else { continue };
-                let tone = Tone { at: Some(*step + vec3(0.0, 0.0, 0.05)), loud: loud * 0.8, near: 1.7, reach: 14.0, echo: 1.0, ..Tone::default() };
+                let Some((wave, loud, part)) = floor.and_then(|floor| self.wave(&format!("{shoe}On{floor}"))) else { continue };
+                let tone = Tone { at: Some(*step + vec3(0.0, 0.0, 0.05)), loud: loud * 0.8, near: 1.7, reach: 14.0, echo: 1.0, part, ..Tone::default() };
                 out.push(Order::Once { key: self.key(), wave, tone, from: 0, wait: 0 });
             }
         }
         self.rides = gives(self.rides, heard.talks, heard.passed);
         for sound in heard.sounds {
-            let Some((wave, loud)) = self.wave(&sound.name) else { continue };
-            let tone = Tone { at: sound.at, loud: loud * sound.loud * self.rides, near: 1.5, reach: 30.0, echo: 1.0, ..Tone::default() };
+            let Some((wave, loud, part)) = self.wave(&sound.name) else { continue };
+            let tone = Tone { at: sound.at, loud: loud * sound.loud * self.rides, near: 1.5, reach: 30.0, echo: 1.0, part, ..Tone::default() };
             out.push(Order::Once { key: self.key(), wave, tone, from: 0, wait: 0 });
         }
         // The same recording can play at several contacts. Keep its sources in
@@ -207,10 +209,10 @@ impl World {
                 continue;
             }
             // A loop is one recording, so asking for it again gives the same.
-            let Some((wave, loud)) = self.wave(&hum.name) else { continue };
+            let Some((wave, loud, part)) = self.wave(&hum.name) else { continue };
             let key = known.unwrap_or_else(|| self.key());
             self.going.insert(source, key);
-            let tone = Tone { at: hum.at, loud: loud * hum.loud * self.rides, pitch: hum.pitch, near: 2.0, reach: 60.0, echo: 0.6, ..Tone::default() };
+            let tone = Tone { at: hum.at, loud: loud * hum.loud * self.rides, pitch: hum.pitch, near: 2.0, reach: 60.0, echo: 0.6, part, ..Tone::default() };
             out.push(Order::Goes { key, wave, tone, from: 0 });
         }
         self.going.retain(|(name, nth), &mut key| {
@@ -383,14 +385,17 @@ mod tests {
         let root = std::env::temp_dir().join(format!("heaven-level-{}", std::process::id()));
         std::fs::create_dir_all(root.join("BuildData")).unwrap();
         std::fs::create_dir_all(root.join("assets/audio/foley")).unwrap();
-        std::fs::write(root.join("BuildData/Sounds.json"), r#"{"sounds": {"Motor": {"files": ["Soft", "Loud", "Silent"], "level": -20.0}}}"#).unwrap();
+        let sounds = json!({"Motor": {"files": ["Soft", "Loud", "Silent"], "level": -20.0}, "Song": {"files": ["Soft"], "music": true}});
+        std::fs::write(root.join("BuildData/Sounds.json"), json!({"sounds": sounds}).to_string()).unwrap();
         for (name, strong) in [("Soft", 0.25), ("Loud", 0.5), ("Silent", 0.0)] {
             crate::sound::write(&root.join(format!("assets/audio/foley/{name}.wav")), &[[0.0, 0.1 * strong], [-strong, 0.0]]).unwrap();
         }
         let mut world = World::open(&root).unwrap();
         let told: Vec<_> = (0..6).map(|_| world.wave("Motor").unwrap()).collect();
+        assert_eq!(world.wave("Song").unwrap().2, Part::Music);
         std::fs::remove_dir_all(&root).unwrap();
-        for ((wave, loud), strong) in told.iter().zip([0.25f32, 0.5, 0.0].into_iter().cycle()) {
+        for ((wave, loud, part), strong) in told.iter().zip([0.25f32, 0.5, 0.0].into_iter().cycle()) {
+            assert_eq!(*part, Part::Effects);
             // As the file has it, in 16 bits. Silence is not made louder without end.
             let peak = (strong * 32767.0).round() / 32768.0;
             assert_eq!(wave.peak(), peak);

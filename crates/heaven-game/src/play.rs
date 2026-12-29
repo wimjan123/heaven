@@ -491,8 +491,11 @@ impl Play {
     /// What will play from now until then when nobody touches anything.
     pub fn ahead(&self, plan: &Plan, until: f64) -> Vec<Stretch> {
         let (mut out, mut other) = (Vec::new(), self.clone());
-        // The sound has to know what comes when no cue waits any longer than its time.
-        (other.asks, other.unasked) = (false, false);
+        // Forecast future cues at their minimum duration. At the handover to
+        // a player cue, however, 'there' still belongs to the previous step.
+        // Keep its loop until the game reports the actual transition.
+        other.asks = false;
+        other.unasked &= matches!(other.story.step(&other.scene), Some(Step::Cue { holds: Holds::ForPlayer, .. }));
         while let Some(moment) = other.story.now.clone() {
             let asked = other.first(plan).map(|it| it.1);
             // A hair earlier, so that nothing of the cue itself is among it.
