@@ -15,9 +15,9 @@ use anyhow::{Context, Result};
 use glam::{Vec2, Vec3, vec2};
 use heaven_asset::live;
 use heaven_game::{
-    About, Held, Key, StandIn, Wish,
+    About, Held, Key, StandIn, Story, Wish,
     clock::Clock,
-    keys::Does,
+    keys::{Does, spaced},
     menu::{Can, Leaf, Menu},
     pad::{self, Pad},
     saves::{Kept, Lies, Shelf, Slot, Wrong},
@@ -32,7 +32,7 @@ use winit::{
     dpi::PhysicalSize,
     event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::{KeyCode, NamedKey, PhysicalKey},
+    keyboard::{KeyCode, ModifiersState, NamedKey, PhysicalKey},
     platform::modifier_supplement::KeyEventExtModifierSupplement,
     raw_window_handle::{HasDisplayHandle, HasWindowHandle},
     window::{CursorGrabMode, Fullscreen, Window, WindowId},
@@ -151,6 +151,14 @@ enum Goes {
     On(String),
     /// A game that was kept, or a new one.
     Opens(Option<Slot>),
+    /// A scene jump requested from the F10 debug screen.
+    Debug {
+        scene: String,
+        at: Option<String>,
+        story: Box<Story>,
+    },
+    /// A debug checkpoint restore requested from the F10 debug screen.
+    Restore(Box<Kept>),
 }
 
 /// The table is with another thread, which opens something.
@@ -158,6 +166,8 @@ struct Aside {
     work: JoinHandle<(Table, Result<Went>)>,
     /// How long the game that opens was played already. None when the next scene comes by itself.
     played: Option<f64>,
+    /// True when initiated from the F10 debug screen, so errors report there instead of Saved games.
+    debug: bool,
     waits: Waits,
     /// Keys and buttons that went down or up meanwhile.
     keys: Vec<(String, bool)>,
@@ -191,6 +201,9 @@ struct Playing {
     mouse: Vec2,
     moved: Instant,
     held: Held,
+    fly_up: bool,
+    fly_down: bool,
+    modifiers: ModifiersState,
     grabbed: bool,
     /// The controllers of this computer, and the one in his hands.
     pads: Option<Pads>,
@@ -312,6 +325,9 @@ impl Playing {
             mouse: Vec2::ZERO,
             moved: now,
             held: Held::default(),
+            fly_up: false,
+            fly_down: false,
+            modifiers: ModifiersState::empty(),
             grabbed: false,
             pads: if wanted.tells.is_some() { Pads::made_up() } else { Pads::new() },
             pad: Pad::default(),
@@ -421,10 +437,13 @@ impl Playing {
     fn sets_off(&mut self) -> Result<()> {
         let Some(goes) = self.goes.take() else { return Ok(()) };
         let second = self.clock.second();
+        let debug = matches!(goes, Goes::Debug { .. } | Goes::Restore(_));
         let (played, says) = match &goes {
-            Goes::On(_) => (None, "Getting the next part ready"),
-            Goes::Opens(None) => (Some(0.0), "Getting a new game ready"),
-            Goes::Opens(Some(_)) => (Some(0.0), "Opening your game"),
+            Goes::On(_) => (None, "Getting the next part ready".to_owned()),
+            Goes::Opens(None) => (Some(0.0), "Getting a new game ready".to_owned()),
+            Goes::Opens(Some(_)) => (Some(0.0), "Opening your game".to_owned()),
+            Goes::Debug { scene, .. } => (Some(self.table.game.menu.played), format!("Opening {}", spaced(scene))),
+            Goes::Restore(kept) => (Some(kept.played), format!("Restoring {}", kept.place)),
         };
         let first = self.table.game.about.first.clone();
         let (kept, played) = match goes {
@@ -435,17 +454,19 @@ impl Playing {
             },
             _ => (None, played),
         };
-        let waits = Waits::new(self.table.host.fonts()?, None, says);
+        let waits = Waits::new(self.table.host.fonts()?, None, &says);
         let mut table = self.table.lend();
         let work = beside(move || {
             let went = table.goes_or_stays(second, |table| match (goes, kept) {
                 (_, Some(kept)) => kept.and_then(|kept| table.load(&kept, second)),
                 (Goes::On(next), _) => table.goes_on(&next, second),
                 (Goes::Opens(_), None) => table.enter(&first, Default::default(), second),
+                (Goes::Debug { scene, at, story }, None) => table.enter_at(&scene, at.as_deref(), *story, second),
+                (Goes::Restore(kept), None) => table.load(&kept, second),
             });
             (table, went)
         })?;
-        self.aside = Some(Aside { work, played, waits, keys: Vec::new(), leaves: false });
+        self.aside = Some(Aside { work, played, debug, waits, keys: Vec::new(), leaves: false });
         Ok(())
     }
 
@@ -480,6 +501,10 @@ impl Playing {
                 self.table.game.menu.begins(played);
             }
             // The page says why, and nothing changes.
+            (Some(_), Went::Stays(why)) if aside.debug => {
+                tell::log(&format!("debug jump failed: {why:#}"));
+                self.table.game.debug_notice(format!("Could not open: {why:#}"));
+            }
             (Some(_), Went::Stays(why)) => {
                 tell::log(&format!("a game does not open: {why:#}"));
                 self.table.game.menu.refuses(&format!("{why:#}"));
@@ -529,8 +554,9 @@ impl Playing {
             self.table.game.rests();
         }
         let still = self.table.game.stands_still();
+        let halted = still || self.table.game.frozen;
         let menu = &mut self.table.game.menu;
-        if !still {
+        if !halted {
             menu.plays(real.min(1.0));
         }
         self.speaker.gains(sound::Gains::from(menu.settings.sound));
@@ -538,34 +564,38 @@ impl Playing {
             self.show();
         }
         self.hears();
-        if still && !std::mem::replace(&mut self.paused, still) && !self.tries && self.table.game.menu.is_due() {
+        let paused = self.table.game.menu.is_open();
+        if paused && !std::mem::replace(&mut self.paused, paused) && !self.tries && self.table.game.menu.is_due() {
             self.keeps_itself();
         }
-        self.paused = still;
-        (self.clock.paused, self.clock.speed) = (still, self.table.game.speed);
+        self.paused = paused;
+        (self.clock.paused, self.clock.speed) = (halted, self.table.game.speed);
         let before = self.clock.second();
-        let expected = before + if still { 0.0 } else { real * self.clock.speed };
-        let heard = self.speaker.tick(now, (!still && self.clock.speed == 1.0).then_some(expected));
+        let expected = before + if halted { 0.0 } else { real * self.clock.speed };
+        let heard = self.speaker.tick(now, (!halted && self.clock.speed == 1.0).then_some(expected));
         let second = self.clock.tick(now, heard);
         self.hold();
+        if !still && self.table.game.is_flying() {
+            self.table.game.step_fly(real.min(0.1) as f32);
+        }
         // A picture is seen about one picture after it is drawn, so it shows what will sound then.
-        let happened = !still && self.table.until(second + self.lead)?;
-        let active = !still && self.window.has_focus() && self.table.game.menu.pad.is_some() && self.walks();
+        let happened = !halted && self.table.until(second + self.lead)?;
+        let active = !halted && !self.table.game.is_flying() && self.window.has_focus() && self.table.game.menu.pad.is_some() && self.walks();
         if let Some(pads) = &mut self.pads {
             let game = &self.table.game;
             pads.rumble(game.ride.as_ref().filter(|_| active).map(|it| it.rumble()).unwrap_or_default());
         }
         self.table.game.notes.drain(..).for_each(|it| tell::log(&it));
-        if !self.table.game.menu.holds_back() {
+        if !self.table.game.menu.holds_back() && !self.table.game.frozen {
             self.goes = self.goes.take().or(self.table.over(second)?.map(Goes::On));
         }
         self.table.sounds((second - before) as f32, &mut self.orders)?;
-        if self.speaker.world(&mut self.orders, !still, sound::PAUSE) {
+        if self.speaker.world(&mut self.orders, !halted, sound::PAUSE) {
             self.table.world.again();
         }
         if happened || second > self.told + AGAIN {
             self.tell()?;
-        } else if !still && self.table.game.play.drifted {
+        } else if !halted && self.table.game.play.drifted {
             self.drifts()?;
         }
         Ok((second - before) as f32)
@@ -583,14 +613,21 @@ impl Playing {
             self.lets_go();
         }
         let pad = self.table.game.menu.pad.is_some().then_some(&self.pad);
-        if let Some(roam) = &mut self.table.game.roam {
-            roam.held = self.held.with(pad);
+        let held = self.held.with(pad);
+        if self.table.game.is_flying() {
+            self.table.game.fly_input(held, self.fly_up, self.fly_down);
+            if let Some(roam) = &mut self.table.game.roam {
+                roam.held = Held::default();
+            }
+        } else if let Some(roam) = &mut self.table.game.roam {
+            roam.held = held;
         }
     }
 
     /// Nothing is held down any more, on the keys and on the controller.
     fn lets_go(&mut self) {
         self.held = Held::default();
+        (self.fly_up, self.fly_down) = (false, false);
         self.pad.rest();
     }
 
@@ -599,7 +636,7 @@ impl Playing {
         let name = self.table.scene().to_owned();
         let table = &mut *self.table;
         let Ok(open) = table.session.stage(&name) else { return false };
-        !table.game.is_directed(&open.stage.plan) && !table.game.stands_still()
+        (table.game.is_flying() || !table.game.is_directed(&open.stage.plan)) && !table.game.stands_still()
     }
 
     fn look(&mut self) -> Result<()> {
@@ -666,8 +703,14 @@ impl Playing {
         let real = self.drawn.elapsed().as_secs_f64();
         self.drawn = Instant::now();
         self.lead += (real.min(0.05) - self.lead) * 0.05;
-        let note = (self.table.game.times || self.table.shot.times)
-            .then(|| format!("{:.1} ms, longest {:.1} ms at {:.1} s", real * 1000.0, self.longest.0 * 1000.0, self.longest.1));
+        let note = if self.table.game.times || self.table.shot.times {
+            let name = self.table.scene().to_owned();
+            let vram_mb = self.table.session.gpu.memory() >> 20;
+            let table = &mut *self.table;
+            table.session.stage(&name).ok().map(|open| table.game.hud_note(&open.stage.plan, real * 1000.0, self.longest, vram_mb))
+        } else {
+            None
+        };
         self.table.draw(passed, real as f32, note.as_deref())?;
         self.grab();
         let shown = self.opened.elapsed().as_secs_f64();
@@ -729,6 +772,13 @@ impl Playing {
             }
             Some(Wish::Load(slot)) => self.goes = Some(Goes::Opens(Some(slot))),
             Some(Wish::New) => self.goes = Some(Goes::Opens(None)),
+            Some(Wish::Open { scene, at, story }) => self.goes = Some(Goes::Debug { scene, at, story }),
+            Some(Wish::Seek(second)) => {
+                if let Err(why) = self.table.seek_to(second) {
+                    self.table.game.debug_notice(format!("{why:#}"));
+                }
+            }
+            Some(Wish::Restore(kept)) => self.goes = Some(Goes::Restore(kept)),
             None => {}
         }
         self.tell()?;
@@ -805,6 +855,7 @@ impl Playing {
         }
         if self.table.game.stands_still() {
             self.held = Held::default();
+            (self.fly_up, self.fly_down) = (false, false);
         }
         let pad = self.table.game.menu.pad.is_some();
         self.window.set_cursor_visible(!wanted && !pad && (self.table.game.stands_still() || self.moved.elapsed() < Duration::from_secs(2)));
@@ -829,13 +880,17 @@ impl Playing {
                 Does::Use | Does::Jump | Does::Crouch => {
                     if does == Does::Use {
                         self.held.uses = down;
+                    } else if does == Does::Jump {
+                        self.fly_up = down;
+                    } else if does == Does::Crouch {
+                        self.fly_down = down;
                     }
                     let key = match does {
                         Does::Use => Key::Use,
                         Does::Jump => Key::Jump,
                         _ => Key::Crouch,
                     };
-                    if down && !again && !self.table.game.stands_still() && !self.key(key)? {
+                    if down && !again && !self.table.game.stands_still() && !self.table.game.is_flying() && !self.key(key)? {
                         return Ok(false);
                     }
                 }
@@ -886,7 +941,7 @@ impl Playing {
         let plays = self.table.game.menu.pad.is_some();
         // Where the left stick does not walk, it goes through what there is to choose.
         let walks = self.walks();
-        let page = self.table.game.menu.page();
+        let page = self.table.game.page();
         pressed.extend(self.pad.steps(seconds, plays && !walks, page));
         for button in pressed {
             let front = self.table.game.stands_still();
@@ -906,8 +961,12 @@ impl Playing {
             }
         }
         let look = self.pad.look(seconds, self.table.game.menu.settings.stick);
-        if let Some(roam) = self.table.game.roam.as_mut().filter(|_| walks && plays) {
-            roam.look += look;
+        if walks && plays {
+            if self.table.game.is_flying() {
+                self.table.game.fly_look(look);
+            } else if let Some(roam) = &mut self.table.game.roam {
+                roam.look += look;
+            }
         }
         Ok(true)
     }
@@ -953,6 +1012,7 @@ impl Playing {
                 self.window.request_redraw();
             }
             WindowEvent::KeyboardInput { event, .. } => return self.typed(&event),
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::Focused(false) => {
                 self.lets_go();
                 self.grab();
@@ -1001,11 +1061,11 @@ impl Playing {
     }
 
     fn typed(&mut self, event: &KeyEvent) -> Result<bool> {
-        let (down, still) = (event.state == ElementState::Pressed, self.table.game.stands_still());
+        let (down, still, types) = (event.state == ElementState::Pressed, self.table.game.stands_still(), self.table.game.types());
         let code = if let PhysicalKey::Code(code) = event.physical_key { format!("{code:?}") } else { "Unidentified".into() };
         let waits = self.table.game.menu.waits();
         // Whoever holds a key while a page comes did not mean that page.
-        let page = self.table.game.menu.page();
+        let page = self.table.game.page();
         if down && !event.repeat {
             self.from = Some((code.clone(), page));
             self.holds(None);
@@ -1019,8 +1079,8 @@ impl Playing {
         } else if down && self.from.as_ref().is_none_or(|it| it.0 != code || it.1 != page) {
             return Ok(true);
         }
-        // What a key means in front of the game is what it says, and otherwise what he put on it.
-        if !self.press(&code, down, event.repeat)? {
+        // While typing in the debug search box, only key releases pass through so nothing gets stuck.
+        if (!types || !down) && !self.press(&code, down, event.repeat)? {
             return Ok(false);
         }
         if waits || !down {
@@ -1034,10 +1094,13 @@ impl Playing {
         if still != self.table.game.stands_still() {
             return Ok(true);
         }
-        match key(event, still) {
-            Some(key) => self.key(key),
-            None => Ok(true),
+        let ctrl_or_alt = self.modifiers.control_key() || self.modifiers.alt_key() || self.modifiers.super_key();
+        for key in keys(event, still, types, self.modifiers.shift_key(), ctrl_or_alt) {
+            if !self.key(key)? {
+                return Ok(false);
+            }
         }
+        Ok(true)
     }
 
     fn close(mut self) {
@@ -1140,9 +1203,12 @@ impl ApplicationHandler for Player {
         }
         let turns = open.table.game.menu.settings.mouse;
         let by = vec2(delta.0 as f32, delta.1 as f32);
-        if let Some(roam) = &mut open.table.game.roam {
-            // The window counts down and he looks up.
-            roam.look += turns.turn(vec2(by.x, -by.y)) * MOUSE * vec2(-1.0, 1.0);
+        // The window counts down and he looks up.
+        let look = turns.turn(vec2(by.x, -by.y)) * MOUSE * vec2(-1.0, 1.0);
+        if open.table.game.is_flying() {
+            open.table.game.fly_look(look);
+        } else if let Some(roam) = &mut open.table.game.roam {
+            roam.look += look;
         }
         if by.length() > 2.0 {
             open.holds(None);
@@ -1195,28 +1261,42 @@ fn mouse(button: MouseButton) -> &'static str {
     }
 }
 
-/// What a key on the keyboard always means, whatever he put on it. `still` is with something in front of the game.
-fn key(event: &KeyEvent, still: bool) -> Option<Key> {
+/// What a key on the keyboard always means, whatever he put on it. `still` is with something in front of the game, and `types` is while
+/// typing into the debug search box.
+fn keys(event: &KeyEvent, still: bool, types: bool, shift: bool, ctrl_or_alt: bool) -> Vec<Key> {
     if let winit::keyboard::Key::Named(named) = event.logical_key {
-        return match named {
-            NamedKey::Escape => Some(Key::Escape),
+        let mapped = match named {
+            NamedKey::Escape if !event.repeat => Some(Key::Escape),
+            NamedKey::F10 if !event.repeat => Some(Key::Debug),
             NamedKey::ArrowUp => Some(Key::Up),
             NamedKey::ArrowDown => Some(Key::Down),
             NamedKey::ArrowLeft => Some(Key::Left),
             NamedKey::ArrowRight => Some(Key::Right),
             NamedKey::PageUp => Some(Key::Far(-1)),
             NamedKey::PageDown => Some(Key::Far(1)),
-            NamedKey::Enter => Some(Key::Enter),
-            NamedKey::Tab if still => Some(Key::Tab),
+            NamedKey::Enter if !event.repeat => Some(Key::Enter),
+            NamedKey::Tab if still && !event.repeat => Some(if shift { Key::Before } else { Key::Tab }),
             NamedKey::Backspace => Some(Key::Back),
             _ => None,
         };
+        if let Some(key) = mapped {
+            return vec![key];
+        }
+    }
+    if !event.repeat && matches!(event.physical_key, PhysicalKey::Code(KeyCode::F10)) {
+        return vec![Key::Debug];
+    }
+    if types {
+        if ctrl_or_alt {
+            return Vec::new();
+        }
+        return event.text.iter().flat_map(|text| text.chars()).filter(|it| !it.is_control()).map(Key::Letter).collect();
     }
     if event.repeat {
-        return None;
+        return Vec::new();
     }
     // The place of a key counts and not what is printed on it, so numbers work on every keyboard.
-    let PhysicalKey::Code(code) = event.physical_key else { return None };
+    let PhysicalKey::Code(code) = event.physical_key else { return Vec::new() };
     let number = match code {
         KeyCode::Digit1 | KeyCode::Numpad1 => 1,
         KeyCode::Digit2 | KeyCode::Numpad2 => 2,
@@ -1227,9 +1307,9 @@ fn key(event: &KeyEvent, still: bool) -> Option<Key> {
         KeyCode::Digit7 | KeyCode::Numpad7 => 7,
         KeyCode::Digit8 | KeyCode::Numpad8 => 8,
         KeyCode::Digit9 | KeyCode::Numpad9 => 9,
-        _ => return event.text.as_ref().filter(|_| still).and_then(|it| it.chars().next()).map(Key::Letter),
+        _ => return event.text.as_ref().filter(|_| still && !ctrl_or_alt).and_then(|it| it.chars().next()).map(Key::Letter).into_iter().collect(),
     };
-    Some(Key::Number(number))
+    vec![Key::Number(number)]
 }
 
 #[cfg(test)]

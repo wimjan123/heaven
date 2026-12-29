@@ -259,6 +259,67 @@ impl Table {
         Ok(())
     }
 
+    /// Opens `name` with `story`, optionally jumping to beat `at` and placing the player where that moment happens.
+    pub fn enter_at(&mut self, name: &str, at: Option<&str>, story: Story, now: f64) -> Result<()> {
+        let before = story.clone();
+        self.enter(name, story, now)?;
+        if let Some(at) = at {
+            anyhow::ensure!(self.game.play.jump(&before, at), "no way through {name} leads to {at}");
+            let second = {
+                let plan = &self.session.stage(name)?.stage.plan;
+                let second = self.game.play.second(plan);
+                self.around = around(plan, second);
+                second
+            };
+            self.place_viewer(name, second)?;
+            self.glides = None;
+        }
+        Ok(())
+    }
+
+    /// Seeks the active scene to `second` on its strip for the F10 debug menu, repositioning the player when on foot.
+    pub fn seek_to(&mut self, second: f64) -> Result<()> {
+        let name = self.scene().to_owned();
+        let actual = {
+            let plan = &self.session.stage(&name)?.stage.plan;
+            self.game.seek(plan, second)?;
+            let actual = self.game.play.second(plan);
+            self.around = around(plan, actual);
+            actual
+        };
+        if self.game.ride.is_some() {
+            if let Some(open) = self.host.rides {
+                self.game.ride = Some(open(&self.host.root)?);
+            }
+        }
+        self.place_viewer(&name, actual)?;
+        self.glides = None;
+        Ok(())
+    }
+
+    fn place_viewer(&mut self, name: &str, second: f64) -> Result<()> {
+        if self.game.roam.is_none() {
+            return Ok(());
+        }
+        let (lies, target) = {
+            let plan = &self.session.stage(name)?.stage.plan;
+            (plan.leaves(second), plan.place_at(second).to_owned())
+        };
+        let Some(mut lies) = lies else { return Ok(()) };
+        let start = self.game.play.scene.place.clone();
+        if target != start {
+            if let Some(across) = self.game.atlas.across(&target, &start) {
+                lies = lies.within(&across);
+            }
+            self.game.moves_to(&target);
+        }
+        if let Some(roam) = &mut self.game.roam {
+            roam.put(lies);
+            roam.walker.pitch = 0.0;
+        }
+        Ok(())
+    }
+
     /// The scene that comes now, because the one that is on is over and its black is too.
     pub fn over(&mut self, now: f64) -> Result<Option<String>> {
         let name = self.scene().to_owned();
@@ -346,7 +407,12 @@ impl Table {
         let mut open = self.session.stage(&name)?;
         let Open { gpu, renderer, stage, library, .. } = &mut open;
         let game = &mut self.game;
-        let cut = std::mem::take(&mut game.play.cut);
+        let flying = game.is_flying();
+        let debug_cut = std::mem::take(&mut game.debug_cut);
+        let cut = std::mem::take(&mut game.play.cut) || debug_cut;
+        if debug_cut {
+            self.glides = None;
+        }
         if !game.play.is_over() {
             stage.played = Some(game.play.played(&stage.plan));
         }
@@ -369,27 +435,31 @@ impl Table {
         stage.reacts = game.companion.reacts.clone().filter(|_| !directed);
         let mut drawn = game.ride.as_ref().map(|it| it.drawn()).unwrap_or_default();
         stage.glide(second, drawn.meshes.iter_mut().map(|it| (it.mesh.as_str(), &mut it.place)));
-        stage.whole = self.sits.beside.is_some();
+        stage.whole = self.sits.beside.is_some() || flying;
         // A view that glides into his eyes comes from outside, from where the staging was or from where he stood himself. Nobody may see him
         // without a head meanwhile.
-        let turns = game.was_directed() != directed && passed > 0.0 && stage.plan.glide() > 0.0;
-        stage.lens = (turns || self.glides.is_some())
+        let turns = !flying && game.was_directed() != directed && passed > 0.0 && stage.plan.glide() > 0.0;
+        stage.lens = (!flying && (turns || self.glides.is_some()))
             .then(|| if directed { stage.plan.at(second).view.map(|it| it.at) } else { game.ride.as_ref().and_then(|it| it.view()).map(|it| it.eye) })
             .flatten()
             .and_then(|own| gliding(self.glides.as_ref(), &before, turns, own));
         // What hangs before his eyes hangs before the ones of this picture, and so do his hands. So his view comes before his body, and only
         // that of the staging comes with it.
         let own = (!directed && game.roam.is_some()).then(|| game.view(&stage.plan, self.frame.camera, &self.around, passed));
-        stage.carry = own.as_ref().zip(game.roam.as_ref()).and_then(|((camera, _), roam)| {
-            // A game without things to handle still shows the hands that its staging asks for.
-            let hands = game.handles.as_ref().map(|it| it.hands(camera, &|switch, state| stage.viewer_has(switch, state))).unwrap_or_default();
-            // Our body at rest faces the other way than a view does.
-            let round = Quat::from_rotation_z(std::f32::consts::PI);
-            let feet = heaven_scene::Stands::new(roam.walker.feet, Quat::from_rotation_z(roam.walker.yaw) * round);
-            let lifts = hands.iter().any(Option::is_some);
-            let staged = stage.plan.beat_at(second).and_then(|it| game.staging.hands.get(&stage.plan.beats()[it].id).copied()).filter(|_| !lifts);
-            (lifts || staged.is_some()).then(|| Carry { feet, eyes: camera.eye, looks: camera.turn * round, hands, staged })
-        });
+        stage.carry = if flying {
+            None
+        } else {
+            own.as_ref().zip(game.roam.as_ref()).and_then(|((camera, _), roam)| {
+                // A game without things to handle still shows the hands that its staging asks for.
+                let hands = game.handles.as_ref().map(|it| it.hands(camera, &|switch, state| stage.viewer_has(switch, state))).unwrap_or_default();
+                // Our body at rest faces the other way than a view does.
+                let round = Quat::from_rotation_z(std::f32::consts::PI);
+                let feet = heaven_scene::Stands::new(roam.walker.feet, Quat::from_rotation_z(roam.walker.yaw) * round);
+                let lifts = hands.iter().any(Option::is_some);
+                let staged = stage.plan.beat_at(second).and_then(|it| game.staging.hands.get(&stage.plan.beats()[it].id).copied()).filter(|_| !lifts);
+                (lifts || staged.is_some()).then(|| Carry { feet, eyes: camera.eye, looks: camera.turn * round, hands, staged })
+            })
+        };
         if game.traces.drawn_feet {
             // Whoever gets on something is on his feet until that has all of him.
             let rides = game.ride.as_ref().is_some_and(|it| it.view().is_some()) && stage.mounts.iter().all(|it| it.1.much >= 1.0);
@@ -443,16 +513,21 @@ impl Table {
                 });
             }
         }
-        self.frame.camera = camera;
-        let glide = stage.plan.glide();
-        if changed && glide > 0.0 && passed > 0.0 && before.eye.distance(camera.eye) < FAR {
-            self.glides = Some((before, glide, 0.0));
-        } else if changed {
-            self.frame.cut = true;
-        }
-        if let Some((from, whole, gone)) = self.glides {
-            self.frame.camera = blend(&from, &camera, gone / whole);
-            self.glides = (gone < whole).then_some((from, whole, gone + passed));
+        if let Some(fly) = game.fly_camera() {
+            self.frame.camera = fly;
+            self.glides = None;
+        } else {
+            self.frame.camera = camera;
+            let glide = stage.plan.glide();
+            if changed && glide > 0.0 && passed > 0.0 && before.eye.distance(camera.eye) < FAR {
+                self.glides = Some((before, glide, 0.0));
+            } else if changed {
+                self.frame.cut = true;
+            }
+            if let Some((from, whole, gone)) = self.glides {
+                self.frame.camera = blend(&from, &camera, gone / whole);
+                self.glides = (gone < whole).then_some((from, whole, gone + passed));
+            }
         }
         self.frame.words.clear();
         if let Some((puffs, color)) = game.ride.as_ref().filter(|_| !directed).and_then(|it| it.dust()).filter(|(puffs, _)| !puffs.is_empty()) {
@@ -467,11 +542,11 @@ impl Table {
         let size = Vec2::from(renderer.size().map(|it| it as f32));
         let faces: Vec<_> = stage.faces().collect();
         self.frame.eyes = game.draw(&stage.plan, stage.moment().view.as_ref(), &self.frame.camera, faces.into_iter(), size, real, &mut self.frame.words);
-        if let Some(note) = note {
+        if let Some(note) = note.filter(|_| !game.is_debug_open()) {
             game.note(note, size, &mut self.frame.words);
         }
         // Whoever plays has no use for these. They are in the log, and on the picture beside its times.
-        if game.times || self.shot.times {
+        if (game.times || self.shot.times) && !game.is_debug_open() {
             game.warn(&self.wrong, size, &mut self.frame.words);
         }
         let times = patient(renderer.draw(gpu, &self.frame).map(|it| it.1))?;

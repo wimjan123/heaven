@@ -101,7 +101,7 @@ pub fn key(button: Button, front: bool) -> Option<Key> {
         (B::Yes, true) => Key::Enter,
         (B::No, true) => Key::Escape,
         (B::Start, true) => Key::Shut,
-        (B::Select, _) => Key::Back,
+        (B::Select, _) => Key::Debug,
         (B::Left, true) => Key::Left,
         (B::Right, true) => Key::Right,
         (B::LeftShoulder, true) => Key::Before,
