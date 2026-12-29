@@ -658,8 +658,14 @@ impl Game {
 
     /// Displays a status or error message on the F10 debug screen, opening it if closed.
     pub fn debug_notice(&mut self, message: impl Into<String>) {
-        let front = self.front.get_or_insert_with(|| Front::new(front::Page::Scenes, &self.play.scene.name));
-        front.status = message.into();
+        if self.front.is_none() {
+            let mut front = Front::new(front::Page::Scenes, &self.play.scene.name);
+            front.planned = desk::planned_scenes(&self.files.root, &self.scenes);
+            self.front = Some(front);
+        }
+        if let Some(front) = &mut self.front {
+            front.status = message.into();
+        }
     }
 
     /// What stands on the F10 debug screen, for automated inspection via `--tells`.
@@ -1496,7 +1502,7 @@ impl Game {
             Act::Skip => {
                 self.debugged = true;
                 if self.play.skip_step(plan, &mut self.happened) {
-                    (self.came, self.handled) = (None, None);
+                    self.came = None;
                 } else if !self.listed().is_empty() {
                     self.answer(plan, 1);
                 } else {

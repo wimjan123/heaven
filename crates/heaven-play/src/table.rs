@@ -411,7 +411,7 @@ impl Table {
         stage.whole = self.sits.beside.is_some() || flying;
         // A view that glides into his eyes comes from outside, from where the staging was or from where he stood himself. Nobody may see him
         // without a head meanwhile.
-        let turns = !flying && game.was_directed() != directed && passed > 0.0 && stage.plan.glide() > 0.0;
+        let turns = !flying && !debug_cut && game.was_directed() != directed && passed > 0.0 && stage.plan.glide() > 0.0;
         stage.lens = (!flying && (turns || self.glides.is_some()))
             .then(|| if directed { stage.plan.at(second).view.map(|it| it.at) } else { game.ride.as_ref().and_then(|it| it.view()).map(|it| it.eye) })
             .flatten()
