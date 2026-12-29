@@ -1,5 +1,4 @@
 """One render in flight over two memory-mapped RGBA slots. Zero per-frame file reads or image copies."""
-import gc
 import json
 import mmap
 import os
@@ -62,12 +61,10 @@ class Renderer(QObject):
             return
         self._mapped[slot] = None
         fh, mm, mv = entry
+        # Callers must drop any QImage backed by this slot before calling close();
+        # PySide6 does not hold a Python buffer lock on mmap.
         mv.release()
-        try:
-            mm.close()
-        except BufferError:
-            gc.collect()
-            mm.close()
+        mm.close()
         fh.close()
 
     def _map_slot(self, slot, needed):
@@ -89,7 +86,7 @@ class Renderer(QObject):
     def close(self):
         self.process.blockSignals(True)
         self.process.closeWriteChannel()
-        if self.process.state() != QProcess.NotRunning and not self.process.waitForFinished(150):
+        if self.process.state() != QProcess.NotRunning and not self.process.waitForFinished(2000):
             # Also cancel this view's planner/build if a new scene was selected during startup.
             try:
                 if pid := self.process.processId():

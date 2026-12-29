@@ -66,12 +66,12 @@ class RegieDesktopTests(unittest.TestCase):
                 return 0
 
             app.return_value.exec.side_effect = running
-            self.assertEqual(launcher.main(["--root", str(root), "--game", "Sample", "--viewer", "game", "regie-view"]), 0)
+            self.assertEqual(launcher.main(["--root", str(root), "--game", "Sample", "--viewer", "game regie-view"]), 0)
             window.return_value.show.assert_called_once()
             self.assertTrue(other.tryLock(0))
             try:
                 with self.assertRaisesRegex(SystemExit, "Regie is al geopend"):
-                    launcher.main(["--root", str(root), "--game", "Sample", "--viewer", "game", "regie-view"])
+                    launcher.main(["--root", str(root), "--game", "Sample", "--viewer", "game regie-view"])
                 window.return_value.show.assert_called_once()
             finally:
                 other.unlock()

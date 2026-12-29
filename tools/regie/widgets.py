@@ -106,16 +106,18 @@ class Monitor(QWidget):
             return
         self.window().setFocus()
         self.start = self.last = event.position()
+        self.dragged = False
         self.previous_area = self.area
         self.truck = event.button() == Qt.MiddleButton or (event.button() == Qt.LeftButton and bool(event.modifiers() & Qt.ShiftModifier))
 
     def mouseMoveEvent(self, event):
         if self.start is None:
             return
-        if not self.camera and self.last == self.start:
-            self.paused.emit()
         r = self.bounds()
         point = event.position()
+        if not self.camera and not self.dragged and (point - self.start).manhattanLength() >= 4:
+            self.dragged = True
+            self.paused.emit()
         d = point - self.last
         self.last = point
         if self.camera:
