@@ -171,6 +171,8 @@ pub struct RegieApp {
     picked: bool,
     /// When the face came in that the last picture was asked with.
     drawn_face: f64,
+    /// The same for what the panel shows, and when it did.
+    shown_mocap: (f64, f64),
     /// Whether the scene plays along with this recording, and the frame that it ends at.
     recorded: (bool, u32),
 }
@@ -285,6 +287,7 @@ impl RegieApp {
             replay: None,
             picked: false,
             drawn_face: 0.0,
+            shown_mocap: (0.0, f64::NEG_INFINITY),
             recorded: (false, 0),
         };
         app.open_current_scene();
@@ -1609,7 +1612,15 @@ impl RegieApp {
         if !self.mocap.is_open() {
             return false;
         }
-        let mut changed = self.tab == SidebarTab::Mocap;
+        // Something new of whoever performs, or numbers that go on. Every other look at this would draw the same window again, and with that
+        // ask for the next one.
+        let (newest, now) = (self.mocap.newest(), self.clock_now);
+        let steps = if self.mocap.is_busy() { 0.03 } else { 0.25 };
+        let (last, shown) = self.shown_mocap;
+        let mut changed = self.tab == SidebarTab::Mocap && (newest != last || !(0.0..steps).contains(&(now - shown)));
+        if changed {
+            self.shown_mocap = (newest, now);
+        }
         for news in self.mocap.poll() {
             changed = true;
             if news == News::Begins && self.records_along() && !self.playing {
@@ -1635,6 +1646,7 @@ impl RegieApp {
         }
         if std::mem::take(&mut self.picked) {
             tx.scroll_into_view_in("mocap-scroll", "take-details");
+            changed = true;
         }
         if self.tab == SidebarTab::Mocap {
             // A picture with the newest face, as soon as the one before is there.

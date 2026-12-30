@@ -624,6 +624,14 @@ mod tests {
         rt.frame(0.016);
         assert_eq!((rt.state.tab, rt.state.performer.as_deref()), (app::SidebarTab::Mocap, Some("A")));
 
+        // With nothing new there is nothing to draw, for a while.
+        let tells = |rt: &mut Runtime<RegieApp>, now: f64| {
+            let (mut changed, now) = (false, rt.state.clock_now + now);
+            rt.update(|s, tx| changed = s.poll(now, tx));
+            changed
+        };
+        assert!(!tells(&mut rt, 0.01) && tells(&mut rt, 0.3));
+
         // The first face looks straight ahead, and the next one is turned against that.
         rt.state.mocap.sees(face(0.0));
         rt.frame(0.016);
