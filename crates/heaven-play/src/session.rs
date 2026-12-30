@@ -20,6 +20,8 @@ struct Opened<T> {
     stale: bool,
     /// Why that did not work, and who notices when it is worth another try.
     fails: Option<(String, Watch)>,
+    /// Monotonic tick of the most recent access, for LRU VRAM eviction.
+    last_used: u64,
 }
 
 impl<T> Opened<T> {
@@ -33,8 +35,8 @@ pub struct Session {
     renderer: Option<Renderer>,
     pub library: Library,
     root: PathBuf,
-    /// Each with its plan as it was then.
-    stages: BTreeMap<String, (Opened<Stage>, Seen)>,
+    /// Each with the last attempted plan stamp (for reload tracking) and the stamp of the currently loaded stage.
+    stages: BTreeMap<String, (Opened<Stage>, Seen, Seen)>,
     places: BTreeMap<String, Opened<Place>>,
     /// The place or the scene that somebody drew last.
     drawn: String,
@@ -43,6 +45,8 @@ pub struct Session {
     /// Goes up when what is on the card has to be fetched again, for whoever keeps something of it outside a stage or a place.
     pub renewed: u32,
     weather: Option<Box<dyn Weathers>>,
+    lazy_places: bool,
+    use_tick: u64,
     pub gpu: Gpu,
 }
 
@@ -52,6 +56,8 @@ pub struct Open<'a> {
     pub renderer: &'a mut Renderer,
     pub stage: &'a mut Stage,
     pub library: &'a mut Library,
+    /// File revision of `plan.json` captured before `stage` was opened.
+    pub plan_seen: &'a Seen,
     weather: Option<&'a mut Box<dyn Weathers>>,
 }
 
@@ -86,10 +92,22 @@ impl Session {
     }
 
     pub fn new_with_sharpest(host: &Host, mut gpu: Gpu, shot: &Shot, sharpest: u32) -> Result<Self> {
-        let mut renderer = Renderer::with_config(&mut gpu, host.render(shot.size, shot.settle)?)?;
+        let _span = heaven_asset::trace::span("session", "session.new");
+        let mut renderer = {
+            let _s = heaven_asset::trace::span("session", "session.renderer_new");
+            Renderer::with_config(&mut gpu, host.render(shot.size, shot.settle)?)?
+        };
         renderer.sharpest = sharpest;
+        let library = {
+            let _s = heaven_asset::trace::span("session", "session.library_new");
+            Library::new(&host.home, &host.root, &host.rules())?
+        };
+        let weather = {
+            let _s = heaven_asset::trace::span("session", "session.weathers_open");
+            host.weathers.map(|it| it(&host.root)).transpose()?
+        };
         Ok(Self {
-            library: Library::new(&host.home, &host.root, &host.rules())?,
+            library,
             renderer: Some(renderer),
             root: host.root.clone(),
             stages: BTreeMap::new(),
@@ -97,9 +115,16 @@ impl Session {
             drawn: String::new(),
             known: (0, 0),
             renewed: 0,
-            weather: host.weathers.map(|it| it(&host.root)).transpose()?,
+            weather,
+            lazy_places: false,
+            use_tick: 0,
             gpu,
         })
+    }
+
+    /// Defer loading secondary places of multi-place scenes until a frame enters them (interactive editors).
+    pub fn set_lazy_places(&mut self, lazy: bool) {
+        self.lazy_places = lazy;
     }
 
     fn plan(&self, scene: &str) -> PathBuf {
@@ -127,7 +152,7 @@ impl Session {
             self.renewed += 1;
         }
         let root = &self.root;
-        for (scene, (stage, was)) in &mut self.stages {
+        for (scene, (stage, was, _)) in &mut self.stages {
             stage.stale |= !was.is_still(&root.join(format!("Saved/Scenes/{scene}/plan.json")));
         }
         again.map(|_| ())
@@ -146,27 +171,53 @@ impl Session {
         self.renderer.as_ref().is_some_and(Renderer::has_network)
     }
 
+    /// Mark the cached stage for `scene` stale if its `plan.json` changed on disk.
+    pub fn check_plan(&mut self, scene: &str) {
+        let file = self.plan(scene);
+        if let Some((opened, was, _)) = self.stages.get_mut(scene)
+            && !was.is_still(&file)
+        {
+            opened.stale = true;
+        }
+    }
+
     pub fn stage(&mut self, scene: &str) -> Result<Open<'_>> {
         let file = self.plan(scene);
         let renderer = self.renderer.as_mut().context("a closed engine")?;
         scene.clone_into(&mut self.drawn);
+        self.use_tick += 1;
+        let tick = self.use_tick;
         if self.stages.get(scene).is_none_or(|it| it.0.is_due()) {
+            let _s = heaven_asset::trace::span_detail("session", "session.stage_open", || scene.to_owned());
             let seen = Seen::of(&file);
-            let (made, watch) = Watch::over(|| Stage::open(&mut self.gpu, renderer, &mut self.library, &self.root, scene));
+            let lazy = self.lazy_places;
+            let (made, watch) = Watch::over(|| {
+                if lazy {
+                    Stage::open_lazy(&mut self.gpu, renderer, &mut self.library, &self.root, scene)
+                } else {
+                    Stage::open(&mut self.gpu, renderer, &mut self.library, &self.root, scene)
+                }
+            });
             match (made, self.stages.get_mut(scene)) {
-                (Ok(it), _) => drop(self.stages.insert(scene.into(), (Opened { it, stale: false, fails: None }, seen))),
-                (Err(why), Some((known, was))) if live::is_on() => (known.stale, known.fails, *was) = (false, Some((format!("{why:#}"), watch)), seen),
+                (Ok(it), _) => drop(self.stages.insert(scene.into(), (Opened { it, stale: false, fails: None, last_used: tick }, seen.clone(), seen))),
+                (Err(why), Some((known, was, _))) if live::is_on() => (known.stale, known.fails, *was) = (false, Some((format!("{why:#}"), watch)), seen),
                 (Err(why), _) => return Err(why),
             }
         }
-        let stage = &mut self.stages.get_mut(scene).context("just opened")?.0.it;
-        stage.refresh(&mut self.gpu, renderer, &mut self.library)?;
-        Ok(Open { gpu: &mut self.gpu, renderer, stage, library: &mut self.library, weather: self.weather.as_mut() })
+        let entry = self.stages.get_mut(scene).context("just opened")?;
+        entry.0.last_used = tick;
+        let stage = &mut entry.0.it;
+        let plan_seen = &entry.2;
+        {
+            let _s = heaven_asset::trace::span_detail("session", "session.stage_refresh", || scene.to_owned());
+            stage.refresh(&mut self.gpu, renderer, &mut self.library)?;
+        }
+        Ok(Open { gpu: &mut self.gpu, renderer, stage, library: &mut self.library, plan_seen, weather: self.weather.as_mut() })
     }
 
     /// Clears interactive play overrides on every cached stage before switching back to staged film capture.
     pub fn reset_play_states(&mut self) {
-        self.stages.values_mut().for_each(|(stage, _)| stage.it.reset_play_state());
+        self.stages.values_mut().for_each(|(stage, _, _)| stage.it.reset_play_state());
     }
 
     /// Lets go of every scene but this one, so that a long game fits on the card.
@@ -178,6 +229,28 @@ impl Session {
         }
     }
 
+    /// Evict the least-recently-used cached stages (never evicting `keep`) whenever GPU memory
+    /// exceeds `budget_bytes`. No-op with zero synchronization while usage stays within budget.
+    pub fn evict_lru_over(&mut self, keep: &str, budget_bytes: u64) -> usize {
+        if self.gpu.memory() <= budget_bytes || self.stages.is_empty() {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        while self.gpu.memory() > budget_bytes {
+            let oldest =
+                self.stages.iter().filter(|(name, _)| name.as_str() != keep).min_by_key(|(_, (opened, _, _))| opened.last_used).map(|(name, _)| name.clone());
+            let Some(victim) = oldest else { break };
+            self.gpu.idle();
+            self.stages.remove(&victim);
+            if let Some(renderer) = &mut self.renderer {
+                self.library.tidy(renderer);
+            }
+            self.gpu.idle();
+            evicted += 1;
+        }
+        evicted
+    }
+
     /// A place by itself.
     pub fn place(&mut self, name: &str) -> Result<(&mut Gpu, &mut Renderer, &Place)> {
         let renderer = self.renderer.as_mut().context("a closed engine")?;
@@ -185,7 +258,7 @@ impl Session {
         name.clone_into(&mut self.drawn);
         if self.places.get(name).is_none_or(Opened::is_due) {
             let it = Place::open(&mut self.gpu, renderer, &mut self.library, &map, &data)?;
-            self.places.insert(name.into(), Opened { it, stale: false, fails: None });
+            self.places.insert(name.into(), Opened { it, stale: false, fails: None, last_used: 0 });
         }
         let place = &mut self.places.get_mut(name).context("just opened")?.it;
         place.refresh(&mut self.gpu, renderer, &mut self.library)?;
@@ -194,7 +267,7 @@ impl Session {
 
     /// What is wrong with the files of what is drawn now, and what could not be loaded.
     pub fn wrong(&self) -> Vec<String> {
-        let stage = self.stages.get(&self.drawn).into_iter().flat_map(|(it, _)| it.it.wrong().chain(it.fails.as_ref().map(|it| &it.0)));
+        let stage = self.stages.get(&self.drawn).into_iter().flat_map(|(it, _, _)| it.it.wrong().chain(it.fails.as_ref().map(|it| &it.0)));
         stage.chain(&self.library.notes).cloned().collect()
     }
 

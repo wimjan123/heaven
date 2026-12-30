@@ -369,14 +369,30 @@ impl Tracing {
     }
 
     fn new(gpu: &mut Gpu, shaders: &mut Shaders, assets: &Path, size: [u32; 2], settle: Settle, camera: &Camera) -> Result<Self> {
+        Self::new_with_lens(gpu, shaders, assets, size, settle, Self::uses_lens(camera, size))
+    }
+
+    fn new_with_lens(gpu: &mut Gpu, shaders: &mut Shaders, assets: &Path, size: [u32; 2], settle: Settle, with_lens: bool) -> Result<Self> {
+        let _span = heaven_asset::trace::span("render", "render.tracing_new");
         let share = match settle {
             Settle::Network(q) | Settle::Own(q) => q.share(),
             Settle::Patience(_) => 1.0,
         };
         let small = size.map(|it| ((it as f32 * share).round() as u32).max(8));
-        let (pictures, clean, bloom, smoke_half, lens) = transient(gpu, small, size, Self::uses_lens(camera, size))?;
+        let (pictures, clean, bloom, smoke_half, lens) = {
+            let _s = heaven_asset::trace::span("render", "render.transient");
+            transient(gpu, small, size, with_lens)?
+        };
+        let passes = {
+            let _s = heaven_asset::trace::span("render", "render.compile_passes");
+            compile(gpu, shaders)?
+        };
+        let curves = {
+            let _s = heaven_asset::trace::span("render", "render.luts");
+            [look(gpu, &assets.join("agx.heav"))?, look(gpu, &assets.join("film.heav"))?]
+        };
         Ok(Self {
-            passes: compile(gpu, shaders)?,
+            passes,
             wishes: wishes::Wishes::new(gpu)?,
             clusters: gpu.buffer("clusters", u64::from(MOST_CLUSTERS) * 24, Reach::Card)?,
             cluster_args: gpu.buffer("how many clusters", 48, Reach::Card)?,
@@ -385,7 +401,7 @@ impl Tracing {
             cells_used: 0,
             crowded: 0,
             cells_wait: 0,
-            curves: [look(gpu, &assets.join("agx.heav"))?, look(gpu, &assets.join("film.heav"))?],
+            curves,
             pictures,
             clean,
             bloom,
@@ -619,43 +635,46 @@ fn compile(gpu: &Gpu, shaders: &mut Shaders) -> Result<Passes> {
         depth_write: false,
         ..Default::default()
     };
-    let compute = |shaders: &mut Shaders, file, entry| if prune { shaders.compute_lazy(gpu, file, entry, &[]) } else { shaders.compute(gpu, file, entry, &[]) };
-    let meshes = |shaders: &mut Shaders, file, entry, defs, state| {
-        if prune { shaders.meshes_lazy(gpu, file, entry, defs, state) } else { shaders.meshes(gpu, file, entry, defs, state) }
-    };
-    Ok(Passes {
-        deform: shaders.compute(gpu, "deform.slang", "deform", &[])?,
-        keep: shaders.compute(gpu, "keep.slang", "keep", &[])?,
-        settle_cells: shaders.compute(gpu, "settle_cells.slang", "settle", &[])?,
-        grow_cells: shaders.compute(gpu, "settle_cells.slang", "grow", &[])?,
-        solid: shaders.raster(gpu, "visible.slang", &[], raster.clone())?,
-        holes: shaders.raster(gpu, "visible.slang", &[("WITH_HOLES", "1")], raster.clone())?,
-        veils: shaders.raster(gpu, "visible.slang", &[("WITH_VEILS", "1")], raster.clone())?,
-        choose: shaders.compute(gpu, "choose.slang", "choose", &[])?,
-        solid_clusters: shaders.meshes(gpu, "cluster.slang", "mesh", &[], raster.clone())?,
-        holed_clusters: shaders.meshes(gpu, "cluster.slang", "mesh", &[("WITH_HOLES", "1")], raster.clone())?,
-        patches: meshes(shaders, "patch.slang", "mesh", &[], raster)?,
-        panes: meshes(shaders, "cluster.slang", "mesh", &[("GLASS", "1")], panes_state)?,
-        streaks: meshes(shaders, "rain.slang", "streaks", &[], wet.clone())?,
-        splashes: meshes(shaders, "rain.slang", "splashes", &[], wet.clone())?,
-        specks: meshes(shaders, "rain.slang", "specks", &[], wet.clone())?,
-        flakes: meshes(shaders, "flakes.slang", "flakes", &[], RasterState { blend: Blend::Over, ..wet })?,
-        // The network may fall back to Own, which has its own split pair. Wait for the actual way.
-        gather: shaders.compute_lazy(gpu, "gather.slang", "gather", &[])?,
-        shade: shaders.compute_lazy(gpu, "shade.slang", "shade", &[])?,
-        hung: compute(shaders, "veils.slang", "veils")?,
-        repaint: compute(shaders, "repaint.slang", "correct")?,
-        leave: compute(shaders, "leave.slang", "leave")?,
-        add: compute(shaders, "add.slang", "add")?,
-        bloom: shaders.compute(gpu, "bloom.slang", "bloom", &[])?,
-        lens: [
-            compute(shaders, "lens.slang", "remember")?,
-            compute(shaders, "lens.slang", "prepare")?,
-            compute(shaders, "lens.slang", "tiles")?,
-            compute(shaders, "lens.slang", "gather")?,
-            compute(shaders, "lens.slang", "mix")?,
-        ],
-        finish: shaders.compute(gpu, "finish.slang", "finish", &[])?,
+    shaders.build_together(gpu, |gpu, shaders| {
+        let compute =
+            |shaders: &mut Shaders, file, entry| if prune { shaders.compute_lazy(gpu, file, entry, &[]) } else { shaders.compute(gpu, file, entry, &[]) };
+        let meshes = |shaders: &mut Shaders, file, entry, defs, state| {
+            if prune { shaders.meshes_lazy(gpu, file, entry, defs, state) } else { shaders.meshes(gpu, file, entry, defs, state) }
+        };
+        Ok(Passes {
+            deform: shaders.compute(gpu, "deform.slang", "deform", &[])?,
+            keep: shaders.compute(gpu, "keep.slang", "keep", &[])?,
+            settle_cells: shaders.compute(gpu, "settle_cells.slang", "settle", &[])?,
+            grow_cells: shaders.compute(gpu, "settle_cells.slang", "grow", &[])?,
+            solid: shaders.raster(gpu, "visible.slang", &[], raster.clone())?,
+            holes: shaders.raster(gpu, "visible.slang", &[("WITH_HOLES", "1")], raster.clone())?,
+            veils: shaders.raster(gpu, "visible.slang", &[("WITH_VEILS", "1")], raster.clone())?,
+            choose: shaders.compute(gpu, "choose.slang", "choose", &[])?,
+            solid_clusters: shaders.meshes(gpu, "cluster.slang", "mesh", &[], raster.clone())?,
+            holed_clusters: shaders.meshes(gpu, "cluster.slang", "mesh", &[("WITH_HOLES", "1")], raster.clone())?,
+            patches: meshes(shaders, "patch.slang", "mesh", &[], raster)?,
+            panes: meshes(shaders, "cluster.slang", "mesh", &[("GLASS", "1")], panes_state)?,
+            streaks: meshes(shaders, "rain.slang", "streaks", &[], wet.clone())?,
+            splashes: meshes(shaders, "rain.slang", "splashes", &[], wet.clone())?,
+            specks: meshes(shaders, "rain.slang", "specks", &[], wet.clone())?,
+            flakes: meshes(shaders, "flakes.slang", "flakes", &[], RasterState { blend: Blend::Over, ..wet })?,
+            // The network may fall back to Own, which has its own split pair. Wait for the actual way.
+            gather: shaders.compute_lazy(gpu, "gather.slang", "gather", &[])?,
+            shade: shaders.compute_lazy(gpu, "shade.slang", "shade", &[])?,
+            hung: compute(shaders, "veils.slang", "veils")?,
+            repaint: compute(shaders, "repaint.slang", "correct")?,
+            leave: compute(shaders, "leave.slang", "leave")?,
+            add: compute(shaders, "add.slang", "add")?,
+            bloom: shaders.compute(gpu, "bloom.slang", "bloom", &[])?,
+            lens: [
+                compute(shaders, "lens.slang", "remember")?,
+                compute(shaders, "lens.slang", "prepare")?,
+                compute(shaders, "lens.slang", "tiles")?,
+                compute(shaders, "lens.slang", "gather")?,
+                compute(shaders, "lens.slang", "mix")?,
+            ],
+            finish: shaders.compute(gpu, "finish.slang", "finish", &[])?,
+        })
     })
 }
 
@@ -769,14 +788,19 @@ impl Renderer {
 
     /// Create a renderer using explicit [`RenderConfig`] paths, overlay shader directories, and fonts.
     pub fn with_config(gpu: &mut Gpu, config: RenderConfig) -> Result<Self> {
+        let _span = heaven_asset::trace::span("render", "render.with_config");
         own(&config.shaders)?;
         for extra in &config.extra_shaders {
             ensure!(extra.is_dir(), "extra shader directory does not exist: {}", extra.display());
         }
         let look_dirs = look_dirs(&config.shaders, &config.extra_shaders);
-        let looks = Looks::read_all(&look_dirs)?;
+        let looks = {
+            let _s = heaven_asset::trace::span("render", "render.looks_read_all");
+            Looks::read_all(&look_dirs)?
+        };
         let generated_dir = generated_kinds_dir(&look_dirs)?;
         if let Some(dir) = &generated_dir {
+            let _s = heaven_asset::trace::span("render", "render.write_kinds");
             write_kinds(dir, &looks)?;
         }
         let mut search_dirs = Vec::with_capacity(look_dirs.len() + 1);
@@ -785,7 +809,10 @@ impl Renderer {
         }
         search_dirs.extend(look_dirs);
         let mut shaders = Shaders::with_paths(search_dirs);
-        let words = Writer::new(gpu, &mut shaders, config.fonts.unwrap_or_else(Fonts::empty))?;
+        let words = {
+            let _s = heaven_asset::trace::span("render", "render.writer_new");
+            Writer::new(gpu, &mut shaders, config.fonts.unwrap_or_else(Fonts::empty))?
+        };
         let size = config.size.map(|it| it.max(8));
         Ok(Self {
             out: gpu.output(size[0], size[1])?,
@@ -1260,9 +1287,36 @@ impl Renderer {
         Ok(changed? || (self.tracing.is_some() && self.stale()))
     }
 
-    /// Create the pipelines ahead of a visible plume, without reserving the volume textures.
+    /// Pre-initialize the tracing state, hair shaders, and DLSS network ahead of the first frame
+    /// (for example while an external scene preparation step runs in parallel).
+    pub fn warm_trace(&mut self, gpu: &mut Gpu, with_lens: bool) -> Result<()> {
+        let _span = heaven_asset::trace::span("render", "render.warm_trace");
+        if self.tracing.is_none() {
+            {
+                let _s = heaven_asset::trace::span("render", "render.hairs_prepare");
+                self.hairs.prepare(gpu, &mut self.shaders)?;
+            }
+            self.tracing = Some(Box::new(Tracing::new_with_lens(gpu, &mut self.shaders, &self.assets, self.size, self.settle, with_lens)?));
+        }
+        if matches!(self.settle, Settle::Network(_)) && self.network.is_none() && self.alone.is_none() {
+            let _s = heaven_asset::trace::span("render", "render.dlss_new");
+            match dlss::Dlss::new(gpu) {
+                Ok(mut network) => {
+                    network.preset = self.dlss_preset as u32;
+                    if let Some(trace) = &self.tracing {
+                        trace.passes.repaint.ensure(gpu)?;
+                    }
+                    self.network = Some(network);
+                }
+                Err(why) => self.alone = Some(format!("{why:#}")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Register the smoke pipelines lazily so they compile alongside the main trace passes instead of stalling serially before the first draw.
     pub fn prepare_smoke(&mut self, gpu: &Gpu) -> Result<()> {
-        self.smokes.prepare_passes(gpu, &mut self.shaders)
+        self.smokes.register_lazy(gpu, &mut self.shaders)
     }
 
     /// Write the compiled shaders into a folder for a packed game, also those for a card without the network.
@@ -1391,7 +1445,10 @@ impl Renderer {
             let mut trace = match self.tracing.take() {
                 Some(trace) => trace,
                 None => {
-                    self.hairs.prepare(gpu, &mut self.shaders)?;
+                    {
+                        let _s = heaven_asset::trace::span("render", "render.hairs_prepare");
+                        self.hairs.prepare(gpu, &mut self.shaders)?;
+                    }
                     Box::new(Tracing::new(gpu, &mut self.shaders, &self.assets, self.size, self.settle, &frame.camera)?)
                 }
             };
@@ -1499,7 +1556,10 @@ impl Renderer {
     }
 
     fn trace(&mut self, gpu: &mut Gpu, frame: &Frame, trace: &mut Tracing) -> Result<Vec<Timing>> {
+        heaven_asset::trace::count(heaven_asset::trace::Metric::DrawCall);
+        let _span_trace = heaven_asset::trace::span("render", "render.trace");
         if matches!(self.settle, Settle::Network(_)) && self.network.is_none() && self.alone.is_none() {
+            let _s = heaven_asset::trace::span("render", "render.dlss_new");
             match dlss::Dlss::new(gpu) {
                 Ok(mut network) => {
                     network.preset = self.dlss_preset as u32;
@@ -1534,6 +1594,7 @@ impl Renderer {
             self.look_round(frame);
         }
         if jumps {
+            let _span_jump = heaven_asset::trace::span("render", "render.cut_probe");
             let before = self.view;
             // The first picture after a cut is only there to say what is in it. What the last ones saw has to be read before that:
             // it says nothing about this place, and as long as it lies there nobody can write.
@@ -1548,29 +1609,41 @@ impl Renderer {
                 Ok(new)
             })?);
             self.blocks.blind();
-            self.bring(gpu, frame)?;
+            {
+                let _s = heaven_asset::trace::span("render", "render.cut_probe_bring");
+                self.bring(gpu, frame)?;
+            }
             let way = match self.settle {
                 Settle::Network(quality) if self.network.is_some() => Way::Network(quality),
                 Settle::Network(quality) | Settle::Own(quality) => Way::Own(quality),
                 Settle::Patience(_) => Way::Patience(0, 1),
             };
-            self.once(gpu, frame, trace, way, &frame.canvases, true)?;
+            {
+                let _s = heaven_asset::trace::span("render", "render.cut_probe_once");
+                self.once(gpu, frame, trace, way, &frame.canvases, true)?;
+            }
             gpu.idle();
             self.heed(gpu, frame, trace, true)?;
             self.blocks.forget_the_last();
             let (sharpener, textures) = (&mut self.sharpener, &mut self.textures);
             let number = self.number;
-            self.stale_textures.extend(gpu.once(|cmd| {
-                let new = sharpener.arrive(cmd, number, true, textures)?;
-                cmd.after();
-                Ok(new)
-            })?);
+            {
+                let _s = heaven_asset::trace::span("render", "render.cut_probe_sharpener");
+                self.stale_textures.extend(gpu.once(|cmd| {
+                    let new = sharpener.arrive(cmd, number, true, textures)?;
+                    cmd.after();
+                    Ok(new)
+                })?);
+            }
             // The next one begins again as well. From one shot to the next the light in the room stays, see `looks_new`.
             self.fresh = begins;
             self.view = before;
         }
         self.heed(gpu, frame, trace, true)?;
-        self.bring(gpu, frame)?;
+        {
+            let _s = heaven_asset::trace::span("render", "render.bring");
+            self.bring(gpu, frame)?;
+        }
         // The cut probe already drew the canvases. Replaying a chain of jobs could change its result.
         let canvases = if jumps { &[][..] } else { &frame.canvases };
         let timings = match self.settle {
@@ -1778,7 +1851,13 @@ impl Renderer {
             own.fit(gpu, small, self.size, !frame.hazes.is_empty())?;
             self.fresh |= own.fresh;
         } else {
-            trace.passes.gather.ensure_pair(gpu, &trace.passes.shade)?;
+            let _s = heaven_asset::trace::span("render", "render.gather_shade_ensure");
+            if !frame.smoke.is_empty() {
+                self.smokes.register_lazy(gpu, &mut self.shaders)?;
+            }
+            let mut computes: Vec<&Compute> = vec![&trace.passes.gather, &trace.passes.shade];
+            computes.extend(self.smokes.pass_refs());
+            Shaders::ensure_all(gpu, &computes, &[&trace.passes.panes])?;
         }
         self.number += 1;
         let number = self.number;

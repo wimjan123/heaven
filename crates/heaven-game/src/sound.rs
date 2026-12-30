@@ -178,6 +178,11 @@ impl Score {
         Ok(self)
     }
 
+    /// Opens all sound and place loops of a plan for full-scene film mixing.
+    pub fn open_film(plan: &Plan) -> Result<Self> {
+        Self::open(plan)?.with_places(plan)
+    }
+
     /// The numbers of the sounds that begin in this part of the strip.
     fn begins(&self, strip: Range<i64>) -> Range<usize> {
         let first = self.sounds.partition_point(|it| it.at < strip.start);
@@ -443,9 +448,14 @@ pub fn render(score: &Arc<Score>, way: &[Stretch]) -> Vec<Sample> {
     out
 }
 
+/// Mixes a pre-opened [`Score`] over `strip` into stereo PCM samples.
+pub fn mix_film(score: &Arc<Score>, strip: Range<f64>) -> Vec<Sample> {
+    render(score, &[Stretch { at: 0.0, strip }])
+}
+
 /// The sound under a stretch of the strip, for a film from one second until another.
 pub fn film(plan: &Plan, strip: Range<f64>) -> Result<Vec<Sample>> {
-    Ok(render(&Arc::new(Score::open(plan)?.with_places(plan)?), &[Stretch { at: 0.0, strip }]))
+    Ok(mix_film(&Arc::new(Score::open_film(plan)?), strip))
 }
 
 #[cfg(test)]

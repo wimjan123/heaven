@@ -3,6 +3,7 @@
 
 use std::{
     collections::VecDeque,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -12,6 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use glam::{EulerRot, Quat, Vec3};
+use heaven_asset::{seen::Seen, trace};
 use heaven_clip::Controls;
 use heaven_game::sound;
 use heaven_gpu::Gpu;
@@ -19,7 +21,7 @@ use heaven_play::{Host, Session, Shot};
 use heaven_render::{Camera, Frame, Readbacks};
 use heaven_scene::{
     Acted, Atlas, Performed, Studio, Watched,
-    plan::{Moment, Plan, View},
+    plan::{Plan, View},
 };
 use rune::Waker;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
@@ -28,6 +30,10 @@ use crate::model::{Adjustment, CameraPose, CutSummary, PlanSummary, Preview, Sho
 
 const MAX_SIZE: [u32; 2] = [1920, 1080];
 const READBACK_SLOTS: usize = 2;
+/// Maximum VRAM kept warm across cached scenes in Regie (6 GiB, capped to 75% of device budget).
+const VRAM_BUDGET_CAP: u64 = 6 * 1024 * 1024 * 1024;
+/// Maximum number of mixed scene PCM tracks kept in memory across scene switches.
+const MAX_CACHED_AUDIO: usize = 4;
 /// Somebody who comes no further than this many metres within a shot stays about where she is.
 const STAYS: f32 = 3.0;
 
@@ -86,8 +92,9 @@ pub struct DrawRequest {
 #[derive(Clone, Debug)]
 pub enum RenderEvent {
     Progress { generation: u64, text: String },
-    Ready { generation: u64, plan: PlanSummary, audio: Option<Arc<Vec<[f32; 2]>>>, audio_error: Option<String> },
-    Frame { generation: u64, request: Box<DrawRequest>, shot: ShotInfo, pixels: Arc<[u8]>, distance: Option<f32> },
+    Ready { generation: u64, plan: PlanSummary, audio: Option<Arc<Vec<[f32; 2]>>>, audio_error: Option<String>, audio_pending: bool },
+    AudioReady { generation: u64, audio: Option<Arc<Vec<[f32; 2]>>>, audio_error: Option<String> },
+    Frame { generation: u64, request: Box<DrawRequest>, shot: ShotInfo, pixels: Arc<[u8]>, distance: Option<f32>, more_settle: u8 },
     Failed { generation: u64, message: String },
 }
 
@@ -97,6 +104,10 @@ pub trait RenderBackend {
     fn request_draw(&mut self, req: DrawRequest);
     fn drain_events(&mut self) -> Vec<RenderEvent>;
     fn set_waker(&mut self, waker: Waker);
+    /// Last observed GPU device memory usage in bytes (for diagnostics/benchmarks).
+    fn vram_bytes(&self) -> u64 {
+        0
+    }
     fn shutdown(&mut self);
 }
 
@@ -108,13 +119,113 @@ struct Mailbox {
 }
 
 /// The last picture that was drawn, to know whether the next one goes on from it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Drawn {
     at: f64,
     camera: Camera,
     /// The first frame of its shot.
     shot: u32,
     studio: bool,
+    /// Snapshot of the request that populated `frame_buf`, so progressive settle refinement
+    /// can reuse `frame_buf` directly without re-running `Stage::frame`.
+    scene: String,
+    frame: u32,
+    adj: Adjustment,
+    quality: Preview,
+    live: Option<Live>,
+    studio_req: Option<Studio>,
+    shot_info: ShotInfo,
+}
+
+struct AudioEntry {
+    scene: String,
+    plan_key: String,
+    plan_seen: Seen,
+    samples: Arc<Vec<[f32; 2]>>,
+}
+
+struct PendingAudio {
+    scene: String,
+    plan_key: String,
+    plan_seen: Seen,
+    plan_path: PathBuf,
+    score: Arc<sound::Score>,
+    duration: f64,
+}
+
+#[derive(Default)]
+struct AudioMailbox {
+    job: Option<(u64, PendingAudio)>,
+    quit: bool,
+}
+
+/// Single reusable background audio mixer (latest-wins, bounded to at most one active mix).
+struct AudioMixer {
+    mailbox: Arc<(Mutex<AudioMailbox>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AudioMixer {
+    fn spawn(shared: Arc<SharedWorker>) -> std::io::Result<Self> {
+        let mailbox = Arc::new((Mutex::new(AudioMailbox::default()), Condvar::new()));
+        let worker_box = Arc::clone(&mailbox);
+        let handle = thread::Builder::new().name("heaven-regie-audio".into()).spawn(move || {
+            loop {
+                let job = {
+                    let (lock, wake) = &*worker_box;
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    while !guard.quit && guard.job.is_none() {
+                        guard = match wake.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.quit {
+                        return;
+                    }
+                    guard.job.take()
+                };
+                if let Some((generation, job)) = job {
+                    let _s = trace::span_detail("audio", "audio.mix_film", || job.scene.clone());
+                    if shared.active_audio_gen.load(Ordering::Acquire) != generation {
+                        continue;
+                    }
+                    let samples = Arc::new(sound::mix_film(&job.score, 0.0..job.duration));
+                    shared.cache_audio(generation, job.scene, job.plan_key, job.plan_seen, &job.plan_path, Arc::clone(&samples));
+                    if shared.active_audio_gen.load(Ordering::Acquire) == generation {
+                        trace::instant("audio", "audio.event_ready", "");
+                        shared.push_event(RenderEvent::AudioReady { generation, audio: Some(samples), audio_error: None });
+                    }
+                }
+            }
+        })?;
+        Ok(Self { mailbox, handle: Some(handle) })
+    }
+
+    fn submit(&self, generation: u64, job: PendingAudio) {
+        let (lock, wake) = &*self.mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            guard.job = Some((generation, job));
+            wake.notify_one();
+        }
+    }
+}
+
+impl Drop for AudioMixer {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            guard.quit = true;
+            guard.job = None;
+            wake.notify_one();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 struct SharedWorker {
@@ -122,6 +233,9 @@ struct SharedWorker {
     wake_worker: Condvar,
     events: Mutex<VecDeque<RenderEvent>>,
     waker: Mutex<Option<Waker>>,
+    vram_bytes: AtomicU64,
+    active_audio_gen: AtomicU64,
+    cached_audio: Mutex<VecDeque<AudioEntry>>,
 }
 
 impl SharedWorker {
@@ -134,6 +248,30 @@ impl SharedWorker {
         {
             waker();
         }
+    }
+
+    fn take_cached_audio(&self, scene: &str, plan_key: &str, stage_seen: &Seen, plan_path: &Path) -> Option<Arc<Vec<[f32; 2]>>> {
+        let mut q = self.cached_audio.lock().ok()?;
+        let pos = q.iter().position(|e| e.scene == scene && e.plan_key == plan_key && e.plan_seen.same(stage_seen) && e.plan_seen.is_still(plan_path))?;
+        let entry = q.remove(pos)?;
+        let samples = Arc::clone(&entry.samples);
+        q.push_back(entry);
+        Some(samples)
+    }
+
+    fn cache_audio(&self, generation: u64, scene: String, plan_key: String, plan_seen: Seen, plan_path: &Path, samples: Arc<Vec<[f32; 2]>>) -> bool {
+        let Ok(mut q) = self.cached_audio.lock() else {
+            return false;
+        };
+        if self.active_audio_gen.load(Ordering::Acquire) != generation || !plan_seen.is_still(plan_path) {
+            return false;
+        }
+        q.retain(|e| e.scene != scene);
+        while q.len() >= MAX_CACHED_AUDIO {
+            q.pop_front();
+        }
+        q.push_back(AudioEntry { scene, plan_key, plan_seen, samples });
+        true
     }
 }
 
@@ -149,6 +287,9 @@ impl GpuBackend {
             wake_worker: Condvar::new(),
             events: Mutex::new(VecDeque::new()),
             waker: Mutex::new(None),
+            vram_bytes: AtomicU64::new(0),
+            active_audio_gen: AtomicU64::new(0),
+            cached_audio: Mutex::new(VecDeque::new()),
         });
         let worker_shared = shared.clone();
         let handle = thread::Builder::new()
@@ -185,6 +326,10 @@ impl RenderBackend for GpuBackend {
         }
     }
 
+    fn vram_bytes(&self) -> u64 {
+        self.shared.vram_bytes.load(Ordering::Relaxed)
+    }
+
     fn shutdown(&mut self) {
         if let Ok(mut box_) = self.shared.mailbox.lock() {
             box_.quit = true;
@@ -211,9 +356,14 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
     let mut active_gen: u64 = 0;
     let mut frame_buf = Frame::default();
     // What each shape of a phone does to a face. Without the table only the controls of a MetaHuman count.
-    let controls = Controls::read(&host.root.join("BuildData/Motion/arkit.json")).unwrap_or_default();
+    let controls = {
+        let _s = trace::span("worker", "worker.controls_read");
+        Controls::read(&host.root.join("BuildData/Motion/arkit.json")).unwrap_or_default()
+    };
     let mut last: Option<Drawn> = None;
     let mut summary: Option<PlanSummary> = None;
+    let mut cached_summaries: std::collections::HashMap<String, (Seen, PlanSummary)> = std::collections::HashMap::new();
+    let mut audio_mixer: Option<AudioMixer> = None;
     let surface_seq = AtomicU64::new(1);
 
     loop {
@@ -236,9 +386,13 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
 
         if let Some((generation, scene)) = open_job {
             active_gen = generation;
+            shared.active_audio_gen.store(generation, Ordering::Release);
             active_scene = None;
             last = None;
             summary = None;
+            // Start prepare_scene immediately as an asynchronous OS child process so Vulkan/Session/DLSS
+            // initialization runs concurrently while prepare_scene checks or updates scene inputs.
+            let mut prep_child: Option<(std::process::Child, std::path::PathBuf, String)> = None;
             if let Some((program, args)) = prepare_scene.split_first() {
                 shared.push_event(RenderEvent::Progress { generation, text: "De bewegingen en de tijdlijn voorbereiden…".into() });
                 let log_path = std::env::temp_dir().join(format!("heaven-regie-prepare-{}-{generation}.log", std::process::id()));
@@ -246,47 +400,70 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                     Ok(file) => std::process::Stdio::from(file),
                     Err(_) => std::process::Stdio::null(),
                 };
-                let child = std::process::Command::new(program)
+                match std::process::Command::new(program)
                     .args(args)
                     .arg(&scene)
                     .current_dir(&host.root)
                     .stdout(std::process::Stdio::null())
                     .stderr(stderr_cfg)
-                    .spawn();
+                    .spawn()
+                {
+                    Ok(child) => prep_child = Some((child, log_path, program.clone())),
+                    Err(why) => {
+                        let _ = std::fs::remove_file(&log_path);
+                        shared.push_event(RenderEvent::Failed { generation, message: format!("Kan {program} niet starten: {why}") });
+                        continue;
+                    }
+                }
+            }
+            if session.is_none() || atlas.is_none() {
+                let init_res = ensure_session_and_atlas(&host, &mut session, &mut atlas);
+                if let Err(why) = init_res {
+                    if let Some((mut child, log_path, _)) = prep_child.take() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&log_path);
+                    }
+                    shared.push_event(RenderEvent::Failed { generation, message: format!("{why:#}") });
+                    continue;
+                }
+            }
+            if let Some((mut child, log_path, program)) = prep_child.take() {
+                let _s_prep = trace::span_detail("worker", "worker.prepare_scene_wait", || scene.clone());
                 let mut prepared_ok = false;
-                match child {
-                    Ok(mut child) => loop {
-                        let (quit, superseded) = shared.mailbox.lock().map_or((true, false), |b| (b.quit, b.open.is_some()));
-                        if quit || superseded {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            let _ = std::fs::remove_file(&log_path);
-                            if quit {
-                                return;
-                            }
+                let mut polls = 0u32;
+                loop {
+                    let (quit, superseded) = shared.mailbox.lock().map_or((true, false), |b| (b.quit, b.open.is_some()));
+                    if quit || superseded {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&log_path);
+                        if quit {
+                            return;
+                        }
+                        break;
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) if status.success() => {
+                            prepared_ok = true;
                             break;
                         }
-                        match child.try_wait() {
-                            Ok(Some(status)) if status.success() => {
-                                prepared_ok = true;
-                                break;
-                            }
-                            Ok(Some(status)) => {
-                                let raw = std::fs::read_to_string(&log_path).unwrap_or_default();
-                                let stderr = raw.trim();
-                                let message = if stderr.is_empty() { format!("Voorbereiden van {scene} mislukt (exit {status}).") } else { stderr.to_string() };
-                                shared.push_event(RenderEvent::Failed { generation, message });
-                                break;
-                            }
-                            Ok(None) => thread::sleep(std::time::Duration::from_millis(25)),
-                            Err(why) => {
-                                shared.push_event(RenderEvent::Failed { generation, message: format!("Wachten op {program} mislukt: {why}") });
-                                break;
-                            }
+                        Ok(Some(status)) => {
+                            let raw = std::fs::read_to_string(&log_path).unwrap_or_default();
+                            let stderr = raw.trim();
+                            let message = if stderr.is_empty() { format!("Voorbereiden van {scene} mislukt (exit {status}).") } else { stderr.to_string() };
+                            shared.push_event(RenderEvent::Failed { generation, message });
+                            break;
                         }
-                    },
-                    Err(why) => {
-                        shared.push_event(RenderEvent::Failed { generation, message: format!("Kan {program} niet starten: {why}") });
+                        Ok(None) => {
+                            polls += 1;
+                            let ms = if polls < 25 { 2 } else { 10 };
+                            thread::sleep(std::time::Duration::from_millis(ms));
+                        }
+                        Err(why) => {
+                            shared.push_event(RenderEvent::Failed { generation, message: format!("Wachten op {program} mislukt: {why}") });
+                            break;
+                        }
                     }
                 }
                 let _ = std::fs::remove_file(&log_path);
@@ -295,11 +472,40 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                 }
             }
             shared.push_event(RenderEvent::Progress { generation, text: "Scène en geluid laden. De eerste keer kan dit enkele minuten duren.".into() });
-            match open_scene_on_session(&host, &mut session, &mut atlas, &scene) {
-                Ok((plan, audio, audio_error)) => {
+            let open_res = {
+                let _s_open = trace::span_detail("worker", "worker.open_scene", || scene.clone());
+                open_scene_on_session(&host, &mut session, &mut atlas, &mut cached_summaries, &shared, &scene)
+            };
+            if let Some(sess) = session.as_ref() {
+                let vram = sess.gpu.memory();
+                shared.vram_bytes.store(vram, Ordering::Relaxed);
+                trace::counter("vram_mib", vram >> 20);
+            }
+            match open_res {
+                Ok((plan, audio, audio_error, pending_audio)) => {
+                    let audio_pending = pending_audio.is_some();
                     active_scene = Some(scene);
                     summary = Some(plan.clone());
-                    shared.push_event(RenderEvent::Ready { generation, plan, audio, audio_error });
+                    trace::instant("worker", "worker.event_ready", "");
+                    shared.push_event(RenderEvent::Ready { generation, plan, audio, audio_error, audio_pending });
+                    if let Some(job) = pending_audio {
+                        if audio_mixer.is_none() {
+                            match AudioMixer::spawn(Arc::clone(&shared)) {
+                                Ok(mixer) => audio_mixer = Some(mixer),
+                                Err(why) => {
+                                    shared.push_event(RenderEvent::AudioReady {
+                                        generation,
+                                        audio: None,
+                                        audio_error: Some(format!("Geluidsthread kon niet starten: {why}")),
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(mixer) = audio_mixer.as_ref() {
+                            mixer.submit(generation, job);
+                        }
+                    }
                 }
                 Err(why) => {
                     shared.push_event(RenderEvent::Failed { generation, message: format!("{why:#}") });
@@ -316,20 +522,35 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
             let Some(sess) = session.as_mut() else { continue };
             let Some(atlas_ref) = atlas.as_ref() else { continue };
             let shot_start = summary.as_ref().map_or(0, |it| it.shot_start(req.frame));
-            match draw_one(sess, atlas_ref, scene, &req, shot_start, &controls, &mut frame_buf, &mut last) {
-                Ok((shot, pixels, distance)) => {
+            let draw_res = {
+                let _s_draw = trace::span_detail("worker", "worker.draw_one", || format!("{scene}:f{}:still={}", req.frame, req.still));
+                draw_one(sess, atlas_ref, scene, &req, shot_start, &controls, &mut frame_buf, &mut last)
+            };
+            if matches!(draw_res, Ok((_, _, _, _, true))) {
+                let budget = vram_budget(sess);
+                sess.evict_lru_over(scene, budget);
+            }
+            let vram = sess.gpu.memory();
+            shared.vram_bytes.store(vram, Ordering::Relaxed);
+            trace::counter("vram_mib", vram >> 20);
+            match draw_res {
+                Ok((shot, pixels, distance, more_settle, _loaded_place)) => {
                     let seq = surface_seq.fetch_add(1, Ordering::Relaxed);
-                    let _ = surface.push_bytes(
-                        ByteFrame {
-                            width: shot.size[0],
-                            height: shot.size[1],
-                            format: Format::Rgbx,
-                            color: ColorInfo::default(),
-                            planes: [pixels.to_vec(), Vec::new()],
-                        },
-                        seq,
-                    );
-                    shared.push_event(RenderEvent::Frame { generation: req.generation, request: Box::new(req), shot, pixels, distance });
+                    {
+                        let _s_push = trace::span("worker", "draw.surface_push");
+                        let _ = surface.push_bytes(
+                            ByteFrame {
+                                width: shot.size[0],
+                                height: shot.size[1],
+                                format: Format::Rgbx,
+                                color: ColorInfo::default(),
+                                planes: [pixels.to_vec(), Vec::new()],
+                            },
+                            seq,
+                        );
+                    }
+                    trace::instant("worker", "worker.event_frame", "");
+                    shared.push_event(RenderEvent::Frame { generation: req.generation, request: Box::new(req), shot, pixels, distance, more_settle });
                 }
                 Err(why) => {
                     shared.push_event(RenderEvent::Failed { generation: req.generation, message: format!("{why:#}") });
@@ -339,36 +560,114 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
     }
 }
 
+fn ensure_session_and_atlas(host: &Host, session: &mut Option<Session>, atlas: &mut Option<Atlas>) -> Result<()> {
+    let _span = trace::span("open", "open.ensure_session");
+    if session.is_none() {
+        let (size, settle) = Preview::Fast.settings();
+        let shot = Shot { size, settle, asked: true, sized: true, times: false, out: None };
+        let gpu = {
+            let _s = trace::span("open", "open.gpu_new");
+            Gpu::new(None)?
+        };
+        let mut sess = {
+            let _s = trace::span("open", "open.session_new");
+            Session::new_with_sharpest(host, gpu, &shot, 1024)?
+        };
+        sess.set_lazy_places(true);
+        if let Ok((gpu, renderer)) = sess.renderer() {
+            if renderer.readbacks.available() + renderer.readbacks.pending() < READBACK_SLOTS {
+                let _s = trace::span("open", "open.readbacks_alloc");
+                renderer.readbacks = Readbacks::new(gpu, MAX_SIZE, READBACK_SLOTS)?;
+            }
+            // Pre-initialize tracing + DLSS during startup overlap (when shaders are already warm).
+            renderer.warm_trace(gpu, true)?;
+        }
+        *session = Some(sess);
+    }
+    if atlas.is_none() {
+        let _s = trace::span("open", "open.atlas_open");
+        *atlas = Some(Atlas::open(&host.root.join("BuildData"))?);
+    }
+    Ok(())
+}
+
+fn vram_budget(sess: &Session) -> u64 {
+    let device_budget = sess.gpu.memory_budget();
+    if device_budget > 0 { VRAM_BUDGET_CAP.min(device_budget * 3 / 4) } else { VRAM_BUDGET_CAP }
+}
+
 fn open_scene_on_session(
     host: &Host,
     session: &mut Option<Session>,
     atlas: &mut Option<Atlas>,
+    cached_summaries: &mut std::collections::HashMap<String, (Seen, PlanSummary)>,
+    shared: &Arc<SharedWorker>,
     scene: &str,
-) -> Result<(PlanSummary, Option<Arc<Vec<[f32; 2]>>>, Option<String>)> {
-    if session.is_none() {
-        let (size, settle) = Preview::Fast.settings();
-        let shot = Shot { size, settle, asked: true, sized: true, times: false, out: None };
-        *session = Some(Session::new_with_sharpest(host, Gpu::new(None)?, &shot, 1024)?);
-    }
-    if atlas.is_none() {
-        *atlas = Some(Atlas::open(&host.root.join("BuildData"))?);
-    }
+) -> Result<(PlanSummary, Option<Arc<Vec<[f32; 2]>>>, Option<String>, Option<PendingAudio>)> {
+    ensure_session_and_atlas(host, session, atlas)?;
     let sess = session.as_mut().context("missing render session")?;
-    let open = sess.stage(scene)?;
+    let vram_budget = vram_budget(sess);
+    {
+        let _s = trace::span("open", "open.sess_evict_lru");
+        sess.evict_lru_over(scene, vram_budget);
+    }
+    sess.check_plan(scene);
+    let open = {
+        let _s = trace::span_detail("open", "open.sess_stage", || scene.to_owned());
+        sess.stage(scene)?
+    };
     if open.renderer.readbacks.available() + open.renderer.readbacks.pending() < READBACK_SLOTS {
+        let _s = trace::span("open", "open.readbacks_alloc");
         open.renderer.readbacks = Readbacks::new(open.gpu, MAX_SIZE, READBACK_SLOTS)?;
     }
     let plan_path = host.root.join(format!("Saved/Scenes/{scene}/plan.json"));
-    let mut summary = PlanSummary::read_file(&plan_path)?;
-    ensure!(summary.key == open.stage.plan.key(), "Het scèneplan is veranderd. Open de scène opnieuw.");
-    summary.cuts = detect_camera_cuts(&open.stage.plan);
-    summary.people = open.stage.plan.cast().map(|it| it.name.clone()).collect();
-    let duration = f64::from(open.stage.plan.frames()) / open.stage.plan.fps();
-    let (audio, audio_error) = match sound::film(&open.stage.plan, 0.0..duration) {
-        Ok(samples) => (Some(Arc::new(samples)), None),
-        Err(why) => (None, Some(format!("{why:#}"))),
+    let stage_seen = open.plan_seen.clone();
+    ensure!(stage_seen.is_still(&plan_path), "Het scèneplan is veranderd. Open de scène opnieuw.");
+    let summary = if let Some((_, cached)) =
+        cached_summaries.get(scene).filter(|(seen, it)| seen.same(&stage_seen) && seen.is_still(&plan_path) && it.key == open.stage.plan.key())
+    {
+        cached.clone()
+    } else {
+        let mut summary = {
+            let _s = trace::span("open", "open.plan_summary");
+            PlanSummary::read_file(&plan_path)?
+        };
+        ensure!(summary.key == open.stage.plan.key() && stage_seen.is_still(&plan_path), "Het scèneplan is veranderd. Open de scène opnieuw.");
+        summary.cuts = {
+            let _s = trace::span("open", "open.detect_camera_cuts");
+            detect_camera_cuts(&open.stage.plan)
+        };
+        summary.people = open.stage.plan.cast().map(|it| it.name.clone()).collect();
+        cached_summaries.insert(scene.to_owned(), (stage_seen.clone(), summary.clone()));
+        summary
     };
-    Ok((summary, audio, audio_error))
+    let (audio, audio_error, pending_audio) = if let Some(cached_audio) = shared.take_cached_audio(scene, &summary.key, &stage_seen, &plan_path) {
+        (Some(cached_audio), None, None)
+    } else {
+        let duration = f64::from(open.stage.plan.frames()) / open.stage.plan.fps();
+        let score_res = {
+            let _s = trace::span("open", "open.sound_score");
+            sound::Score::open_film(&open.stage.plan)
+        };
+        ensure!(stage_seen.is_still(&plan_path), "Het scèneplan is veranderd. Open de scène opnieuw.");
+        match score_res {
+            Ok(score) => (
+                None,
+                None,
+                Some(PendingAudio {
+                    scene: scene.to_owned(),
+                    plan_key: summary.key.clone(),
+                    plan_seen: stage_seen,
+                    plan_path,
+                    score: Arc::new(score),
+                    duration,
+                }),
+            ),
+            Err(why) => (None, Some(format!("{why:#}")), None),
+        }
+    };
+    sess.evict_lru_over(scene, vram_budget);
+    Ok((summary, audio, audio_error, pending_audio))
 }
 
 /// Compare consecutive camera views using velocity continuity so smooth high-speed
@@ -389,11 +688,6 @@ fn is_near_cut(before: Option<Vec3>, step: Vec3, after: Option<Vec3>) -> bool {
     step.length() > 0.15 && step.length() > 3.0 * around
 }
 
-/// Whether the camera is in the eyes of the player, who then has no head in the picture.
-fn in_eyes(plan: &Plan, moment: &Moment) -> bool {
-    moment.view.is_some() && plan.cast().zip(&moment.people).any(|(who, person)| who.viewer && !person.head)
-}
-
 /// Scan the planned camera strip to find every camera cut and directed/first-person transition.
 fn detect_camera_cuts(plan: &Plan) -> Vec<CutSummary> {
     let fps = plan.fps();
@@ -404,13 +698,7 @@ fn detect_camera_cuts(plan: &Plan) -> Vec<CutSummary> {
     let mut prev_delta: Option<Vec3> = None;
     let mut prev_directed: Option<bool> = None;
     let mut prev_place: Option<String> = None;
-    let mut moment = Moment::default();
-    let views: Vec<(Option<View>, bool)> = (0..frames)
-        .map(|frame| {
-            plan.fill(f64::from(frame) / fps, &mut moment);
-            (moment.view, in_eyes(plan, &moment))
-        })
-        .collect();
+    let views: Vec<(Option<View>, bool)> = (0..frames).map(|frame| plan.view_and_eyes(f64::from(frame) / fps)).collect();
     let step = |to: usize| Some(views.get(to)?.0?.at - views.get(to.checked_sub(1)?)?.0?.at);
     for (frame, &(view, eyes)) in (0..frames).zip(&views) {
         let at = f64::from(frame) / fps;
@@ -454,21 +742,68 @@ fn draw_one(
     controls: &Controls,
     frame: &mut Frame,
     last: &mut Option<Drawn>,
-) -> Result<(ShotInfo, Arc<[u8]>, Option<f32>)> {
-    let mut open = session.stage(scene)?;
+) -> Result<(ShotInfo, Arc<[u8]>, Option<f32>, u8, bool)> {
+    let mut open = {
+        let _s = trace::span("draw", "draw.sess_stage");
+        session.stage(scene)?
+    };
     let (fps, frames) = (open.stage.plan.fps(), open.stage.plan.frames());
     ensure!(req.frame < frames, "frame {} outside {scene}", req.frame);
     let (size, settle) = req.quality.settings();
     let resized = size != open.renderer.size();
     let changed = resized || settle != open.renderer.settle;
     if resized {
+        let _s = trace::span("draw", "draw.resize");
         open.gpu.idle();
         open.renderer.resize(open.gpu, size)?;
     }
     open.renderer.settle = settle;
+
+    // Fast path for progressive settle refinement of the exact same frame & camera:
+    // reuse `frame` directly without re-running `Stage::frame` or `weather`.
+    let same_refine = !req.still
+        && !changed
+        && req.measure.is_none()
+        && last.as_ref().is_some_and(|prev| {
+            prev.scene == scene
+                && prev.frame == req.frame
+                && prev.adj == req.camera
+                && prev.quality == req.quality
+                && prev.live == req.live
+                && prev.studio_req == req.studio
+        });
+    if same_refine {
+        frame.cut = false;
+        frame.readbacks.clear();
+        frame.readbacks.push(None);
+        let timings = {
+            let _s = trace::span("draw", "draw.gpu_draw_refine");
+            open.renderer.draw(open.gpu, frame)?.1
+        };
+        if trace::enabled() {
+            for t in &timings {
+                trace::record_gpu_pass(t.name, t.ms);
+            }
+        }
+        frame.readbacks.clear();
+        let readback = {
+            let _s = trace::span("draw", "draw.readback_wait");
+            open.renderer.readbacks.take_wait(open.gpu)?.context("missing regie readback")?
+        };
+        let expected = (size[0] as usize) * (size[1] as usize) * 4;
+        ensure!(readback.pixels().len() == expected, "readback size mismatch");
+        let pixels: Arc<[u8]> = {
+            let _s = trace::span("draw", "draw.pixels_copy");
+            Arc::from(readback.pixels())
+        };
+        open.renderer.readbacks.recycle(readback);
+        let shot = last.as_ref().expect("checked same_refine").shot_info.clone();
+        return Ok((shot, pixels, None, 0, false));
+    }
+
     let at = f64::from(req.frame) / fps;
     let before = last.take();
-    let delta = before.map_or(0.0, |it| at - it.at);
+    let delta = before.as_ref().map_or(0.0, |it| at - it.at);
     open.stage.alone = open.stage.leaves_him(at);
     let plan = &open.stage.plan;
     // A camera that stands still counts from where the shot was in one frame, and not from where it goes.
@@ -488,38 +823,62 @@ fn draw_one(
     };
     open.stage.performed = req.live.as_ref().map(|it| it.performed(controls));
     open.stage.enter_studio(open.gpu, open.renderer, req.studio.clone())?;
-    open.stage.frame(at, frame);
+    let loaded_place = open.stage.prepare_place(open.gpu, open.renderer, open.library, at)?;
+    {
+        let _s = trace::span("draw", "draw.stage_frame");
+        open.stage.frame(at, frame);
+    }
     frame.words.clear();
     let own = req.studio.is_some();
     let original = stands.filter(|_| !own).unwrap_or(frame.camera);
     frame.camera = if own { original } else { req.camera.apply(original) };
     let jumped = camera_jumped(before.as_ref().map(|it| it.camera), frame.camera);
     // Two shots can lie so near each other that only the plan knows of the cut between them.
-    let cut = changed
-        || before.as_ref().is_none_or(|it| it.studio != own)
-        || !(0.0..=0.15).contains(&delta)
-        || jumped
-        || before.is_none_or(|it| it.shot != shot_start);
+    // During interactive scrubbing (`!req.still`) within the same shot, avoid triggering a full 2x-gpu.idle cut_probe on every step.
+    let time_cut = if req.still { !(0.0..=0.15).contains(&delta) } else { delta.abs() > 2.0 };
+    let cut = changed || before.as_ref().is_none_or(|it| it.studio != own) || time_cut || jumped || before.is_none_or(|it| it.shot != shot_start);
     frame.cut |= cut;
-    *last = Some(Drawn { at, camera: frame.camera, shot: shot_start, studio: own });
     if !own {
-        open.weather(at, if cut { 0.0 } else { delta as f32 }, frame)?;
+        let _s = trace::span("draw", "draw.weather");
+        let dt = if cut { 0.0 } else { delta.clamp(0.0, 0.15) as f32 };
+        open.weather(at, dt, frame)?;
     }
 
-    let draws = if req.still { if frame.cut { 8 } else { 4 } } else { 1 };
+    // On still requests, present the first draw immediately and let RegieApp stream the
+    // remaining temporal accumulation draws progressively (reusing `frame_buf`).
+    let (draws, more_settle) = if req.still {
+        let total: u8 = if frame.cut { 8 } else { 4 };
+        (1usize, total - 1)
+    } else {
+        (1, 0)
+    };
     for draw_index in 0..draws {
         frame.readbacks.clear();
         if draw_index + 1 == draws {
             frame.readbacks.push(None);
         }
-        open.renderer.draw(open.gpu, frame)?;
+        let timings = {
+            let _s = trace::span_detail("draw", "draw.gpu_draw", || format!("{draw_index}/{draws}:cut={}", frame.cut));
+            open.renderer.draw(open.gpu, frame)?.1
+        };
+        if trace::enabled() {
+            for t in &timings {
+                trace::record_gpu_pass(t.name, t.ms);
+            }
+        }
         frame.cut = false;
     }
     frame.readbacks.clear();
-    let readback = open.renderer.readbacks.take_wait(open.gpu)?.context("missing regie readback")?;
+    let readback = {
+        let _s = trace::span("draw", "draw.readback_wait");
+        open.renderer.readbacks.take_wait(open.gpu)?.context("missing regie readback")?
+    };
     let expected = (size[0] as usize) * (size[1] as usize) * 4;
     ensure!(readback.pixels().len() == expected, "readback size mismatch");
-    let pixels: Arc<[u8]> = Arc::from(readback.pixels());
+    let pixels: Arc<[u8]> = {
+        let _s = trace::span("draw", "draw.pixels_copy");
+        Arc::from(readback.pixels())
+    };
     open.renderer.readbacks.recycle(readback);
     // The sky counts as the furthest that a lens can be sharp.
     let distance = req.measure.map(|at| open.renderer.read_distance(open.gpu, at)).transpose()?.map(|it| it.unwrap_or(f32::INFINITY));
@@ -531,7 +890,20 @@ fn draw_one(
         original: CameraPose::from_camera(original),
         view: CameraPose::from_camera(frame.camera),
     };
-    Ok((shot, pixels, distance))
+    *last = Some(Drawn {
+        at,
+        camera: frame.camera,
+        shot: shot_start,
+        studio: own,
+        scene: scene.to_owned(),
+        frame: req.frame,
+        adj: req.camera,
+        quality: req.quality,
+        live: req.live.clone(),
+        studio_req: req.studio.clone(),
+        shot_info: shot.clone(),
+    });
+    Ok((shot, pixels, distance, more_settle, loaded_place))
 }
 
 #[cfg(test)]
@@ -571,5 +943,57 @@ mod tests {
         assert!(!is_near_cut(Some(step(0.06)), step(0.36), Some(step(0.8))));
         assert!(!is_near_cut(Some(step(0.8)), step(0.82), Some(step(0.8))));
         assert!(!is_near_cut(Some(step(0.0)), step(0.02), Some(step(0.0))));
+    }
+
+    #[test]
+    fn audio_cache_is_lru_bounded_and_invalidates_on_plan_change_or_stale_gen() {
+        let dir = std::env::temp_dir().join(format!("heaven-regie-audio-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = SharedWorker {
+            mailbox: Mutex::new(Mailbox::default()),
+            wake_worker: Condvar::new(),
+            events: Mutex::new(VecDeque::new()),
+            waker: Mutex::new(None),
+            vram_bytes: AtomicU64::new(0),
+            active_audio_gen: AtomicU64::new(1),
+            cached_audio: Mutex::new(VecDeque::new()),
+        };
+        let mut paths = Vec::new();
+        let mut seens = Vec::new();
+        for i in 0..MAX_CACHED_AUDIO {
+            let p = dir.join(format!("S{i}.json"));
+            std::fs::write(&p, format!("plan-{i}")).unwrap();
+            let seen = Seen::of(&p);
+            assert!(shared.cache_audio(1, format!("S{i}"), "k".into(), seen.clone(), &p, Arc::new(vec![[i as f32, 0.0]])));
+            paths.push(p);
+            seens.push(seen);
+        }
+        // Touch S0 so S1 becomes the least-recently-used entry.
+        assert!(shared.take_cached_audio("S0", "k", &seens[0], &paths[0]).is_some());
+        let p_new = dir.join("S_new.json");
+        std::fs::write(&p_new, "plan-new").unwrap();
+        let seen_new = Seen::of(&p_new);
+        assert!(shared.cache_audio(1, "S_new".into(), "k".into(), seen_new.clone(), &p_new, Arc::new(vec![[99.0, 0.0]])));
+        assert_eq!(shared.cached_audio.lock().unwrap().len(), MAX_CACHED_AUDIO);
+        assert!(shared.take_cached_audio("S0", "k", &seens[0], &paths[0]).is_some());
+        assert!(shared.take_cached_audio("S1", "k", &seens[1], &paths[1]).is_none());
+        assert!(shared.take_cached_audio("S_new", "k", &seen_new, &p_new).is_some());
+
+        // Rewriting a plan file with the same plan_key must invalidate cached PCM and refuse stale stage stamps.
+        std::fs::write(&paths[0], "plan-0-rewritten-with-new-audio").unwrap();
+        let rewritten_seen = Seen::of(&paths[0]);
+        assert!(shared.take_cached_audio("S0", "k", &seens[0], &paths[0]).is_none());
+        assert!(shared.take_cached_audio("S0", "k", &rewritten_seen, &paths[0]).is_none());
+        assert!(!shared.cache_audio(1, "S0".into(), "k".into(), seens[0].clone(), &paths[0], Arc::new(vec![[0.5, 0.0]])));
+
+        // An obsolete audio mixer generation cannot overwrite the cache.
+        shared.active_audio_gen.store(2, Ordering::Release);
+        assert!(!shared.cache_audio(1, "S0".into(), "k".into(), rewritten_seen.clone(), &paths[0], Arc::new(vec![[1.0, 0.0]])));
+        assert!(shared.take_cached_audio("S0", "k", &rewritten_seen, &paths[0]).is_none());
+        assert!(shared.cache_audio(2, "S0".into(), "k".into(), rewritten_seen.clone(), &paths[0], Arc::new(vec![[2.0, 0.0]])));
+        assert_eq!(shared.take_cached_audio("S0", "k", &rewritten_seen, &paths[0]).unwrap()[0][0], 2.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
