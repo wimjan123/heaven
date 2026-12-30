@@ -247,24 +247,19 @@ impl Hairs {
         if self.passes.is_some() {
             return Ok(());
         }
-        shaders.warm(&[
-            ("hair_draw.slang", "draw", &[]),
-            ("hair_merge.slang", "vertex", &[]),
-            ("hair_merge.slang", "fragment", &[]),
-            ("hair_fill.slang", "fill", &[]),
-            ("hair_settle.slang", "settle", &[]),
-        ]);
-        let passes = Passes {
-            draw: shaders.compute(gpu, "hair_draw.slang", "draw", &[])?,
-            merge: shaders.raster(
-                gpu,
-                "hair_merge.slang",
-                &[],
-                RasterState { colours: vec![vk::Format::R32G32_UINT], depth: Some(vk::Format::D32_SFLOAT), ..Default::default() },
-            )?,
-            fill: shaders.compute(gpu, "hair_fill.slang", "fill", &[])?,
-            settle: shaders.compute(gpu, "hair_settle.slang", "settle", &[])?,
-        };
+        let passes = shaders.build_together(gpu, |gpu, shaders| {
+            Ok(Passes {
+                draw: shaders.compute(gpu, "hair_draw.slang", "draw", &[])?,
+                merge: shaders.raster(
+                    gpu,
+                    "hair_merge.slang",
+                    &[],
+                    RasterState { colours: vec![vk::Format::R32G32_UINT], depth: Some(vk::Format::D32_SFLOAT), ..Default::default() },
+                )?,
+                fill: shaders.compute(gpu, "hair_fill.slang", "fill", &[])?,
+                settle: shaders.compute(gpu, "hair_settle.slang", "settle", &[])?,
+            })
+        })?;
         self.passes = Some(passes);
         Ok(())
     }

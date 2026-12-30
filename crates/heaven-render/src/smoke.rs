@@ -510,11 +510,29 @@ impl Smokes {
         self.known.clear();
     }
 
-    pub fn prepare_passes(&mut self, gpu: &Gpu, shaders: &mut Shaders) -> Result<()> {
+    pub fn register_lazy(&mut self, gpu: &Gpu, shaders: &mut Shaders) -> Result<()> {
         if self.passes.is_none() {
-            self.passes = Some(passes(gpu, shaders)?);
+            self.passes = Some(Passes {
+                beams: shaders.compute_lazy(gpu, "smoke_make.slang", "beams", &[])?,
+                light: shaders.compute_lazy(gpu, "smoke_make.slang", "light", &[])?,
+                march: shaders.compute_lazy(gpu, "smoke_draw.slang", "march", &[])?,
+                lay: shaders.compute_lazy(gpu, "smoke_draw.slang", "lay_smoke", &[])?,
+            });
         }
         Ok(())
+    }
+
+    pub fn pass_refs(&self) -> Vec<&Compute> {
+        match &self.passes {
+            Some(p) => vec![&p.beams, &p.light, &p.march, &p.lay],
+            None => Vec::new(),
+        }
+    }
+
+    pub fn prepare_passes(&mut self, gpu: &Gpu, shaders: &mut Shaders) -> Result<()> {
+        self.register_lazy(gpu, shaders)?;
+        let refs = self.pass_refs();
+        Shaders::ensure_all(gpu, &refs, &[])
     }
 }
 
@@ -528,19 +546,4 @@ struct Push {
     every: u32,
     out: u32,
     side: u32,
-}
-
-fn passes(gpu: &Gpu, shaders: &mut Shaders) -> Result<Passes> {
-    shaders.warm(&[
-        ("smoke_make.slang", "beams", &[]),
-        ("smoke_make.slang", "light", &[]),
-        ("smoke_draw.slang", "march", &[]),
-        ("smoke_draw.slang", "lay_smoke", &[]),
-    ]);
-    Ok(Passes {
-        beams: shaders.compute(gpu, "smoke_make.slang", "beams", &[])?,
-        light: shaders.compute(gpu, "smoke_make.slang", "light", &[])?,
-        march: shaders.compute(gpu, "smoke_draw.slang", "march", &[])?,
-        lay: shaders.compute(gpu, "smoke_draw.slang", "lay_smoke", &[])?,
-    })
 }

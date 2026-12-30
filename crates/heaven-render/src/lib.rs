@@ -635,43 +635,46 @@ fn compile(gpu: &Gpu, shaders: &mut Shaders) -> Result<Passes> {
         depth_write: false,
         ..Default::default()
     };
-    let compute = |shaders: &mut Shaders, file, entry| if prune { shaders.compute_lazy(gpu, file, entry, &[]) } else { shaders.compute(gpu, file, entry, &[]) };
-    let meshes = |shaders: &mut Shaders, file, entry, defs, state| {
-        if prune { shaders.meshes_lazy(gpu, file, entry, defs, state) } else { shaders.meshes(gpu, file, entry, defs, state) }
-    };
-    Ok(Passes {
-        deform: shaders.compute(gpu, "deform.slang", "deform", &[])?,
-        keep: shaders.compute(gpu, "keep.slang", "keep", &[])?,
-        settle_cells: shaders.compute(gpu, "settle_cells.slang", "settle", &[])?,
-        grow_cells: shaders.compute(gpu, "settle_cells.slang", "grow", &[])?,
-        solid: shaders.raster(gpu, "visible.slang", &[], raster.clone())?,
-        holes: shaders.raster(gpu, "visible.slang", &[("WITH_HOLES", "1")], raster.clone())?,
-        veils: shaders.raster(gpu, "visible.slang", &[("WITH_VEILS", "1")], raster.clone())?,
-        choose: shaders.compute(gpu, "choose.slang", "choose", &[])?,
-        solid_clusters: shaders.meshes(gpu, "cluster.slang", "mesh", &[], raster.clone())?,
-        holed_clusters: shaders.meshes(gpu, "cluster.slang", "mesh", &[("WITH_HOLES", "1")], raster.clone())?,
-        patches: meshes(shaders, "patch.slang", "mesh", &[], raster)?,
-        panes: meshes(shaders, "cluster.slang", "mesh", &[("GLASS", "1")], panes_state)?,
-        streaks: meshes(shaders, "rain.slang", "streaks", &[], wet.clone())?,
-        splashes: meshes(shaders, "rain.slang", "splashes", &[], wet.clone())?,
-        specks: meshes(shaders, "rain.slang", "specks", &[], wet.clone())?,
-        flakes: meshes(shaders, "flakes.slang", "flakes", &[], RasterState { blend: Blend::Over, ..wet })?,
-        // The network may fall back to Own, which has its own split pair. Wait for the actual way.
-        gather: shaders.compute_lazy(gpu, "gather.slang", "gather", &[])?,
-        shade: shaders.compute_lazy(gpu, "shade.slang", "shade", &[])?,
-        hung: compute(shaders, "veils.slang", "veils")?,
-        repaint: compute(shaders, "repaint.slang", "correct")?,
-        leave: compute(shaders, "leave.slang", "leave")?,
-        add: compute(shaders, "add.slang", "add")?,
-        bloom: shaders.compute(gpu, "bloom.slang", "bloom", &[])?,
-        lens: [
-            compute(shaders, "lens.slang", "remember")?,
-            compute(shaders, "lens.slang", "prepare")?,
-            compute(shaders, "lens.slang", "tiles")?,
-            compute(shaders, "lens.slang", "gather")?,
-            compute(shaders, "lens.slang", "mix")?,
-        ],
-        finish: shaders.compute(gpu, "finish.slang", "finish", &[])?,
+    shaders.build_together(gpu, |gpu, shaders| {
+        let compute =
+            |shaders: &mut Shaders, file, entry| if prune { shaders.compute_lazy(gpu, file, entry, &[]) } else { shaders.compute(gpu, file, entry, &[]) };
+        let meshes = |shaders: &mut Shaders, file, entry, defs, state| {
+            if prune { shaders.meshes_lazy(gpu, file, entry, defs, state) } else { shaders.meshes(gpu, file, entry, defs, state) }
+        };
+        Ok(Passes {
+            deform: shaders.compute(gpu, "deform.slang", "deform", &[])?,
+            keep: shaders.compute(gpu, "keep.slang", "keep", &[])?,
+            settle_cells: shaders.compute(gpu, "settle_cells.slang", "settle", &[])?,
+            grow_cells: shaders.compute(gpu, "settle_cells.slang", "grow", &[])?,
+            solid: shaders.raster(gpu, "visible.slang", &[], raster.clone())?,
+            holes: shaders.raster(gpu, "visible.slang", &[("WITH_HOLES", "1")], raster.clone())?,
+            veils: shaders.raster(gpu, "visible.slang", &[("WITH_VEILS", "1")], raster.clone())?,
+            choose: shaders.compute(gpu, "choose.slang", "choose", &[])?,
+            solid_clusters: shaders.meshes(gpu, "cluster.slang", "mesh", &[], raster.clone())?,
+            holed_clusters: shaders.meshes(gpu, "cluster.slang", "mesh", &[("WITH_HOLES", "1")], raster.clone())?,
+            patches: meshes(shaders, "patch.slang", "mesh", &[], raster)?,
+            panes: meshes(shaders, "cluster.slang", "mesh", &[("GLASS", "1")], panes_state)?,
+            streaks: meshes(shaders, "rain.slang", "streaks", &[], wet.clone())?,
+            splashes: meshes(shaders, "rain.slang", "splashes", &[], wet.clone())?,
+            specks: meshes(shaders, "rain.slang", "specks", &[], wet.clone())?,
+            flakes: meshes(shaders, "flakes.slang", "flakes", &[], RasterState { blend: Blend::Over, ..wet })?,
+            // The network may fall back to Own, which has its own split pair. Wait for the actual way.
+            gather: shaders.compute_lazy(gpu, "gather.slang", "gather", &[])?,
+            shade: shaders.compute_lazy(gpu, "shade.slang", "shade", &[])?,
+            hung: compute(shaders, "veils.slang", "veils")?,
+            repaint: compute(shaders, "repaint.slang", "correct")?,
+            leave: compute(shaders, "leave.slang", "leave")?,
+            add: compute(shaders, "add.slang", "add")?,
+            bloom: shaders.compute(gpu, "bloom.slang", "bloom", &[])?,
+            lens: [
+                compute(shaders, "lens.slang", "remember")?,
+                compute(shaders, "lens.slang", "prepare")?,
+                compute(shaders, "lens.slang", "tiles")?,
+                compute(shaders, "lens.slang", "gather")?,
+                compute(shaders, "lens.slang", "mix")?,
+            ],
+            finish: shaders.compute(gpu, "finish.slang", "finish", &[])?,
+        })
     })
 }
 
@@ -1311,9 +1314,9 @@ impl Renderer {
         Ok(())
     }
 
-    /// Create the pipelines ahead of a visible plume, without reserving the volume textures.
+    /// Register the smoke pipelines lazily so they compile alongside the main trace passes instead of stalling serially before the first draw.
     pub fn prepare_smoke(&mut self, gpu: &Gpu) -> Result<()> {
-        self.smokes.prepare_passes(gpu, &mut self.shaders)
+        self.smokes.register_lazy(gpu, &mut self.shaders)
     }
 
     /// Write the compiled shaders into a folder for a packed game, also those for a card without the network.
@@ -1849,7 +1852,12 @@ impl Renderer {
             self.fresh |= own.fresh;
         } else {
             let _s = heaven_asset::trace::span("render", "render.gather_shade_ensure");
-            trace.passes.gather.ensure_pair(gpu, &trace.passes.shade)?;
+            if !frame.smoke.is_empty() {
+                self.smokes.register_lazy(gpu, &mut self.shaders)?;
+            }
+            let mut computes: Vec<&Compute> = vec![&trace.passes.gather, &trace.passes.shade];
+            computes.extend(self.smokes.pass_refs());
+            Shaders::ensure_all(gpu, &computes, &[&trace.passes.panes])?;
         }
         self.number += 1;
         let number = self.number;

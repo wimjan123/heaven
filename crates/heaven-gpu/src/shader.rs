@@ -30,7 +30,7 @@ use crate::{
 pub struct Shaders {
     dirs: Arc<[PathBuf]>,
     made: Vec<Weak<dyn Made>>,
-    batch: Option<Vec<Arc<Compute>>>,
+    batch: Option<Vec<Arc<dyn Made>>>,
     seen: BTreeMap<PathBuf, Seen>,
     /// The shaders that do not compile, and what is wrong with each.
     broken: Vec<(Weak<dyn Made>, String)>,
@@ -217,6 +217,18 @@ impl Raster {
             *cur = next;
             self.slot.dirty.store(true, Ordering::Release);
         }
+    }
+
+    /// Ensure the raster pipeline is compiled right now (for building several dirty passes in parallel before a draw).
+    pub fn ensure(&self, gpu: &Gpu) -> Result<()> {
+        if self.slot.dirty.load(Ordering::Acquire) {
+            ensure!(Arc::ptr_eq(&self.slot.core, &gpu.core), "shader belongs to another device");
+            let _guard = self.slot.building.lock().unwrap();
+            if self.slot.dirty.load(Ordering::Acquire) {
+                self.make(gpu, &self.dirs)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn raw(&self, gpu: &Gpu) -> vk::Pipeline {
@@ -467,17 +479,59 @@ impl Shaders {
         Ok(made)
     }
 
-    /// Register independent compute passes, then build their pipelines side by side before returning.
+    /// Register independent compute and raster passes, then build their pipelines side by side before returning.
     /// The constructor must use the supplied GPU and leave the passes unused until it returns.
-    pub fn compute_together<T>(&mut self, gpu: &Gpu, register: impl FnOnce(&Gpu, &mut Self) -> Result<T>) -> Result<T> {
+    pub fn build_together<T>(&mut self, gpu: &Gpu, register: impl FnOnce(&Gpu, &mut Self) -> Result<T>) -> Result<T> {
         let outer = self.batch.replace(Vec::new());
         let result = register(gpu, self);
         let batch = std::mem::replace(&mut self.batch, outer).expect("a batch was started");
         let passes = result?;
-        for result in build_all(&batch, |pass| pass.ensure(gpu)) {
+        let dirs = &self.dirs;
+        for result in build_all(&batch, |pass| {
+            if pass.slot().dirty.load(Ordering::Acquire) {
+                ensure!(Arc::ptr_eq(&pass.slot().core, &gpu.core), "shader belongs to another device");
+                let _guard = pass.slot().building.lock().unwrap();
+                if pass.slot().dirty.load(Ordering::Acquire) {
+                    pass.make(gpu, dirs)?;
+                }
+            }
+            Ok(())
+        }) {
             result?;
         }
         Ok(passes)
+    }
+
+    /// Register independent compute passes, then build their pipelines side by side before returning.
+    pub fn compute_together<T>(&mut self, gpu: &Gpu, register: impl FnOnce(&Gpu, &mut Self) -> Result<T>) -> Result<T> {
+        self.build_together(gpu, register)
+    }
+
+    /// Build all dirty compute and raster passes in parallel (no-op when everything is already clean).
+    pub fn ensure_all(gpu: &Gpu, computes: &[&Compute], rasters: &[&Raster]) -> Result<()> {
+        let dirty_c: Vec<&Compute> = computes.iter().copied().filter(|p| p.slot.dirty.load(Ordering::Acquire)).collect();
+        let dirty_r: Vec<&Raster> = rasters.iter().copied().filter(|p| p.slot.dirty.load(Ordering::Acquire)).collect();
+        let total = dirty_c.len() + dirty_r.len();
+        if total == 0 {
+            return Ok(());
+        }
+        if total == 1 {
+            return if let Some(c) = dirty_c.first() { c.ensure(gpu) } else { dirty_r[0].ensure(gpu) };
+        }
+        let _span = heaven_asset::trace::span_detail("shader", "shader.ensure_all", || format!("{total} passes"));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(total);
+            for pass in dirty_c {
+                handles.push(scope.spawn(move || pass.ensure(gpu)));
+            }
+            for pass in dirty_r {
+                handles.push(scope.spawn(move || pass.ensure(gpu)));
+            }
+            for h in handles {
+                h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a shader broke the engine")))?;
+            }
+            Ok(())
+        })
     }
 
     pub fn compute(&mut self, gpu: &Gpu, file: &str, entry: &str, defines: &[(&str, &str)]) -> Result<Arc<Compute>> {
@@ -513,7 +567,12 @@ impl Shaders {
 
     fn draws(&mut self, gpu: &Gpu, file: &str, first: &'static str, defines: &[(&str, &str)], state: RasterState, lazy: bool) -> Result<Arc<Raster>> {
         let defines = Mutex::new(defines.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect());
-        self.keep(gpu, Raster { dirs: self.dirs.clone(), file: file.into(), first, defines, state, slot: Slot::new(gpu.core.clone()) }, lazy)
+        let defer = lazy || self.batch.is_some();
+        let pass = self.keep(gpu, Raster { dirs: self.dirs.clone(), file: file.into(), first, defines, state, slot: Slot::new(gpu.core.clone()) }, defer)?;
+        if !lazy && let Some(batch) = &mut self.batch {
+            batch.push(pass.clone());
+        }
+        Ok(pass)
     }
 
     /// Compile many at once, so that the first start does not wait for one after the other. Mistakes show up later.

@@ -458,6 +458,10 @@ fn open_scene_on_session(
 ) -> Result<(PlanSummary, Option<Arc<Vec<[f32; 2]>>>, Option<String>, bool)> {
     ensure_session_and_atlas(host, session, atlas)?;
     let sess = session.as_mut().context("missing render session")?;
+    if std::env::var_os("HEAVEN_REGIE_EVICT").is_some() {
+        let _s = trace::span("open", "open.sess_evict");
+        sess.only(scene);
+    }
     let open = {
         let _s = trace::span_detail("open", "open.sess_stage", || scene.to_owned());
         sess.stage(scene)?
