@@ -15,8 +15,8 @@ use crate::{
     audio::AudioPlayer,
     engine::{DrawRequest, RenderBackend, RenderEvent},
     model::{
-        Adjustment, Config, Note, PlanSummary, Preview, SceneInfo, ShotInfo, Stand, export_bundle, make_note, read_notes, save_annotated_png, save_notes,
-        world_up,
+        Adjustment, CameraPose, Config, Note, PlanSummary, Preview, SceneInfo, ShotInfo, Stand, export_bundle, make_note, read_notes, save_annotated_png,
+        save_notes, world_up,
     },
 };
 
@@ -49,6 +49,13 @@ pub struct Measuring {
     pub frame: u32,
     pub camera: Adjustment,
     pub at: [f32; 2],
+}
+
+/// Something that was asked about the camera while the picture that it counts from was still on its way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Waiting {
+    Step(Adjustment),
+    Still,
 }
 
 pub struct RegieApp {
@@ -98,6 +105,7 @@ pub struct RegieApp {
     pub cameras: BTreeMap<u32, Adjustment>,
     /// A point in the picture that the lens has to be sharp at, while the worker finds out how far away that is.
     pub measuring: Option<Measuring>,
+    pub waiting: Vec<Waiting>,
     pub show_original: bool,
     pub speed_exp: i32,
     pub held_keys: HashSet<char>,
@@ -196,6 +204,7 @@ impl RegieApp {
             tab: SidebarTab::Feedback,
             cameras: BTreeMap::new(),
             measuring: None,
+            waiting: Vec::new(),
             show_original: false,
             speed_exp: 1,
             held_keys: HashSet::new(),
@@ -343,6 +352,7 @@ impl RegieApp {
         self.ranging_armed = false;
         self.cameras.clear();
         self.measuring = None;
+        self.waiting.clear();
         self.show_original = false;
         self.set_active_note(None);
         let name = self.scene_name().to_string();
@@ -520,10 +530,11 @@ impl RegieApp {
                 if let Some(distance) = distance {
                     self.focus_at(&request, distance);
                 }
+                self.catch_up();
 
                 if let Some(pending) = self.pending_note.as_ref()
                     && shot_frame == pending.start
-                    && request.camera == self.active_camera()
+                    && request.camera == pending.camera
                     && let Some(tx) = tx.as_deref_mut()
                 {
                     self.commit_pending_note(tx);
@@ -604,7 +615,9 @@ impl RegieApp {
     }
 
     pub fn seek(&mut self, frame: u32, still: bool) {
+        self.stop_flight();
         self.stop_settle();
+        self.waiting.clear();
         self.pause(false);
         if let Some(note) = self.active_note()
             && (frame < note.start || frame > note.end)
@@ -657,6 +670,8 @@ impl RegieApp {
             self.set_frame(start, false);
         }
         self.stop_settle();
+        self.measuring = None;
+        self.waiting.clear();
         self.playing = true;
         self.play_origin_frame = self.frame;
         self.play_origin_clock = self.clock_now;
@@ -762,25 +777,60 @@ impl RegieApp {
         }
     }
 
-    /// Where this shot is now, as far as the picture on the screen tells.
-    fn stand(&self) -> Option<Stand> {
-        let shown = self.view.as_ref().filter(|it| self.shot_start(it.frame) == self.shot_start(self.frame))?;
-        self.displayed_camera.still.is_none().then_some(Stand { frame: shown.frame, pose: shown.original })
+    /// What the camera of this shot counts from in this frame. None while the picture that tells is on its way.
+    fn base(&self) -> Option<CameraPose> {
+        if let Some(stand) = self.camera().still {
+            return Some(stand.pose);
+        }
+        self.view.as_ref().filter(|it| it.frame == self.frame && self.displayed_camera.still.is_none()).map(|it| it.original)
     }
 
-    /// Change something about the camera of this shot, and say whether that made a difference.
+    /// Do what was asked before this picture was there.
+    fn catch_up(&mut self) {
+        if self.waiting.is_empty() || self.base().is_none() {
+            return;
+        }
+        for asked in std::mem::take(&mut self.waiting) {
+            match asked {
+                Waiting::Step(step) => {
+                    self.step_camera(step);
+                }
+                Waiting::Still => self.stand_still(),
+            }
+        }
+        if !self.playing {
+            self.set_frame(self.frame, true);
+        }
+    }
+
+    fn stand_still(&mut self) {
+        match self.base() {
+            Some(pose) => {
+                let camera = self.camera();
+                self.set_camera(Adjustment { still: camera.still.or(Some(Stand { frame: self.frame, pose })), ..camera });
+            }
+            None => self.waiting.push(Waiting::Still),
+        }
+    }
+
+    /// Change something about the camera of this shot, and say whether that made a difference by now.
     fn step_camera(&mut self, step: Adjustment) -> bool {
+        // A note that waits for its picture is about the camera as it was.
+        if self.pending_note.is_some() {
+            return false;
+        }
+        self.measuring = None;
+        let Some(base) = self.base() else {
+            self.waiting.push(Waiting::Step(step));
+            return false;
+        };
         let before = self.camera();
-        let mut to = before.moved(&step, self.view.as_ref());
+        let mut to = before.moved(&step, &base);
         // Taken out of somebody's eyes, it would swing around with every turn of her head.
         let shot = self.shot_start(self.frame);
         let eyes = self.plan.as_ref().is_some_and(|plan| plan.cuts.iter().any(|it| it.frame == shot && it.eyes));
         if eyes && before.offset() == Vec3::ZERO && to.offset() != Vec3::ZERO && to.still.is_none() {
-            to.still = self.stand();
-            if to.still.is_none() {
-                // The first picture of this shot is still on its way.
-                return false;
-            }
+            to.still = Some(Stand { frame: self.frame, pose: base });
         }
         self.set_camera(to);
         let was_original = std::mem::take(&mut self.show_original);
@@ -798,8 +848,12 @@ impl RegieApp {
 
     /// Everything stops for a change that is made at once, and the picture is drawn well.
     fn change_camera(&mut self, change: impl FnOnce(&mut Self)) {
+        if self.pending_note.is_some() {
+            return;
+        }
         self.stop_flight();
         self.stop_settle();
+        self.measuring = None;
         change(self);
         if self.plan.is_some() {
             self.pause(false);
@@ -824,9 +878,11 @@ impl RegieApp {
     /// Let the camera stand where it is now, or move along with the shot again.
     pub fn set_still(&mut self, still: bool) {
         self.change_camera(|s| {
-            let camera = s.camera();
-            if still != camera.still.is_some() {
-                s.set_camera(Adjustment { still: if still { s.stand() } else { None }, ..camera });
+            if still {
+                s.stand_still();
+            } else {
+                s.waiting.retain(|it| *it != Waiting::Still);
+                s.set_camera(Adjustment { still: None, ..s.camera() });
             }
             s.show_original = false;
         });
@@ -838,6 +894,7 @@ impl RegieApp {
 
     pub fn reset_camera(&mut self) {
         self.change_camera(|s| {
+            s.waiting.clear();
             s.set_camera(Adjustment::default());
             s.show_original = false;
         });
@@ -876,6 +933,8 @@ impl RegieApp {
         if dir.length_squared() == 0.0 {
             return false;
         }
+        // Without the picture that this shot counts from there is nothing to fly through yet.
+        let Some(base) = self.base() else { return false };
         let dir = dir.normalize();
         let boost = if self.live_mods.ctrl || self.live_mods.cmd {
             0.2
@@ -885,10 +944,8 @@ impl RegieApp {
             1.0
         };
         let mut step = self.camera().local_motion(dir.x, dir.y, 0.0);
-        if dir.z != 0.0
-            && let Some(view) = &self.view
-        {
-            step += world_up(&view.original) * dir.z;
+        if dir.z != 0.0 {
+            step += world_up(&base) * dir.z;
         }
         let dist = self.speed_mps() * boost * dt;
         let move_vec = step * dist;
@@ -1199,6 +1256,7 @@ impl RegieApp {
         self.pause(false);
         self.ranging_armed = false;
         self.measuring = None;
+        self.waiting.clear();
         let cam = self.camera_at(start);
         self.pending_note = Some(PendingNote { start, end, camera: cam, area });
         if let Some(view) = &self.view
@@ -1243,6 +1301,9 @@ impl RegieApp {
         if self.plan.is_none() {
             return;
         }
+        self.stop_flight();
+        self.stop_settle();
+        self.waiting.clear();
         self.pause(false);
         self.tab = SidebarTab::Feedback;
         self.show_original = false;

@@ -351,6 +351,19 @@ mod tests {
         let note = &rt.state.entries()[0];
         assert!(note.start < 90 && note.end >= 90, "{} to {}", note.start, note.end);
         assert_eq!(note.camera.up, 0.5);
+
+        // A step right after a jump counts from the shot that one sees then, and a key held across the cut does not fly on.
+        rt.state.set_tab(app::SidebarTab::Camera);
+        rt.state.reset_camera();
+        rt.frame(0.016);
+        rt.state.held_keys.insert('w');
+        rt.state.next_cut();
+        assert!(rt.state.held_keys.is_empty());
+        rt.state.step_camera_field(Adjustment { fov: 2.0, ..Default::default() });
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.camera(), Adjustment { fov: 77.0, ..Default::default() });
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -368,6 +381,20 @@ mod tests {
         rt.state.set_still(false);
         rt.state.step_camera_field(Adjustment { forward: -1.0, ..Default::default() });
         assert_eq!((rt.state.camera().still, rt.state.camera().forward), (None, -5.0));
+
+        // Asked again before the picture is there, it waits for that and counts from the frame that is shown then.
+        rt.frame(0.016);
+        rt.state.reset_camera();
+        rt.state.seek(100, true);
+        rt.state.set_still(true);
+        rt.state.step_camera_field(Adjustment { up: 1.0, ..Default::default() });
+        assert!(rt.state.camera().is_empty());
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        let camera = rt.state.camera();
+        assert_eq!((camera.still.map(|it| it.frame), camera.up), (Some(100), 1.0));
+        assert_eq!(rt.state.displayed_camera, camera);
 
         // A shot from outside moves along, as before.
         rt.state.seek(45, true);
@@ -406,6 +433,26 @@ mod tests {
         rt.click("lens-auto");
         rt.frame(0.176);
         assert!(rt.state.camera().is_empty());
+
+        // While the original is shown, a step still goes on from where the moved camera is sharp.
+        rt.state.step_camera_field(Adjustment { forward: -8.0, ..Default::default() });
+        rt.frame(0.016);
+        rt.state.toggle_original();
+        rt.frame(0.016);
+        rt.state.step_camera_field(Adjustment { focus: 1.0, ..Default::default() });
+        assert_eq!(rt.state.camera().focus, 11.0);
+        rt.state.reset_camera();
+        rt.frame(0.016);
+
+        // Taken back, or played on, before the answer came.
+        for take_back in [RegieApp::reset_camera, RegieApp::toggle_original, RegieApp::lens_follows_shot] {
+            rt.state.focus_on([0.5, 0.5]);
+            take_back(&mut rt.state);
+            rt.frame(0.016);
+            rt.frame(0.016);
+            assert!(rt.state.camera().is_empty());
+            rt.state.show_original = false;
+        }
 
         // What was asked before the camera moved on is not an answer any more.
         rt.state.focus_on([0.5, 0.5]);

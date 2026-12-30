@@ -170,8 +170,8 @@ impl Adjustment {
         Some(Lens { fstop: if self.fstop == 0.0 { own.fstop } else { self.fstop }, focus })
     }
 
-    /// This with a step on top. What still follows the shot goes on from what `shown` has.
-    pub fn moved(&self, step: &Self, shown: Option<&ShotInfo>) -> Self {
+    /// This with a step on top. What still follows the shot goes on from what the camera has now, when it counts from `base`.
+    pub fn moved(&self, step: &Self, base: &CameraPose) -> Self {
         let mut to = *self;
         to.right += step.right;
         to.forward += step.forward;
@@ -180,9 +180,9 @@ impl Adjustment {
         to.tilt += step.tilt;
         to.roll += step.roll;
         if step.fov != 0.0 {
-            to.fov = if self.fov == 0.0 { shown.map_or(75.0, |it| it.original.fov) } else { self.fov } + step.fov;
+            to.fov = if self.fov == 0.0 { base.fov } else { self.fov } + step.fov;
         }
-        let lens = shown.and_then(|it| it.view.lens).unwrap_or(LensPose { fstop: PLAIN_LENS.fstop, focus: PLAIN_LENS.focus });
+        let lens = self.apply(base.camera()).lens.unwrap_or(PLAIN_LENS);
         if step.focus != 0.0 {
             let from = if self.focus == 0.0 { lens.focus } else { self.focus };
             to.focus = round(from * 1.1_f32.powf(step.focus), 100.0);
@@ -747,17 +747,18 @@ mod tests {
 
     #[test]
     fn steps_of_the_lens_go_on_from_what_is_shown() {
-        let mut shot = sample_shot();
-        shot.view.lens = Some(LensPose { fstop: 4.0, focus: 10.0 });
-        let nearer = Adjustment::default().moved(&Adjustment { focus: -1.0, ..Adjustment::default() }, Some(&shot));
+        let base = CameraPose { lens: Some(LensPose { fstop: 4.0, focus: 2.0 }), ..sample_shot().original };
+        // From 8 m further back the shot looks at something 10 m away.
+        let back = Adjustment { forward: -8.0, ..Adjustment::default() };
+        let nearer = back.moved(&Adjustment { focus: -1.0, ..Adjustment::default() }, &base);
         assert_eq!(nearer.focus, 9.09);
         assert_eq!(nearer.fstop, 0.0);
-        let open = nearer.moved(&Adjustment { fstop: -3.0, ..Adjustment::default() }, Some(&shot));
+        let open = nearer.moved(&Adjustment { fstop: -3.0, ..Adjustment::default() }, &base);
         assert_eq!((open.focus, open.fstop), (9.09, 2.0));
         // It never sticks at the near end, and never goes past it.
         let near = Adjustment { focus: 0.1, ..Adjustment::default() };
-        assert!(near.moved(&Adjustment { focus: 1.0, ..Adjustment::default() }, None).focus > 0.1);
-        assert_eq!(near.moved(&Adjustment { focus: -1.0, ..Adjustment::default() }, None).focus, 0.1);
+        assert!(near.moved(&Adjustment { focus: 1.0, ..Adjustment::default() }, &base).focus > 0.1);
+        assert_eq!(near.moved(&Adjustment { focus: -1.0, ..Adjustment::default() }, &base).focus, 0.1);
     }
 
     #[test]

@@ -482,6 +482,7 @@ fn camera_panel(s: &RegieApp) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(stepper(
+                    ready,
                     "focus",
                     "Scherp op",
                     follows(cam.focus, format!("{:.2} m", cam.focus)),
@@ -489,6 +490,7 @@ fn camera_panel(s: &RegieApp) -> El {
                     Adjustment { focus: 1.0, ..Default::default() },
                 ))
                 .child(stepper(
+                    ready,
                     "fstop",
                     "Diafragma",
                     follows(cam.fstop, format!("f/{:.1}", cam.fstop)),
@@ -502,6 +504,7 @@ fn camera_panel(s: &RegieApp) -> El {
                 .gap(8.0)
                 .items_end()
                 .child(stepper(
+                    ready,
                     "fov",
                     "Beeldhoek",
                     follows(cam.fov, format!("{:.0}°", cam.fov)),
@@ -515,6 +518,7 @@ fn camera_panel(s: &RegieApp) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(stepper(
+                    ready,
                     "right",
                     "Rechts",
                     format!("{:.3} m", cam.right),
@@ -522,6 +526,7 @@ fn camera_panel(s: &RegieApp) -> El {
                     Adjustment { right: 0.05, ..Default::default() },
                 ))
                 .child(stepper(
+                    ready,
                     "pan",
                     "Draai rechts",
                     format!("{:.1}°", cam.pan),
@@ -534,6 +539,7 @@ fn camera_panel(s: &RegieApp) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(stepper(
+                    ready,
                     "forward",
                     "Vooruit",
                     format!("{:.3} m", cam.forward),
@@ -541,6 +547,7 @@ fn camera_panel(s: &RegieApp) -> El {
                     Adjustment { forward: 0.05, ..Default::default() },
                 ))
                 .child(stepper(
+                    ready,
                     "tilt",
                     "Kantel op",
                     format!("{:.1}°", cam.tilt),
@@ -553,6 +560,7 @@ fn camera_panel(s: &RegieApp) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(stepper(
+                    ready,
                     "up",
                     "Omhoog",
                     format!("{:.3} m", cam.up),
@@ -560,6 +568,7 @@ fn camera_panel(s: &RegieApp) -> El {
                     Adjustment { up: 0.05, ..Default::default() },
                 ))
                 .child(stepper(
+                    ready,
                     "roll",
                     "Rol",
                     format!("{:.1}°", cam.roll),
@@ -581,7 +590,12 @@ fn camera_panel(s: &RegieApp) -> El {
         .child(cap_btn)
 }
 
-fn stepper(id: &'static str, title: &'static str, value: String, minus: Adjustment, plus: Adjustment) -> El {
+fn stepper(ready: bool, id: &'static str, title: &'static str, value: String, minus: Adjustment, plus: Adjustment) -> El {
+    let step = |name: &str, sign: &'static str, step: Adjustment| {
+        let press = el().key(format!("{id}-{name}")).w(24.0).h_full().center();
+        let press = if ready { press.hover(BG_CTRL_HOVER).cursor(Cursor::Pointer).on_press(move |s: &mut RegieApp| s.step_camera_field(step)) } else { press };
+        press.child(text(sign).font(heading_style()).color(if ready { TEXT } else { TEXT_DIM }))
+    };
     col().grow(1.0).gap(3.0).child(text(title).font(dim_style()).color(TEXT_DIM)).child(
         row()
             .w_full()
@@ -590,27 +604,9 @@ fn stepper(id: &'static str, title: &'static str, value: String, minus: Adjustme
             .radius(6.0)
             .fill(BG_CTRL)
             .border(1.0, BORDER)
-            .child(
-                el().key(format!("{id}-minus"))
-                    .w(24.0)
-                    .h_full()
-                    .center()
-                    .hover(BG_CTRL_HOVER)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RegieApp| s.step_camera_field(minus))
-                    .child(text("-").font(heading_style()).color(TEXT)),
-            )
+            .child(step("minus", "-", minus))
             .child(el().grow(1.0).center().child(text(value).font(dim_style()).color(TEXT)))
-            .child(
-                el().key(format!("{id}-plus"))
-                    .w(24.0)
-                    .h_full()
-                    .center()
-                    .hover(BG_CTRL_HOVER)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RegieApp| s.step_camera_field(plus))
-                    .child(text("+").font(heading_style()).color(TEXT)),
-            ),
+            .child(step("plus", "+", plus)),
     )
 }
 
