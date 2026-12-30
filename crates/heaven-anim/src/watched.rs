@@ -127,7 +127,7 @@ impl Watched {
     /// How high the hips are above the ground, in lengths of the legs, when somebody knows.
     pub(crate) fn high(&self) -> Option<f32> {
         let low = self.points[HEEL..=TOE + 1].iter().map(|it| it.z).fold(f32::INFINITY, f32::min);
-        Some(self.off? + (self.middle(HIP).z - low) / self.leg().max(0.1)).filter(|_| self.has_legs())
+        self.has_legs().then_some(self.off? + (self.middle(HIP).z - low) / self.leg().max(0.1))
     }
 
     pub fn has_legs(&self) -> bool {
