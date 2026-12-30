@@ -1,4 +1,4 @@
-//! Pieces of the wardrobe library on real people. Needs their raw bodies and the library, and passes without.
+//! Pieces of the wardrobe library on real people. Needs their raw bodies and the library, and fails without.
 
 use std::path::PathBuf;
 
@@ -9,13 +9,13 @@ use heaven_bake::{
     wear::{Near, Stuff, Wears, around::TURN, art, edge::Place, ways},
 };
 
-fn store() -> Option<Store> {
-    let home = PathBuf::from(std::env::var_os("HEAVEN_TEST_EXPORTS")?);
+fn store() -> Store {
+    let home = PathBuf::from(std::env::var_os("HEAVEN_TEST_EXPORTS").expect("set HEAVEN_TEST_EXPORTS to the folder with the reference exports under raw/"));
     let store = Store::new(&home);
-    Some(match std::env::var_os("HEAVEN_OWN") {
+    match std::env::var_os("HEAVEN_OWN") {
         Some(own) => store.with_own(&PathBuf::from(own)),
         None => store,
-    })
+    }
 }
 
 fn wears(piece: &str, layer: u32, close: bool) -> Wears {
@@ -42,7 +42,7 @@ fn cloth(store: &Store, name: &str) -> (Vec<Vec3>, Vec<[u32; 3]>) {
 #[test]
 #[ignore = "requires external exports under HEAVEN_TEST_EXPORTS"]
 fn one_file_fits_everybody_and_lies_over_what_is_below_it() {
-    let Some(store) = store() else { return };
+    let store = store();
     let outfit = [wears("Shirt", 20, false), wears("Trousers", 30, true), wears("Waistcoat", 40, true)];
     if ["Skin"]
         .iter()
@@ -50,7 +50,7 @@ fn one_file_fits_everybody_and_lies_over_what_is_below_it() {
         .chain(outfit.iter().map(|it| format!("/Game/Pieces/{0}/P_{0}", it.piece)))
         .any(|it| !store.raw_path(&it).exists())
     {
-        return eprintln!("NOT TRIED: the wardrobe library was not sewn in HEAVEN_TEST_EXPORTS");
+        panic!("the wardrobe library was not sewn in HEAVEN_TEST_EXPORTS");
     }
     let mut tried = 0;
     for who in ["ActorA", "ActorB", "ActorC"] {
@@ -84,15 +84,13 @@ fn one_file_fits_everybody_and_lies_over_what_is_below_it() {
         let about: raw::Cloth = store.raw(&names[2]).unwrap().header().unwrap();
         assert_eq!(about.sections.iter().map(|it| it.count / 3).sum::<u32>() as usize, store.raw(&names[2]).unwrap().get::<u32>("indices").unwrap().len() / 3);
     }
-    if tried == 0 {
-        eprintln!("NOT TRIED: nobody exported these bodies here");
-    }
+    assert!(tried > 0, "nobody exported these bodies here");
 }
 
 #[test]
 #[ignore = "requires external exports under HEAVEN_TEST_EXPORTS"]
 fn what_one_sees_through_hides_nothing_and_lace_ends_where_the_cloth_does() {
-    let Some(store) = store() else { return };
+    let store = store();
     let of = |piece: &str, clear: bool, edges: Vec<Place>| {
         let mut it = wears(piece, 10, false);
         (it.stuff[0].clear, it.edges) = (clear, edges);
@@ -100,7 +98,7 @@ fn what_one_sees_through_hides_nothing_and_lace_ends_where_the_cloth_does() {
     };
     let (body, face) = ("/Game/Reference/ActorA/Body/SK_Fitting", "/Game/Reference/ActorA/Face/SKM_ActorA_FaceMesh");
     if ["/Game/Pieces/Skin", "/Game/Pieces/Tights/P_Tights", "/Game/Pieces/Tee/P_Tee", body, face].iter().any(|it| !store.raw_path(it).exists()) {
-        return eprintln!("NOT TRIED: the wardrobe library was not sewn in HEAVEN_TEST_EXPORTS");
+        panic!("the wardrobe library was not sewn in HEAVEN_TEST_EXPORTS");
     }
     let file = |it: Wears| store.raw(&store.worn("ActorA", body, face, &[it]).unwrap()[0]).unwrap();
     let hidden = |it: Wears| file(it).get::<u32>("covers").unwrap().len();
@@ -146,7 +144,7 @@ fn what_one_sees_through_hides_nothing_and_lace_ends_where_the_cloth_does() {
 #[test]
 #[ignore = "requires external exports under HEAVEN_TEST_EXPORTS"]
 fn a_drawing_keeps_its_size_on_everybody_and_lace_goes_along_with_it() {
-    let Some(store) = store() else { return };
+    let store = store();
     let place = art::Place { side: art::Side::Back, away: 0.1, hem: false, aside: 0.0, size: [0.26, 0.32], turn: 0.0 };
     let mut printed = wears("Tee", 10, false);
     (printed.art, printed.edges) = (vec![place], vec![Place::Hem]);
@@ -190,19 +188,17 @@ fn a_drawing_keeps_its_size_on_everybody_and_lace_goes_along_with_it() {
         assert!(bent / there < 0.03, "{who}: its lines are {:.1}% longer or shorter than they were drawn", bent / there * 100.0);
         assert!((up.x / up.y).abs() < 0.03, "{who}: it leans by {} on 1", up.x / up.y);
     }
-    if tried == 0 {
-        eprintln!("NOT TRIED: the wardrobe library was not sewn in HEAVEN_TEST_EXPORTS");
-    }
+    assert!(tried > 0, "the wardrobe library was not sewn in HEAVEN_TEST_EXPORTS");
 }
 
 /// A level stripe goes on where a sleeve or the back begins, and is as wide everywhere as it was drawn.
 #[test]
 #[ignore = "requires external exports under HEAVEN_TEST_EXPORTS"]
 fn a_level_stripe_meets_itself_at_every_seam() {
-    let Some(store) = store() else { return };
+    let store = store();
     let (body, face) = ("/Game/Reference/ActorA/Body/SK_Fitting", "/Game/Reference/ActorA/Face/SKM_ActorA_FaceMesh");
     if ["/Game/Pieces/Skin", "/Game/Pieces/Tee/P_Tee", body, face].iter().any(|it| !store.raw_path(it).exists()) {
-        return eprintln!("NOT TRIED: the wardrobe library was not sewn in HEAVEN_TEST_EXPORTS");
+        panic!("the wardrobe library was not sewn in HEAVEN_TEST_EXPORTS");
     }
     let file = |along: bool| store.raw(&store.worn("ActorA", body, face, &[Wears { along, ..wears("Tee", 10, false) }]).unwrap()[0]).unwrap();
     // The widest step from one side of a seam to the other, among points of the cloth that lie on each other.
@@ -236,11 +232,11 @@ fn a_level_stripe_meets_itself_at_every_seam() {
 #[test]
 #[ignore = "requires external exports under HEAVEN_TEST_EXPORTS"]
 fn a_sleeve_covers_the_armpit_on_a_dress_as_well_as_on_a_shirt() {
-    let Some(store) = store() else { return };
+    let store = store();
     let body = "/Game/Reference/ActorD2/Body/SK_Fitting";
     let face = "/Game/Reference/ActorD2/Face/SKM_ActorD2_FaceMesh";
     if [body, face, "/Game/Pieces/Skin"].iter().any(|name| !store.raw_path(name).exists()) {
-        return eprintln!("NOT TRIED: needs ActorD and the sewn library");
+        panic!("needs ActorD and the sewn library");
     }
     let bare = store.skin_under(body, face, &[]).unwrap();
     // In a sleeve the crease is covered, but the outer arm can still be seen through
@@ -251,8 +247,7 @@ fn a_sleeve_covers_the_armpit_on_a_dress_as_well_as_on_a_shirt() {
     assert!(count(&bare.triangles, hand) > 0);
     for (piece, layer) in [("Shirt", 20), ("LongDress", 32), ("ShirtDress", 32)] {
         if !store.raw_path(&format!("/Game/Pieces/{piece}/P_{piece}")).exists() {
-            eprintln!("NOT TRIED: {piece} has not been sewn here");
-            continue;
+            panic!("{piece} has not been sewn here");
         }
         let files = store.worn("ActorD", body, face, &[wears(piece, layer, false)]).unwrap();
         let skin = store.skin_under(body, face, &files).unwrap();

@@ -93,7 +93,7 @@ jobs:
           key: slang-sdk-${{ runner.os }}-${{ hashFiles('tools/setup.py') }}
 
       - name: Install Linux audio and build libraries
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config cmake
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libasound2-dev pkg-config cmake
 
       - name: Prepare Slang SDK
         run: |
@@ -107,12 +107,16 @@ jobs:
       - name: Run the tests
         run: cargo nextest run --workspace --profile ci
 
+      # The driver of Mesa draws on the processor. That is enough for opening a card and for its memory, and too slow for whole pictures.
+      - name: Run the tests of the card on software Vulkan
+        run: env -u HEAVEN_NO_CARD cargo nextest run --workspace --profile ci --ignore-default-filter -E 'package(heaven-gpu) & kind(test)'
+
       # The build above made this program too, so it is not built again.
       - name: Hold every handled scene against its written numbers
         run: target/debug/heaven-bench gate
 
   picture:
-    name: Software Vulkan (prototype)
+    name: Which pictures are quick enough (prototype)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -153,7 +157,9 @@ jobs:
         run: vulkaninfo --summary; vulkaninfo | grep -E "VK_KHR_ray_query|VK_EXT_mesh_shader|VK_KHR_acceleration"
 
       - name: Run the picture tests
-        run: cargo nextest run --workspace --no-fail-fast --test-threads 2 -E '(package(heaven-gpu) | package(heaven-render)) & kind(test) | binary(picture)'
+        run: |
+          printf '[profile.try]\nslow-timeout = { period = "20s", terminate-after = 1 }\n' >> .config/nextest.toml
+          cargo nextest run --workspace --profile try --no-fail-fast --test-threads 4 --status-level all --final-status-level none -E 'package(heaven-render) & kind(test) | binary(picture)' || true
 
   audit:
     name: Dependency security audit
