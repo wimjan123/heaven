@@ -364,6 +364,38 @@ mod tests {
             rt.frame(0.016);
         }
         assert_eq!(rt.state.camera(), Adjustment { fov: 77.0, ..Default::default() });
+
+        // What was still being played when somebody took hold of the picture does not replace the frame that it stopped at.
+        rt.state.seek(20, true);
+        rt.frame(0.016);
+        rt.state.send_draw(22, false);
+        rt.state.monitor_drag = Some(app::MonitorDrag {
+            camera_mode: false,
+            truck: false,
+            dragged: true,
+            focuses: false,
+            start_x: 0.0,
+            start_y: 0.0,
+            last_x: 0.0,
+            last_y: 0.0,
+            previous_area: None,
+        });
+        rt.frame(0.016);
+        rt.state.monitor_drag = None;
+        assert_eq!((rt.state.frame, rt.state.view.as_ref().unwrap().frame), (20, 20));
+
+        // Something that waits for another shot is not done to this one, and asks for its picture by itself.
+        rt.state.show_time(100);
+        rt.state.nudge_camera(Adjustment { up: 1.0, ..Default::default() }, None);
+        assert!(!rt.state.waiting.is_empty() && rt.state.in_flight);
+        rt.state.show_time(20);
+        assert!(rt.state.waiting.is_empty());
+        rt.state.show_time(100);
+        rt.state.nudge_camera(Adjustment { up: 1.0, ..Default::default() }, None);
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.camera().up, 1.0);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -453,6 +485,18 @@ mod tests {
             assert!(rt.state.camera().is_empty());
             rt.state.show_original = false;
         }
+
+        // Asked one after the other before the picture of this shot is there, they are done in that order.
+        rt.state.seek(50, true);
+        rt.state.step_camera_field(Adjustment { pan: 1.0, focus: 1.0, ..Default::default() });
+        rt.state.lens_follows_shot();
+        rt.state.focus_on([0.5, 0.5]);
+        for _ in 0..6 {
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.camera(), Adjustment { pan: 1.0, focus: 4.5, ..Default::default() });
+        rt.state.reset_camera();
+        rt.frame(0.016);
 
         // What was asked before the camera moved on is not an answer any more.
         rt.state.focus_on([0.5, 0.5]);

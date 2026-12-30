@@ -56,6 +56,7 @@ pub struct Measuring {
 pub enum Waiting {
     Step(Adjustment),
     Still,
+    Focus([f32; 2]),
 }
 
 pub struct RegieApp {
@@ -503,6 +504,10 @@ impl RegieApp {
                 if self.playing {
                     self.show_time(shot.frame);
                 } else {
+                    // Only somebody who drags along the timeline looks at another frame than the one that is asked for.
+                    if shot.frame != self.frame && self.timeline_drag.is_none() {
+                        return false;
+                    }
                     let dragging = self.timeline_drag.is_some()
                         || self.monitor_drag.is_some()
                         || self.refine_due.is_some()
@@ -599,8 +604,11 @@ impl RegieApp {
 
     pub fn show_time(&mut self, frame: u32) {
         let Some(plan) = &self.plan else { return };
-        let last = plan.frames.saturating_sub(1);
-        self.frame = frame.min(last);
+        let to = frame.min(plan.frames.saturating_sub(1));
+        if self.shot_start(to) != self.shot_start(self.frame) {
+            self.waiting.clear();
+        }
+        self.frame = to;
         let f = self.frame as f32;
         if f < self.timeline_left || f >= self.timeline_left + self.timeline_length {
             let max_left = (plan.frames as f32 - self.timeline_length).max(0.0);
@@ -796,10 +804,19 @@ impl RegieApp {
                     self.step_camera(step);
                 }
                 Waiting::Still => self.stand_still(),
+                Waiting::Focus(at) => self.measuring = Some(Measuring { frame: self.frame, camera: self.camera(), at }),
             }
         }
         if !self.playing {
             self.set_frame(self.frame, true);
+        }
+    }
+
+    /// Keep this for when the picture is there, and see to it that one comes.
+    fn wait_with(&mut self, asked: Waiting) {
+        self.waiting.push(asked);
+        if !self.playing && !self.in_flight {
+            self.send_draw(self.frame, false);
         }
     }
 
@@ -809,7 +826,7 @@ impl RegieApp {
                 let camera = self.camera();
                 self.set_camera(Adjustment { still: camera.still.or(Some(Stand { frame: self.frame, pose })), ..camera });
             }
-            None => self.waiting.push(Waiting::Still),
+            None => self.wait_with(Waiting::Still),
         }
     }
 
@@ -821,7 +838,7 @@ impl RegieApp {
         }
         self.measuring = None;
         let Some(base) = self.base() else {
-            self.waiting.push(Waiting::Step(step));
+            self.wait_with(Waiting::Step(step));
             return false;
         };
         let before = self.camera();
@@ -870,6 +887,12 @@ impl RegieApp {
     /// Field of view, focus and aperture are those of the shot again.
     pub fn lens_follows_shot(&mut self) {
         self.change_camera(|s| {
+            s.waiting.retain(|it| !matches!(it, Waiting::Focus(_)));
+            for asked in &mut s.waiting {
+                if let Waiting::Step(step) = asked {
+                    *step = Adjustment { fov: 0.0, focus: 0.0, fstop: 0.0, ..*step };
+                }
+            }
             s.set_camera(Adjustment { fov: 0.0, focus: 0.0, fstop: 0.0, ..s.camera() });
             s.show_original = false;
         });
@@ -908,7 +931,12 @@ impl RegieApp {
         }
         self.change_camera(|s| {
             s.show_original = false;
-            s.measuring = Some(Measuring { frame: s.frame, camera: s.camera(), at });
+            if s.waiting.is_empty() {
+                s.measuring = Some(Measuring { frame: s.frame, camera: s.camera(), at });
+            } else {
+                // After the steps that were asked before it.
+                s.waiting.push(Waiting::Focus(at));
+            }
         });
     }
 
@@ -1303,6 +1331,7 @@ impl RegieApp {
         }
         self.stop_flight();
         self.stop_settle();
+        self.measuring = None;
         self.waiting.clear();
         self.pause(false);
         self.tab = SidebarTab::Feedback;
