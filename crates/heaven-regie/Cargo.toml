@@ -1,0 +1,26 @@
+[package]
+name = "heaven-regie"
+description = "Native GPU-rendered scene direction workspace for Heaven Engine games, built with Rune."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+heaven-asset.workspace = true
+heaven-game.workspace = true
+heaven-gpu.workspace = true
+heaven-play.workspace = true
+heaven-render.workspace = true
+heaven-scene.workspace = true
+rune.workspace = true
+anyhow.workspace = true
+cpal = "0.18"
+glam.workspace = true
+png = "0.18"
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

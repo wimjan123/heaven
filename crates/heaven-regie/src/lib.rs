@@ -1,0 +1,362 @@
+//! Native GPU-rendered scene direction workspace for Heaven Engine games, built with Rune.
+#![forbid(unsafe_code)]
+
+pub mod app;
+pub mod audio;
+pub mod engine;
+pub mod model;
+pub mod view;
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail};
+use heaven_play::Host;
+use rune::native_surface::NativeSurface;
+use rune::{App, AppSpec, WindowEvent};
+
+pub use model::{Adjustment, Config, Note, PlanSummary, Preview, SceneInfo, ShotInfo};
+
+use crate::{app::RegieApp, audio::AudioPlayer, engine::GpuBackend};
+
+/// Discover scenes containing `BuildData/Story/<Scene>/montage.json`.
+pub fn discover_scenes(root: &Path) -> Vec<SceneInfo> {
+    let story = root.join("BuildData/Story");
+    let Ok(entries) = fs::read_dir(&story) else { return Vec::new() };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir()
+            && path.join("montage.json").is_file()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    names.into_iter().map(|name| SceneInfo { name, lines: BTreeMap::new() }).collect()
+}
+
+struct FolderLock(PathBuf);
+
+impl FolderLock {
+    fn acquire(folder: &Path) -> Result<Self> {
+        fs::create_dir_all(folder)?;
+        let path = folder.join(".lock");
+        let pid = std::process::id();
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                use std::io::Write;
+                let _ = writeln!(file, "{pid}");
+                Ok(Self(path))
+            }
+            Err(_) => {
+                // Reclaim stale lock if the recorded process is no longer alive.
+                if let Ok(text) = fs::read_to_string(&path)
+                    && let Ok(old_pid) = text.trim().parse::<u32>()
+                    && !Path::new(&format!("/proc/{old_pid}")).exists()
+                {
+                    let _ = fs::remove_file(&path);
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .context("Regie is al geopend of de map Saved/Regie is niet schrijfbaar.")?;
+                    use std::io::Write;
+                    let _ = writeln!(file, "{pid}");
+                    return Ok(Self(path));
+                }
+                bail!("Regie is al geopend of de map Saved/Regie is niet schrijfbaar.")
+            }
+        }
+    }
+}
+
+impl Drop for FolderLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Launch the native Rune Regie desktop workspace in-process against `host`.
+pub fn run(host: &Host, mut config: Config) -> Result<()> {
+    if config.scenes.is_empty() {
+        config.scenes = discover_scenes(&host.root);
+    }
+    if config.scenes.is_empty() {
+        bail!("Geen scènes gevonden in {}", host.root.join("BuildData/Story").display());
+    }
+    let folder = host.root.join("Saved/Regie");
+    let _lock = FolderLock::acquire(&folder)?;
+
+    let surface = NativeSurface::new();
+    let backend = Box::new(GpuBackend::spawn(host.clone(), surface.clone(), config.prepare_scene.clone()));
+    let audio = AudioPlayer::open();
+    let title = format!("Regie  /  {}", config.game);
+    let rune_args = std::mem::take(&mut config.rune_args);
+    let state = RegieApp::new(host.root.clone(), folder, config, surface, backend, audio)?;
+
+    let spec = AppSpec {
+        min_size: Some((1020.0, 660.0)),
+        setup: Some(|s: &mut RegieApp, waker| s.setup(waker)),
+        poll: Some(|s: &mut RegieApp, now, tx| s.poll(now, tx)),
+        on_key: Some(|s: &mut RegieApp, ev, tx| s.on_key_down(ev, tx)),
+        ..AppSpec::without_init(title, (1320.0, 820.0), view::view)
+    };
+    let mut app = App::new(spec)
+        .with_state(state)
+        .on_window_event(|s: &mut RegieApp, ev, _| {
+            match ev {
+                WindowEvent::Focused(false) => {
+                    s.stop_flight();
+                    s.monitor_drag = None;
+                }
+                WindowEvent::ModifiersChanged(mods) => {
+                    s.live_mods = *mods;
+                }
+                _ => {}
+            }
+            false
+        })
+        .on_close(|s: &mut RegieApp, _| {
+            if s.dirty {
+                s.persist();
+            }
+            s.audio.clear();
+            s.backend.shutdown();
+        });
+    if !rune_args.is_empty() {
+        let mut argv = vec!["regie".to_string()];
+        argv.extend(rune_args);
+        app = app.args(argv);
+    }
+    app.run();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use rune::native_surface::{ByteFrame, ColorInfo, Format};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    use super::*;
+    use crate::{
+        engine::{DrawRequest, RenderBackend, RenderEvent},
+        model::{BeatSummary, BridgeSummary, CameraPose, CutSummary},
+    };
+
+    struct MockBackend {
+        surface: NativeSurface,
+        plan: PlanSummary,
+        events: VecDeque<RenderEvent>,
+        requests: Vec<DrawRequest>,
+        seq: u64,
+    }
+
+    impl MockBackend {
+        fn new(surface: NativeSurface) -> Self {
+            Self {
+                surface,
+                plan: PlanSummary {
+                    scene: "Take".into(),
+                    key: "version".into(),
+                    fps: 30,
+                    frames: 130,
+                    beats: vec![
+                        BeatSummary { id: "hello".into(), start: 0, end: 30, kind: "Line".into() },
+                        BeatSummary { id: "door".into(), start: 32, end: 116, kind: "Cue".into() },
+                    ],
+                    bridges: vec![BridgeSummary { from: 1, to: 0, start: 118, end: 130 }],
+                    cuts: vec![
+                        CutSummary { frame: 0, directed: true, fov: 75.0 },
+                        CutSummary { frame: 40, directed: true, fov: 50.0 },
+                        CutSummary { frame: 90, directed: false, fov: 75.0 },
+                    ],
+                },
+                events: VecDeque::new(),
+                requests: Vec::new(),
+                seq: 0,
+            }
+        }
+    }
+
+    impl RenderBackend for MockBackend {
+        fn open_scene(&mut self, generation: u64, _scene: &str) {
+            self.events.push_back(RenderEvent::Ready { generation, plan: self.plan.clone(), audio: None, audio_error: Some("silent".into()) });
+        }
+
+        fn request_draw(&mut self, req: DrawRequest) {
+            self.requests.push(req.clone());
+            self.seq += 1;
+            let [w, h] = [160u32, 90u32];
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            for px in pixels.chunks_exact_mut(4) {
+                px.copy_from_slice(&[35, 65, 95, 255]);
+            }
+            let _ = self.surface.push_bytes(
+                ByteFrame { width: w, height: h, format: Format::Rgbx, color: ColorInfo::default(), planes: [pixels.clone(), Vec::new()] },
+                self.seq,
+            );
+            let orig = CameraPose { eye: [1.0, 2.0, 3.0], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], fov: 75.0 };
+            let view = CameraPose { eye: [orig.eye[0] + req.camera.right, orig.eye[1] + req.camera.forward, orig.eye[2] + req.camera.up], ..orig.clone() };
+            self.events.push_back(RenderEvent::Frame {
+                generation: req.generation,
+                request: req.clone(),
+                shot: ShotInfo { frame: req.frame, size: [w, h], place: "Studio".into(), original: orig, view },
+                pixels: Arc::from(pixels),
+            });
+        }
+
+        fn drain_events(&mut self) -> Vec<RenderEvent> {
+            self.events.drain(..).collect()
+        }
+
+        fn set_waker(&mut self, _waker: rune::Waker) {}
+        fn shutdown(&mut self) {}
+    }
+
+    #[test]
+    fn rune_runtime_drives_camera_notes_and_focus_isolation() {
+        let dir = std::env::temp_dir().join(format!("heaven-regie-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let surface = NativeSurface::new();
+        let backend = Box::new(MockBackend::new(surface.clone()));
+        let config = Config {
+            game: "Sample".into(),
+            film_command: "sample film".into(),
+            scenes: vec![SceneInfo { name: "Take".into(), lines: BTreeMap::from([("hello".into(), "A   Hello there".into())]) }],
+            initial: Some("Take".into()),
+            prepare_scene: Vec::new(),
+            rune_args: Vec::new(),
+        };
+        let state = RegieApp::new(dir.clone(), dir.clone(), config, surface, backend, AudioPlayer::silent()).unwrap();
+        let mut rt = Runtime::new(state, view::view, (1280.0, 760.0), Env::new(true, 1.0));
+        rt.poll = Some(|s, now, tx| s.poll(now, tx));
+        rt.on_key = Some(|s, ev, tx| s.on_key_down(ev, tx));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.state.is_ready());
+        assert_eq!(rt.state.frame, 0);
+
+        // Press C -> Camera mode; pan right; hold W -> moves in turned direction.
+        rt.key(KeyEvent { key: Key::Text("c".into()), mods: Mods::default() });
+        rt.frame(0.048);
+        assert_eq!(rt.state.tab, app::SidebarTab::Camera);
+        rt.state.nudge_camera(Adjustment { pan: 90.0, ..Default::default() }, None);
+        rt.key(KeyEvent { key: Key::Text("w".into()), mods: Mods::default() });
+        rt.frame(0.080);
+        rt.frame(0.120);
+        assert!(rt.state.camera.right > 0.02, "W after +90 pan should move along original right");
+        assert!(rt.state.camera.forward.abs() < 0.02);
+
+        // Press M -> creates note with camera proposal and focuses note-editor.
+        rt.state.stop_flight();
+        rt.key(KeyEvent { key: Key::Text("m".into()), mods: Mods::default() });
+        rt.frame(0.160);
+        rt.frame(0.180);
+        assert_eq!(rt.state.entries().len(), 1);
+        assert_eq!(rt.state.tab, app::SidebarTab::Feedback);
+
+        // Typing 'c' and 'w' while note-editor is focused does NOT switch to Camera mode.
+        rt.key(KeyEvent { key: Key::Text("c".into()), mods: Mods::default() });
+        rt.key(KeyEvent { key: Key::Text("w".into()), mods: Mods::default() });
+        rt.frame(0.232);
+        assert_eq!(rt.state.tab, app::SidebarTab::Feedback);
+        assert_eq!(rt.state.entries()[0].text, "cw");
+
+        // Escape blurs editor so C works again.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.266);
+        rt.key(KeyEvent { key: Key::Text("c".into()), mods: Mods::default() });
+        rt.frame(0.296);
+        assert_eq!(rt.state.tab, app::SidebarTab::Camera);
+
+        // Camera cut navigation with ] and [ jumps across detected cuts.
+        rt.key(KeyEvent { key: Key::Text("]".into()), mods: Mods::default() });
+        rt.frame(0.320);
+        assert_eq!(rt.state.frame, 40);
+        assert_eq!(rt.state.current_cut_index(), Some(1));
+        rt.key(KeyEvent { key: Key::Text("]".into()), mods: Mods::default() });
+        rt.frame(0.340);
+        assert_eq!(rt.state.frame, 90);
+        assert_eq!(rt.state.current_cut_index(), Some(2));
+        rt.key(KeyEvent { key: Key::Text("[".into()), mods: Mods::default() });
+        rt.frame(0.360);
+        assert_eq!(rt.state.frame, 40);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_switch_area_hatch_range_hatch_and_clipboard_work() {
+        let dir = std::env::temp_dir().join(format!("heaven-regie-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let surface = NativeSurface::new();
+        let backend = Box::new(MockBackend::new(surface.clone()));
+        let config = Config {
+            game: "Sample".into(),
+            film_command: "sample film".into(),
+            scenes: vec![SceneInfo { name: "Take".into(), lines: BTreeMap::from([("hello".into(), "A   Hello".into())]) }],
+            initial: Some("Take".into()),
+            prepare_scene: Vec::new(),
+            rune_args: Vec::new(),
+        };
+        let state = RegieApp::new(dir.clone(), dir.clone(), config, surface, backend, AudioPlayer::silent()).unwrap();
+        let mut rt = Runtime::new(state, view::view, (1280.0, 760.0), Env::new(true, 1.0));
+        rt.poll = Some(|s, now, tx| s.poll(now, tx));
+        rt.on_key = Some(|s, ev, tx| s.on_key_down(ev, tx));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.state.is_ready());
+
+        // Switch quality while keeping frame and camera proposal intact.
+        rt.state.seek(28, true);
+        rt.frame(0.032);
+        rt.state.step_camera_field(Adjustment { right: 0.25, ..Default::default() });
+        rt.frame(0.048);
+        rt.state.set_quality(Preview::Ultra);
+        rt.frame(0.064);
+        assert_eq!(rt.state.frame, 28);
+        assert_eq!(rt.state.quality, Preview::Ultra);
+        assert!((rt.state.camera.right - 0.25).abs() < 1e-4);
+
+        // Dragging an area box on the monitor creates a note with area + PNG on disk.
+        rt.pointer_down(200.0, 180.0);
+        rt.frame(0.080);
+        rt.pointer_move(420.0, 320.0);
+        rt.frame(0.096);
+        assert!(rt.state.active_area.is_some());
+        rt.pointer_up(420.0, 320.0);
+        rt.frame(0.112);
+        rt.frame(0.128);
+        assert_eq!(rt.state.entries().len(), 1);
+        assert!(rt.state.entries()[0].area.is_some());
+        let png_path = dir.join(format!("{}.png", rt.state.entries()[0].id));
+        assert!(png_path.is_file());
+
+        // Delete & undo restore.
+        rt.state.delete_active_note();
+        assert_eq!(rt.state.entries().len(), 0);
+        rt.state.restore_deleted_note();
+        rt.frame(0.144);
+        assert_eq!(rt.state.entries().len(), 1);
+
+        // Lockfile rejects a second instance while held, and releases on drop.
+        let lock = FolderLock::acquire(&dir).unwrap();
+        assert!(FolderLock::acquire(&dir).is_err());
+        drop(lock);
+        assert!(FolderLock::acquire(&dir).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,1226 @@
+//! Application state, playback clock, free-fly WASD camera, area/range hatching, and notes CRUD.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+use glam::Vec3;
+use rune::native_surface::NativeSurface;
+use rune::{Drag, Key, KeyEvent, Mods, Phase, PointerButton, TextEdit, Tx, Waker, WheelEvent};
+
+use crate::{
+    audio::AudioPlayer,
+    engine::{DrawRequest, RenderBackend, RenderEvent},
+    model::{Adjustment, Config, Note, PlanSummary, Preview, SceneInfo, ShotInfo, feedback, make_note, read_notes, save_annotated_png, save_notes, world_up},
+};
+
+pub const PLAYBACK_RATES: [f32; 5] = [0.25, 0.5, 1.0, 1.5, 2.0];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarTab {
+    Feedback,
+    Camera,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenMenu {
+    Scene,
+    Quality,
+    Rate,
+    Beat,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingNote {
+    pub start: u32,
+    pub end: u32,
+    pub camera: Adjustment,
+    pub area: Option<[f32; 4]>,
+}
+
+pub struct RegieApp {
+    pub root: PathBuf,
+    pub folder: PathBuf,
+    pub game: String,
+    pub film_command: String,
+    pub scenes: Vec<SceneInfo>,
+    pub scene_index: usize,
+    pub book: BTreeMap<String, Vec<Note>>,
+    pub deleted: Vec<Note>,
+    pub active_note_id: Option<String>,
+    pub editor: TextEdit,
+    pub last_editor_text: String,
+
+    pub surface: NativeSurface,
+    pub backend: Box<dyn RenderBackend>,
+    pub audio: AudioPlayer,
+    pub generation: u64,
+
+    pub plan: Option<PlanSummary>,
+    pub view: Option<ShotInfo>,
+    pub last_pixels: Option<Arc<[u8]>>,
+    pub displayed_camera: Adjustment,
+    pub loading_message: String,
+    pub status: String,
+    pub dirty: bool,
+    pub audio_available: bool,
+    pub audio_tip: String,
+
+    pub frame: u32,
+    pub quality: Preview,
+    pub playing: bool,
+    pub autoplay: bool,
+    pub continuous: bool,
+    pub looping: bool,
+    pub muted: bool,
+    pub rate_index: usize,
+    pub play_origin_frame: u32,
+    pub play_origin_clock: f64,
+    pub clock_now: f64,
+    pub in_flight: bool,
+    pub queued_draw: Option<DrawRequest>,
+
+    pub tab: SidebarTab,
+    pub camera: Adjustment,
+    pub show_original: bool,
+    pub speed_exp: i32,
+    pub held_keys: HashSet<char>,
+    pub live_mods: Mods,
+    pub flight_last_clock: Option<f64>,
+    pub refine_due: Option<f64>,
+    pub settle_left: u8,
+
+    pub ranging_armed: bool,
+    pub active_area: Option<[f32; 4]>,
+    pub monitor_drag: Option<MonitorDrag>,
+    pub timeline_left: f32,
+    pub timeline_length: f32,
+    pub timeline_drag: Option<TimelineDrag>,
+    pub pending_note: Option<PendingNote>,
+    pub open_menu: Option<OpenMenu>,
+    pub last_clipboard: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MonitorDrag {
+    pub camera_mode: bool,
+    pub truck: bool,
+    pub dragged: bool,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub last_x: f32,
+    pub last_y: f32,
+    pub previous_area: Option<[f32; 4]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TimelineDrag {
+    pub first_frame: u32,
+    pub ranging: bool,
+}
+
+impl RegieApp {
+    pub fn new(
+        root: PathBuf,
+        folder: PathBuf,
+        config: Config,
+        surface: NativeSurface,
+        backend: Box<dyn RenderBackend>,
+        audio: AudioPlayer,
+    ) -> anyhow::Result<Self> {
+        let mut book = BTreeMap::new();
+        for scene in &config.scenes {
+            book.insert(scene.name.clone(), read_notes(&folder.join(format!("{}.json", scene.name)))?);
+        }
+        let scene_index = config.initial.as_deref().and_then(|name| config.scenes.iter().position(|s| s.name == name)).unwrap_or(0);
+        let initial_name = config.scenes.get(scene_index).map(|s| s.name.clone()).unwrap_or_default();
+        let audio_available = audio.is_available();
+        let audio_tip = audio.device_error().unwrap_or("Geluid aan of uit").to_string();
+
+        let mut app = Self {
+            root,
+            folder,
+            game: config.game,
+            film_command: config.film_command,
+            scenes: config.scenes,
+            scene_index,
+            book,
+            deleted: Vec::new(),
+            active_note_id: None,
+            editor: TextEdit::default(),
+            last_editor_text: String::new(),
+            surface,
+            backend,
+            audio,
+            generation: 0,
+            plan: None,
+            view: None,
+            last_pixels: None,
+            displayed_camera: Adjustment::default(),
+            loading_message: format!("{initial_name} wordt voorbereid…"),
+            status: "Scène laden…".into(),
+            dirty: false,
+            audio_available,
+            audio_tip,
+            frame: 0,
+            quality: Preview::Fast,
+            playing: false,
+            autoplay: false,
+            continuous: false,
+            looping: false,
+            muted: false,
+            rate_index: 2,
+            play_origin_frame: 0,
+            play_origin_clock: 0.0,
+            clock_now: 0.0,
+            in_flight: false,
+            queued_draw: None,
+            tab: SidebarTab::Feedback,
+            camera: Adjustment::default(),
+            show_original: false,
+            speed_exp: 1,
+            held_keys: HashSet::new(),
+            live_mods: Mods::default(),
+            flight_last_clock: None,
+            refine_due: None,
+            settle_left: 0,
+            ranging_armed: false,
+            active_area: None,
+            monitor_drag: None,
+            timeline_left: 0.0,
+            timeline_length: 1.0,
+            timeline_drag: None,
+            pending_note: None,
+            open_menu: None,
+            last_clipboard: None,
+        };
+        app.open_current_scene();
+        Ok(app)
+    }
+
+    pub fn setup(&mut self, waker: Waker) {
+        self.surface.set_waker(waker.clone());
+        self.backend.set_waker(waker);
+    }
+
+    pub fn scene_name(&self) -> &str {
+        self.scenes.get(self.scene_index).map_or("", |s| s.name.as_str())
+    }
+
+    pub fn entries(&self) -> &[Note] {
+        self.book.get(self.scene_name()).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn active_note(&self) -> Option<&Note> {
+        let id = self.active_note_id.as_deref()?;
+        self.entries().iter().find(|n| n.id == id)
+    }
+
+    pub fn active_camera(&self) -> Adjustment {
+        if self.show_original { Adjustment::default() } else { self.camera }
+    }
+
+    pub fn speed_mps(&self) -> f32 {
+        2.0_f32.powi(self.speed_exp)
+    }
+
+    pub fn playback_rate(&self) -> f32 {
+        PLAYBACK_RATES[self.rate_index]
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.plan.is_some() && self.view.is_some() && self.pending_note.is_none()
+    }
+
+    pub fn current_line_text(&self) -> String {
+        let Some(plan) = &self.plan else { return String::new() };
+        let Some(beat) = plan.beats.iter().find(|b| b.start <= self.frame && self.frame < b.end) else {
+            return "Overgang".into();
+        };
+        self.scenes.get(self.scene_index).and_then(|s| s.lines.get(&beat.id)).cloned().unwrap_or_else(|| beat.id.replace('_', " "))
+    }
+
+    pub fn prev_cut(&mut self) {
+        let Some(plan) = &self.plan else { return };
+        if let Some(cut) = plan.cuts.iter().rev().find(|c| c.frame < self.frame) {
+            self.seek(cut.frame, true);
+        }
+    }
+
+    pub fn next_cut(&mut self) {
+        let Some(plan) = &self.plan else { return };
+        if let Some(cut) = plan.cuts.iter().find(|c| c.frame > self.frame) {
+            self.seek(cut.frame, true);
+        }
+    }
+
+    pub fn current_cut_index(&self) -> Option<usize> {
+        let plan = self.plan.as_ref()?;
+        plan.cuts.iter().rposition(|c| c.frame <= self.frame)
+    }
+
+    pub fn current_beat_index(&self) -> Option<usize> {
+        let plan = self.plan.as_ref()?;
+        plan.beats.iter().position(|b| b.start <= self.frame && self.frame < b.end)
+    }
+
+    pub fn open_scene(&mut self, index: usize) {
+        if index >= self.scenes.len() {
+            return;
+        }
+        if self.dirty && !self.persist() {
+            return;
+        }
+        self.scene_index = index;
+        self.open_current_scene();
+    }
+
+    pub fn open_current_scene(&mut self) {
+        self.stop_flight();
+        self.stop_settle();
+        self.pause(false);
+        self.audio.clear();
+        self.generation += 1;
+        self.deleted.clear();
+        self.pending_note = None;
+        self.view = None;
+        self.last_pixels = None;
+        self.plan = None;
+        self.frame = 0;
+        self.in_flight = false;
+        self.queued_draw = None;
+        self.monitor_drag = None;
+        self.timeline_drag = None;
+        self.open_menu = None;
+        self.tab = SidebarTab::Feedback;
+        self.ranging_armed = false;
+        self.camera = Adjustment::default();
+        self.show_original = false;
+        self.set_active_note(None);
+        let name = self.scene_name().to_string();
+        self.loading_message = format!("{name} wordt voorbereid…");
+        self.status = "Scène laden…".into();
+        self.backend.open_scene(self.generation, &name);
+    }
+
+    pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        self.clock_now = now;
+        let mut changed = false;
+
+        // 1. Sync text edits from the Rune TextEdit into the active note and autosave.
+        if self.editor.text != self.last_editor_text {
+            self.last_editor_text = self.editor.text.clone();
+            if let Some(id) = self.active_note_id.clone() {
+                let name = self.scene_name().to_string();
+                if let Some(notes) = self.book.get_mut(&name)
+                    && let Some(note) = notes.iter_mut().find(|n| n.id == id)
+                    && note.text != self.editor.text
+                {
+                    note.text = self.editor.text.clone();
+                    self.persist();
+                    changed = true;
+                }
+            }
+        }
+
+        // 2. Drain events from the background render worker.
+        for event in self.backend.drain_events() {
+            if self.handle_render_event(event, tx) {
+                changed = true;
+            }
+        }
+
+        // 3. Advance continuous WASD / Q E flight.
+        if !self.held_keys.is_empty() {
+            if self.tab != SidebarTab::Camera || !self.is_ready() || self.editor.focused {
+                self.stop_flight();
+            } else {
+                let dt = match self.flight_last_clock {
+                    Some(prev) => (now - prev).clamp(0.0, 0.05) as f32,
+                    None => 0.016,
+                };
+                self.flight_last_clock = Some(now);
+                if dt > 0.0 && self.step_flight(dt) {
+                    changed = true;
+                }
+                tx.wake_after(Duration::from_millis(16));
+            }
+        }
+
+        // 4. Fire idle progressive refine after camera drag/flight stops.
+        if let Some(due) = self.refine_due {
+            if now >= due {
+                self.refine_due = None;
+                if self.plan.is_some()
+                    && !self.playing
+                    && self.pending_note.is_none()
+                    && self.held_keys.is_empty()
+                    && self.monitor_drag.is_none()
+                    && self.timeline_drag.is_none()
+                {
+                    self.settle_left = 4;
+                    if !self.in_flight {
+                        self.send_draw(self.frame, false);
+                    }
+                }
+            } else {
+                tx.wake_after(Duration::from_secs_f64((due - now).max(0.005)));
+            }
+        }
+
+        // 5. Advance playback clock.
+        if self.playing {
+            if self.tick_playback(now) {
+                changed = true;
+            }
+            if self.playing {
+                tx.wake_after(Duration::from_millis(10));
+            }
+        }
+
+        changed
+    }
+
+    fn handle_render_event(&mut self, event: RenderEvent, tx: &mut Tx) -> bool {
+        match event {
+            RenderEvent::Progress { generation, text } => {
+                if generation != self.generation || self.plan.is_some() {
+                    return false;
+                }
+                self.loading_message = format!("{}\n\n{text}", self.scene_name());
+                true
+            }
+            RenderEvent::Ready { generation, plan, audio, audio_error } => {
+                if generation != self.generation {
+                    return false;
+                }
+                self.timeline_left = 0.0;
+                self.timeline_length = plan.frames.max(1) as f32;
+                self.plan = Some(plan);
+                if let Some(samples) = audio
+                    && self.audio.is_available()
+                {
+                    self.audio.set_track(samples);
+                    self.audio_available = true;
+                    self.audio_tip = "Geluid aan of uit".into();
+                } else {
+                    self.audio.clear();
+                    self.audio_available = false;
+                    self.audio_tip =
+                        audio_error.or_else(|| self.audio.device_error().map(ToString::to_string)).unwrap_or_else(|| "Geluid niet beschikbaar".into());
+                }
+                self.frame = 0;
+                self.send_draw(0, true);
+                true
+            }
+            RenderEvent::Frame { generation, request, shot, pixels } => {
+                if generation != self.generation {
+                    return false;
+                }
+                self.in_flight = false;
+                if let Some(next) = self.queued_draw.take() {
+                    self.dispatch_draw(next);
+                }
+                if self.plan.is_none() || request.quality != self.quality {
+                    return false;
+                }
+                if self.playing {
+                    self.show_time(shot.frame);
+                } else {
+                    let dragging = self.timeline_drag.is_some()
+                        || self.monitor_drag.is_some()
+                        || self.refine_due.is_some()
+                        || self.settle_left > 0
+                        || !self.held_keys.is_empty();
+                    let current = self.frame == shot.frame && self.active_camera() == request.camera;
+                    if !current && (self.pending_note.is_some() || !dragging) {
+                        return false;
+                    }
+                }
+                if self.view.is_none() {
+                    self.status = if !self.audio_available {
+                        "Geluid niet beschikbaar".into()
+                    } else if !self.entries().is_empty() {
+                        "Lokaal opgeslagen".into()
+                    } else {
+                        "Klaar".into()
+                    };
+                }
+                self.loading_message.clear();
+                self.view = Some(shot);
+                self.last_pixels = Some(pixels);
+                self.displayed_camera = request.camera;
+
+                if self.pending_note.is_some() {
+                    self.commit_pending_note(tx);
+                }
+                if self.autoplay {
+                    self.autoplay = false;
+                    self.toggle_play(tx);
+                } else if self.settle_left > 0
+                    && !self.playing
+                    && self.pending_note.is_none()
+                    && self.held_keys.is_empty()
+                    && self.monitor_drag.is_none()
+                    && self.timeline_drag.is_none()
+                {
+                    self.settle_left -= 1;
+                    if !self.in_flight && self.queued_draw.is_none() {
+                        self.send_draw(self.frame, false);
+                    }
+                }
+                true
+            }
+            RenderEvent::Failed { generation, message } => {
+                if generation != self.generation {
+                    return false;
+                }
+                self.stop_flight();
+                self.stop_settle();
+                self.pause(false);
+                self.autoplay = false;
+                self.in_flight = false;
+                self.queued_draw = None;
+                self.plan = None;
+                self.view = None;
+                self.last_pixels = None;
+                let tail: String = message.chars().rev().take(500).collect::<String>().chars().rev().collect();
+                self.loading_message = format!("De scène kon niet worden getoond. Probeer opnieuw met de herlaadknop.\n\n{tail}");
+                self.status = "Laden mislukt".into();
+                true
+            }
+        }
+    }
+
+    pub fn send_draw(&mut self, frame: u32, still: bool) {
+        let req = DrawRequest { generation: self.generation, frame, camera: self.active_camera(), still, quality: self.quality };
+        if self.in_flight {
+            self.queued_draw = Some(req);
+        } else {
+            self.dispatch_draw(req);
+        }
+    }
+
+    fn dispatch_draw(&mut self, req: DrawRequest) {
+        self.in_flight = true;
+        self.backend.request_draw(req);
+    }
+
+    pub fn show_time(&mut self, frame: u32) {
+        let Some(plan) = &self.plan else { return };
+        let last = plan.frames.saturating_sub(1);
+        self.frame = frame.min(last);
+        let f = self.frame as f32;
+        if f < self.timeline_left || f >= self.timeline_left + self.timeline_length {
+            let max_left = (plan.frames as f32 - self.timeline_length).max(0.0);
+            self.timeline_left = (f - self.timeline_length * 0.25).clamp(0.0, max_left);
+        }
+        self.active_area = self.active_note().filter(|n| n.start <= self.frame && self.frame <= n.end).and_then(|n| n.area);
+    }
+
+    pub fn set_frame(&mut self, frame: u32, still: bool) {
+        self.show_time(frame);
+        self.send_draw(self.frame, still);
+    }
+
+    pub fn seek(&mut self, frame: u32, still: bool) {
+        self.stop_settle();
+        self.pause(false);
+        if let Some(note) = self.active_note()
+            && (frame < note.start || frame > note.end)
+        {
+            self.set_active_note(None);
+        }
+        self.set_frame(frame, still);
+    }
+
+    pub fn set_quality(&mut self, quality: Preview) {
+        self.open_menu = None;
+        if self.quality == quality {
+            return;
+        }
+        self.quality = quality;
+        if self.plan.is_none() {
+            return;
+        }
+        self.stop_settle();
+        if self.playing {
+            self.autoplay = true;
+            self.pause(false);
+        }
+        self.view = None;
+        self.status = "Kwaliteit aanpassen…".into();
+        self.send_draw(self.frame, true);
+    }
+
+    pub fn limits(&self) -> (u32, u32) {
+        let last = self.plan.as_ref().map_or(0, |p| p.frames.saturating_sub(1));
+        if self.looping
+            && let Some(note) = self.active_note()
+            && note.start < note.end
+            && note.end <= last
+        {
+            return (note.start, note.end);
+        }
+        (0, last)
+    }
+
+    pub fn toggle_play(&mut self, tx: &mut Tx) {
+        if self.playing {
+            self.pause(true);
+            return;
+        }
+        let Some(plan) = &self.plan else { return };
+        let fps = plan.fps.max(1) as f64;
+        let (start, end) = self.limits();
+        if self.frame < start || self.frame >= end {
+            self.set_frame(start, false);
+        }
+        self.stop_settle();
+        self.playing = true;
+        self.play_origin_frame = self.frame;
+        self.play_origin_clock = self.clock_now;
+        self.audio.set_rate(self.playback_rate());
+        self.audio.set_muted(self.muted);
+        self.audio.seek_seconds(f64::from(self.frame) / fps);
+        if self.audio_available {
+            self.audio.set_playing(true);
+        }
+        tx.wake_after(Duration::from_millis(10));
+    }
+
+    pub fn pause(&mut self, refine: bool) {
+        if self.playing {
+            self.playing = false;
+            self.audio.set_playing(false);
+            if refine && let Some(v) = &self.view {
+                self.set_frame(v.frame, true);
+            }
+        }
+    }
+
+    fn tick_playback(&mut self, now: f64) -> bool {
+        let Some(plan) = &self.plan else { return false };
+        let fps = plan.fps.max(1) as f64;
+        let rate = f64::from(self.playback_rate());
+        // Sync against audio sample clock when audio is active.
+        if let Some(audio_sec) = self.audio.position_seconds() {
+            let audio_frame = (audio_sec * fps).round();
+            let est = f64::from(self.play_origin_frame) + (now - self.play_origin_clock) * fps * rate;
+            if (audio_frame - est).abs() > 2.0 {
+                self.play_origin_frame = audio_frame.max(0.0) as u32;
+                self.play_origin_clock = now;
+            }
+        }
+        let target = self.play_origin_frame + ((now - self.play_origin_clock).max(0.0) * fps * rate) as u32;
+        let (start, end) = self.limits();
+        if target > end {
+            self.pause(false);
+            if self.looping {
+                self.set_frame(start, false);
+                self.playing = true;
+                self.play_origin_frame = start;
+                self.play_origin_clock = now;
+                self.audio.seek_seconds(f64::from(start) / fps);
+                if self.audio_available {
+                    self.audio.set_playing(true);
+                }
+            } else if self.continuous && self.scene_index + 1 < self.scenes.len() {
+                self.autoplay = true;
+                self.open_scene(self.scene_index + 1);
+            } else {
+                self.set_frame(end, true);
+            }
+            return true;
+        }
+        if (target > self.frame || self.active_camera() != self.displayed_camera) && !self.in_flight {
+            self.send_draw(target, false);
+            return true;
+        }
+        false
+    }
+
+    pub fn set_rate(&mut self, index: usize, tx: &mut Tx) {
+        self.open_menu = None;
+        if index >= PLAYBACK_RATES.len() {
+            return;
+        }
+        self.rate_index = index;
+        if self.playing {
+            self.pause(false);
+            self.toggle_play(tx);
+        }
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        self.audio.set_muted(self.muted);
+    }
+
+    pub fn set_tab(&mut self, tab: SidebarTab) {
+        self.stop_flight();
+        self.monitor_drag = None;
+        self.tab = tab;
+        self.ranging_armed = false;
+    }
+
+    pub fn stop_flight(&mut self) {
+        self.held_keys.clear();
+        self.flight_last_clock = None;
+    }
+
+    pub fn stop_settle(&mut self) {
+        self.refine_due = None;
+        self.settle_left = 0;
+    }
+
+    fn schedule_refine(&mut self, tx: Option<&mut Tx>) {
+        self.settle_left = 0;
+        self.refine_due = Some(self.clock_now + 0.12);
+        if let Some(tx) = tx {
+            tx.wake_after(Duration::from_millis(125));
+        }
+    }
+
+    pub fn nudge_camera(&mut self, delta: Adjustment, tx: Option<&mut Tx>) -> bool {
+        let was_orig = self.show_original;
+        let before = self.camera;
+        self.camera.right += delta.right;
+        self.camera.forward += delta.forward;
+        self.camera.up += delta.up;
+        self.camera.pan += delta.pan;
+        self.camera.tilt += delta.tilt;
+        self.camera.roll += delta.roll;
+        if delta.fov != 0.0 {
+            let base = if self.camera.fov == 0.0 { self.view.as_ref().map_or(75.0, |v| v.original.fov) } else { self.camera.fov };
+            self.camera.fov = (base + delta.fov).clamp(10.0, 130.0);
+        }
+        self.camera.clamp();
+        self.show_original = false;
+        let changed = was_orig || self.camera != before;
+        if changed && !self.playing {
+            self.schedule_refine(tx);
+            self.send_draw(self.frame, false);
+        }
+        changed
+    }
+
+    pub fn step_camera_field(&mut self, delta: Adjustment) {
+        self.stop_flight();
+        self.stop_settle();
+        self.show_original = false;
+        self.camera.right += delta.right;
+        self.camera.forward += delta.forward;
+        self.camera.up += delta.up;
+        self.camera.pan += delta.pan;
+        self.camera.tilt += delta.tilt;
+        self.camera.roll += delta.roll;
+        if delta.fov != 0.0 {
+            let base = if self.camera.fov == 0.0 { self.view.as_ref().map_or(75.0, |v| v.original.fov) } else { self.camera.fov };
+            self.camera.fov = (base + delta.fov).clamp(10.0, 130.0);
+        }
+        self.camera.clamp();
+        if self.plan.is_some() {
+            self.pause(false);
+            self.set_frame(self.frame, true);
+        }
+    }
+
+    pub fn reset_fov(&mut self) {
+        self.stop_flight();
+        self.stop_settle();
+        self.camera.fov = 0.0;
+        self.show_original = false;
+        if self.plan.is_some() {
+            self.pause(false);
+            self.set_frame(self.frame, true);
+        }
+    }
+
+    pub fn toggle_original(&mut self) {
+        self.stop_flight();
+        self.stop_settle();
+        self.show_original = !self.show_original;
+        if self.plan.is_some() {
+            self.pause(false);
+            self.set_frame(self.frame, true);
+        }
+    }
+
+    pub fn reset_camera(&mut self) {
+        self.stop_flight();
+        self.stop_settle();
+        self.camera = Adjustment::default();
+        self.show_original = false;
+        if self.plan.is_some() {
+            self.pause(false);
+            self.set_frame(self.frame, true);
+        }
+    }
+
+    fn step_flight(&mut self, dt: f32) -> bool {
+        let right = (self.held_keys.contains(&'d') as i32 - self.held_keys.contains(&'a') as i32) as f32;
+        let forward = (self.held_keys.contains(&'w') as i32 - self.held_keys.contains(&'s') as i32) as f32;
+        let vertical = (self.held_keys.contains(&'e') as i32 - self.held_keys.contains(&'q') as i32) as f32;
+        let dir = Vec3::new(right, forward, vertical);
+        if dir.length_squared() == 0.0 {
+            return false;
+        }
+        let dir = dir.normalize();
+        let boost = if self.live_mods.ctrl || self.live_mods.cmd {
+            0.2
+        } else if self.live_mods.shift {
+            4.0
+        } else {
+            1.0
+        };
+        let mut step = self.camera.local_motion(dir.x, dir.y, 0.0);
+        if dir.z != 0.0
+            && let Some(view) = &self.view
+        {
+            step += world_up(&view.original) * dir.z;
+        }
+        let dist = self.speed_mps() * boost * dt;
+        let move_vec = step * dist;
+        self.nudge_camera(Adjustment { right: move_vec.x, forward: move_vec.y, up: move_vec.z, ..Adjustment::default() }, None)
+    }
+
+    pub fn on_key_down(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        self.live_mods = ev.mods;
+        if ev.key == Key::Escape {
+            self.stop_flight();
+            self.monitor_drag = None;
+            self.ranging_armed = false;
+            self.open_menu = None;
+            tx.blur();
+            return true;
+        }
+        if !self.is_ready() || tx.focused() == Some("note-editor") || self.editor.focused {
+            return false;
+        }
+        let no_mods = !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt;
+        if let Some(ch) = key_letter(&ev.key) {
+            if no_mods && !tx.key_repeat() {
+                match ch {
+                    'c' => {
+                        let next = if self.tab == SidebarTab::Camera { SidebarTab::Feedback } else { SidebarTab::Camera };
+                        self.set_tab(next);
+                        return true;
+                    }
+                    'r' if self.tab == SidebarTab::Camera => {
+                        self.reset_camera();
+                        return true;
+                    }
+                    'o' if self.tab == SidebarTab::Camera => {
+                        self.toggle_original();
+                        return true;
+                    }
+                    'm' => {
+                        self.add_note(self.frame, self.frame, None, tx);
+                        return true;
+                    }
+                    '[' => {
+                        self.prev_cut();
+                        return true;
+                    }
+                    ']' => {
+                        self.next_cut();
+                        return true;
+                    }
+                    ' ' => {
+                        self.toggle_play(tx);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if self.tab == SidebarTab::Camera && !ev.mods.alt && matches!(ch, 'w' | 'a' | 's' | 'd' | 'q' | 'e') {
+                if !tx.key_repeat() {
+                    let was_empty = self.held_keys.is_empty();
+                    self.held_keys.insert(ch);
+                    if was_empty {
+                        self.flight_last_clock = Some(self.clock_now);
+                        self.step_flight(0.016);
+                        tx.wake_after(Duration::from_millis(16));
+                    }
+                }
+                return true;
+            }
+        }
+        if no_mods {
+            let last = self.plan.as_ref().map_or(0, |p| p.frames.saturating_sub(1));
+            match ev.key {
+                Key::Left => {
+                    self.seek(self.frame.saturating_sub(1), true);
+                    return true;
+                }
+                Key::Right => {
+                    self.seek((self.frame + 1).min(last), true);
+                    return true;
+                }
+                Key::Home => {
+                    self.seek(0, true);
+                    return true;
+                }
+                Key::End => {
+                    self.seek(last, true);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub fn on_key_up(&mut self, ev: &KeyEvent) -> bool {
+        self.live_mods = ev.mods;
+        if let Some(ch) = key_letter(&ev.key)
+            && self.held_keys.remove(&ch)
+        {
+            if let Some(prev) = self.flight_last_clock {
+                let dt = (self.clock_now - prev).clamp(0.0, 0.05) as f32;
+                if dt > 0.001 && self.tab == SidebarTab::Camera && self.is_ready() {
+                    // Apply any remaining travel since the last poll before releasing.
+                    self.held_keys.insert(ch);
+                    self.step_flight(dt);
+                    self.held_keys.remove(&ch);
+                }
+            }
+            if self.held_keys.is_empty() {
+                self.flight_last_clock = None;
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn handle_monitor_drag(&mut self, drag: &Drag, tx: &mut Tx) {
+        if !self.is_ready() {
+            return;
+        }
+        let Some((rx, ry, rw, rh)) = fit_16_9(drag.w, drag.h) else { return };
+        match drag.phase {
+            Phase::Down => {
+                self.open_menu = None;
+                tx.blur();
+                if drag.x < rx || drag.x > rx + rw || drag.y < ry || drag.y > ry + rh {
+                    return;
+                }
+                let btn = tx.button();
+                let cam = self.tab == SidebarTab::Camera;
+                if btn != PointerButton::Primary && !(cam && matches!(btn, PointerButton::Secondary | PointerButton::Middle)) {
+                    return;
+                }
+                let truck = btn == PointerButton::Middle || (btn == PointerButton::Primary && tx.mods().shift);
+                self.monitor_drag = Some(MonitorDrag {
+                    camera_mode: cam,
+                    truck,
+                    dragged: false,
+                    start_x: drag.x,
+                    start_y: drag.y,
+                    last_x: drag.x,
+                    last_y: drag.y,
+                    previous_area: self.active_area,
+                });
+            }
+            Phase::Move => {
+                let Some(mut state) = self.monitor_drag else { return };
+                let dx = drag.x - state.last_x;
+                let dy = drag.y - state.last_y;
+                state.last_x = drag.x;
+                state.last_y = drag.y;
+                let travel = (drag.x - state.start_x).abs() + (drag.y - state.start_y).abs();
+                if !state.camera_mode && !state.dragged && travel >= 4.0 {
+                    state.dragged = true;
+                    self.pause(false);
+                }
+                self.monitor_drag = Some(state);
+                if state.camera_mode {
+                    let scale = if tx.mods().ctrl || tx.mods().cmd { 0.2 } else { 1.0 };
+                    if state.truck {
+                        let move_vec = self.camera.local_motion(dx * 0.01 * scale, 0.0, -dy * 0.01 * scale);
+                        self.nudge_camera(Adjustment { right: move_vec.x, forward: move_vec.y, up: move_vec.z, ..Adjustment::default() }, Some(tx));
+                    } else {
+                        self.nudge_camera(Adjustment { pan: dx * 0.15 * scale, tilt: -dy * 0.15 * scale, ..Adjustment::default() }, Some(tx));
+                    }
+                } else if state.dragged {
+                    let x0 = state.start_x.min(drag.x).clamp(rx, rx + rw);
+                    let y0 = state.start_y.min(drag.y).clamp(ry, ry + rh);
+                    let x1 = state.start_x.max(drag.x).clamp(rx, rx + rw);
+                    let y1 = state.start_y.max(drag.y).clamp(ry, ry + rh);
+                    self.active_area = Some([(x0 - rx) / rw, (y0 - ry) / rh, (x1 - x0) / rw, (y1 - y0) / rh]);
+                }
+            }
+            Phase::Up => {
+                let Some(state) = self.monitor_drag.take() else { return };
+                if !state.camera_mode {
+                    if !state.dragged {
+                        self.active_area = state.previous_area;
+                        self.toggle_play(tx);
+                    } else if let Some(area) = self.active_area
+                        && area[2].min(area[3]) > 0.005
+                    {
+                        self.add_note(self.frame, self.frame, Some(area), tx);
+                    } else {
+                        self.active_area = state.previous_area;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn handle_monitor_wheel(&mut self, ev: WheelEvent, tx: &mut Tx) -> bool {
+        if self.tab != SidebarTab::Camera || !self.is_ready() {
+            return false;
+        }
+        let steps = ev.ticks.unwrap_or(-ev.dy / 40.0);
+        if steps == 0.0 {
+            return false;
+        }
+        if ev.mods.ctrl || ev.mods.cmd {
+            self.nudge_camera(Adjustment { fov: -steps * 3.0, ..Adjustment::default() }, Some(tx));
+        } else {
+            let mult = if ev.mods.shift { 0.5 } else { 0.1 };
+            let move_vec = self.camera.local_motion(0.0, steps * mult, 0.0);
+            self.nudge_camera(Adjustment { right: move_vec.x, forward: move_vec.y, up: move_vec.z, ..Adjustment::default() }, Some(tx));
+        }
+        true
+    }
+
+    pub fn timeline_x(&self, frame: f32, width: f32) -> f32 {
+        let usable = (width - 24.0).max(1.0);
+        12.0 + (frame - self.timeline_left) / self.timeline_length.max(1.0) * usable
+    }
+
+    pub fn timeline_frame_at(&self, x: f32, width: f32) -> u32 {
+        let Some(plan) = &self.plan else { return 0 };
+        let usable = (width - 24.0).max(1.0);
+        let raw = ((x - 12.0) / usable * self.timeline_length + self.timeline_left).round();
+        raw.clamp(0.0, plan.frames.saturating_sub(1) as f32) as u32
+    }
+
+    pub fn zoom_timeline(&mut self, factor: f32, center_frame: Option<f32>) {
+        let Some(plan) = &self.plan else { return };
+        let total = plan.frames.max(1) as f32;
+        let min_len = (plan.fps.max(1) as f32).min(total);
+        let center = center_frame.unwrap_or(self.frame as f32);
+        let old = self.timeline_length.max(1.0);
+        self.timeline_length = (old * factor).clamp(min_len, total);
+        let left = center - (center - self.timeline_left) * self.timeline_length / old;
+        self.timeline_left = left.clamp(0.0, (total - self.timeline_length).max(0.0));
+    }
+
+    pub fn handle_timeline_drag(&mut self, drag: &Drag, tx: &mut Tx) {
+        if self.plan.is_none() || tx.button() != PointerButton::Primary {
+            return;
+        }
+        match drag.phase {
+            Phase::Down => {
+                self.open_menu = None;
+                tx.blur();
+                let ranging = self.ranging_armed || tx.mods().shift;
+                // Click a note marker in the marker band (y: 26..64).
+                if !ranging && (26.0..=64.0).contains(&drag.y) {
+                    let hit = self.entries().iter().rev().find(|n| {
+                        let x0 = self.timeline_x(n.start as f32, drag.w);
+                        let x1 = self.timeline_x(n.end as f32, drag.w);
+                        drag.x >= x0 - 7.0 && drag.x <= x1 + 7.0
+                    });
+                    if let Some(note) = hit.cloned() {
+                        self.select_note(&note);
+                        return;
+                    }
+                }
+                let at = self.timeline_frame_at(drag.x, drag.w);
+                self.timeline_drag = Some(TimelineDrag { first_frame: at, ranging });
+                self.seek(at, false);
+            }
+            Phase::Move => {
+                if self.timeline_drag.is_none() {
+                    return;
+                }
+                let at = self.timeline_frame_at(drag.x, drag.w);
+                if at != self.frame {
+                    self.seek(at, false);
+                }
+            }
+            Phase::Up => {
+                let Some(state) = self.timeline_drag.take() else { return };
+                let at = self.timeline_frame_at(drag.x, drag.w);
+                if state.ranging {
+                    let (start, end) = if state.first_frame <= at { (state.first_frame, at) } else { (at, state.first_frame) };
+                    self.add_note(start, end, None, tx);
+                } else {
+                    self.seek(at, true);
+                }
+            }
+        }
+    }
+
+    pub fn handle_timeline_wheel(&mut self, ev: WheelEvent, width: f32) -> bool {
+        if self.plan.is_none() {
+            return false;
+        }
+        let delta = ev.ticks.unwrap_or(-ev.dy / 40.0);
+        if delta == 0.0 {
+            return false;
+        }
+        let center = self.timeline_frame_at(ev.x, width) as f32;
+        self.zoom_timeline(if delta > 0.0 { 0.65 } else { 1.5 }, Some(center));
+        true
+    }
+
+    pub fn add_note(&mut self, start: u32, end: u32, area: Option<[f32; 4]>, tx: &mut Tx) {
+        self.stop_flight();
+        self.stop_settle();
+        self.pause(false);
+        self.ranging_armed = false;
+        let cam = self.active_camera();
+        self.pending_note = Some(PendingNote { start, end, camera: cam, area });
+        if let Some(view) = &self.view
+            && view.frame == start
+            && self.displayed_camera == cam
+            && self.last_pixels.is_some()
+        {
+            if self.frame != start {
+                self.set_frame(start, true);
+            }
+            self.commit_pending_note(tx);
+        } else {
+            self.status = "Beeld vastleggen…".into();
+            self.set_frame(start, true);
+        }
+    }
+
+    fn commit_pending_note(&mut self, tx: &mut Tx) {
+        let Some(pending) = self.pending_note.take() else { return };
+        let Some(plan) = self.plan.clone() else { return };
+        let Some(shot) = self.view.clone() else { return };
+        let Some(pixels) = self.last_pixels.clone() else { return };
+        let note = make_note(&plan, pending.start, pending.end, shot.clone(), pending.camera, pending.area);
+        let png_path = self.folder.join(format!("{}.png", note.id));
+        if let Err(err) = save_annotated_png(&png_path, shot.size, &pixels, pending.area) {
+            self.status = format!("Beeld niet opgeslagen: {err}");
+            return;
+        }
+        let id = note.id.clone();
+        let name = self.scene_name().to_string();
+        if let Some(entries) = self.book.get_mut(&name) {
+            entries.push(note);
+            entries.sort_by_key(|n| n.start);
+        }
+        self.tab = SidebarTab::Feedback;
+        self.set_active_note(Some(id));
+        self.persist();
+        tx.focus("note-editor", false);
+    }
+
+    pub fn select_note(&mut self, note: &Note) {
+        if self.plan.is_none() {
+            return;
+        }
+        self.pause(false);
+        self.tab = SidebarTab::Feedback;
+        self.camera = note.camera;
+        self.show_original = false;
+        self.set_active_note(Some(note.id.clone()));
+        self.set_frame(note.start, true);
+        if let Some(plan) = &self.plan
+            && note.plan != plan.key
+        {
+            self.status = "Let op, dit plan is gewijzigd".into();
+        } else if !self.dirty {
+            self.status = "Lokaal opgeslagen".into();
+        }
+    }
+
+    pub fn set_active_note(&mut self, id: Option<String>) {
+        self.active_note_id = id;
+        let (text, area) = match self.active_note() {
+            Some(note) => (note.text.clone(), note.area),
+            None => (String::new(), None),
+        };
+        self.active_area = area;
+        self.editor.text = text.clone();
+        self.editor.anchor = text.len();
+        self.editor.focus = text.len();
+        self.last_editor_text = text;
+    }
+
+    pub fn delete_active_note(&mut self) {
+        let Some(id) = self.active_note_id.clone() else { return };
+        let name = self.scene_name().to_string();
+        if let Some(entries) = self.book.get_mut(&name)
+            && let Some(pos) = entries.iter().position(|n| n.id == id)
+        {
+            let removed = entries.remove(pos);
+            self.deleted.push(removed);
+            self.set_active_note(None);
+            self.persist();
+        }
+    }
+
+    pub fn restore_deleted_note(&mut self) {
+        let Some(note) = self.deleted.pop() else { return };
+        let name = self.scene_name().to_string();
+        if let Some(entries) = self.book.get_mut(&name) {
+            entries.push(note.clone());
+            entries.sort_by_key(|n| n.start);
+        }
+        self.select_note(&note);
+        self.persist();
+    }
+
+    pub fn persist(&mut self) -> bool {
+        let name = self.scene_name().to_string();
+        let path = self.folder.join(format!("{name}.json"));
+        let notes = self.book.get(&name).map_or(&[][..], Vec::as_slice);
+        match save_notes(&path, notes) {
+            Ok(()) => {
+                self.dirty = false;
+                self.status = "Lokaal opgeslagen".into();
+                true
+            }
+            Err(err) => {
+                self.dirty = true;
+                self.status = format!("Opslaan mislukt: {err}");
+                false
+            }
+        }
+    }
+
+    pub fn copy_feedback(&mut self, all_scenes: bool, tx: &mut Tx) {
+        let collected: Vec<Note> =
+            if all_scenes { self.scenes.iter().flat_map(|s| self.book.get(&s.name).into_iter().flatten().cloned()).collect() } else { self.entries().to_vec() };
+        let text = feedback(&self.folder, &collected, &self.game, &self.film_command);
+        self.last_clipboard = Some(text.clone());
+        tx.copy(text);
+        self.status = "Gekopieerd voor AI".into();
+    }
+
+    pub fn has_any_notes(&self) -> bool {
+        self.book.values().any(|list| !list.is_empty())
+    }
+}
+
+pub fn key_letter(key: &Key) -> Option<char> {
+    match key {
+        Key::Text(s) if s.chars().count() == 1 => s.chars().next().map(|c| c.to_ascii_lowercase()),
+        Key::Command(c) => Some(c.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// 16:9 letterboxed viewport rectangle `(x, y, width, height)` inside `(w, h)`.
+pub fn fit_16_9(w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
+    if w <= 1.0 || h <= 1.0 {
+        return None;
+    }
+    let scale = (w / 16.0).min(h / 9.0);
+    let rw = 16.0 * scale;
+    let rh = 9.0 * scale;
+    Some(((w - rw) * 0.5, (h - rh) * 0.5, rw, rh))
+}

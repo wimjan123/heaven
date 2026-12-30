@@ -32,7 +32,9 @@ heaven-clip = { path = "crates/heaven-clip" }
 heaven-render = { path = "crates/heaven-render" }
 heaven-scene = { path = "crates/heaven-scene" }
 heaven-game = { path = "crates/heaven-game" }
+heaven-play = { path = "crates/heaven-play" }
 heaven-tumble = { path = "crates/heaven-tumble" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "e8fb89df8cd26d34a25cb230e7652e28668547a3", default-features = false, features = ["full-runtime", "media", "text-edit", "text-full", "text-selection", "embedded-fonts", "icons", "svg", "png", "headless", "tooling", "retained-paint", "partial-damage", "cpu-boot", "wayland-csd-frame", "wayland-csd-title", "x11", "json", "wgsl-compiler", "uber-shaders"] }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc", "min_const_generics"] }
 glam = { version = "0.34", features = ["bytemuck", "serde"] }

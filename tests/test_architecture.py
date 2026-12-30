@@ -23,6 +23,8 @@ ALLOWED_CRATE_DEPS = {
     "heaven-game": {"heaven-asset", "heaven-scene"},
     # Puts the two on the screen, and is all that a game has to call.
     "heaven-play": {"heaven-asset", "heaven-game", "heaven-gpu", "heaven-render", "heaven-scene"},
+    # Interactive scene direction desktop app built on Rune. A tool: nothing may depend on it.
+    "heaven-regie": {"heaven-asset", "heaven-game", "heaven-gpu", "heaven-play", "heaven-render", "heaven-scene"},
     # A tool for whoever works on the engine. It may see everything, and nothing may see it.
     "heaven-bench": {"heaven-asset", "heaven-anim", "heaven-bake", "heaven-clip", "heaven-gpu", "heaven-render", "heaven-tumble"},
 }
@@ -31,7 +33,7 @@ ALLOWED_CRATE_DEPS = {
 PHYSICS_CRATE = "heaven-tumble"
 PHYSICS_LIBRARIES = re.compile(r"^(?:rapier|parry|jolt|oxijolt|avian|physx|box3d)", re.IGNORECASE)
 
-PURE_CRATES = ("heaven-anim", "heaven-bake", "heaven-bench", "heaven-clip", "heaven-render", "heaven-tumble")
+PURE_CRATES = ("heaven-anim", "heaven-bake", "heaven-bench", "heaven-clip", "heaven-regie", "heaven-render", "heaven-tumble")
 
 # What one game puts in a hand is no word for an engine. Every file is looked at, also a new one, but for these older ones that name a
 # material, a garment or make-up. Add none: say in a new file what it is for the engine.
