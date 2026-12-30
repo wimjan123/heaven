@@ -115,52 +115,6 @@ jobs:
       - name: Hold every handled scene against its written numbers
         run: target/debug/heaven-bench gate
 
-  picture:
-    name: Which pictures are quick enough (prototype)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
-        with:
-          tool: cargo-nextest
-
-      - name: Cache Slang SDK
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/heaven-engine/sdk
-          key: slang-sdk-${{ runner.os }}-${{ hashFiles('tools/setup.py') }}
-
-      - name: Install Linux audio and build libraries
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools libasound2-dev pkg-config cmake
-
-      - name: Prepare Slang SDK
-        run: |
-          python3 tools/setup.py --no-dlss
-          python3 tools/setup.py --check --no-dlss
-
-      - name: Say what the software card can do
-        run: vulkaninfo --summary; vulkaninfo | grep -E "VK_KHR_ray_query|VK_EXT_mesh_shader|VK_KHR_acceleration"
-
-      - name: Run the picture tests
-        run: |
-          printf '[profile.try]\nslow-timeout = { period = "20s", terminate-after = 1 }\n' >> .config/nextest.toml
-          cargo nextest run --workspace --profile try --no-fail-fast --test-threads 4 --status-level all --final-status-level none -E 'package(heaven-render) & kind(test) | binary(picture)' || true
-
   audit:
     name: Dependency security audit
     runs-on: ubuntu-latest

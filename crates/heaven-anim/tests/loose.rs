@@ -251,9 +251,3 @@ fn a_braid_stays_a_braid() {
     // It is 24 mm thick. Without `stay_together` its locks come 13 mm apart, and it opens.
     assert!(worst < 0.008, "a braid opens {:.0} mm", worst * 1e3);
 }
-
-#[test]
-#[ignore = "requires external exports under HEAVEN_TEST_EXPORTS"]
-fn lying_down_hair_falls_back() {
-    judge(&[-90.0]);
-}
