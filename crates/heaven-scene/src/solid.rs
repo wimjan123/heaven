@@ -366,6 +366,7 @@ impl Slot {
                 && let Some(cached) = load_solid_cache(path)
             {
                 let _sh = heaven_asset::trace::span("solid", "solid.cache_hit");
+                heaven_asset::disk_cache::touch(path);
                 return cached;
             }
             let read = fetch(name);
@@ -379,8 +380,9 @@ impl Slot {
             };
             if let Some(path) = &cache_path
                 && shape.triangles().len() >= SOLID_CACHE_MIN_TRIS
+                && save_solid_cache(path, &shape).is_ok()
             {
-                let _ = save_solid_cache(path, &shape);
+                heaven_asset::disk_cache::prune_default();
             }
             shape
         })

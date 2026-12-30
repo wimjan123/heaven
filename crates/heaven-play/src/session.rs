@@ -20,6 +20,8 @@ struct Opened<T> {
     stale: bool,
     /// Why that did not work, and who notices when it is worth another try.
     fails: Option<(String, Watch)>,
+    /// Monotonic tick of the most recent access, for LRU VRAM eviction.
+    last_used: u64,
 }
 
 impl<T> Opened<T> {
@@ -44,6 +46,7 @@ pub struct Session {
     pub renewed: u32,
     weather: Option<Box<dyn Weathers>>,
     lazy_places: bool,
+    use_tick: u64,
     pub gpu: Gpu,
 }
 
@@ -112,6 +115,7 @@ impl Session {
             renewed: 0,
             weather,
             lazy_places: false,
+            use_tick: 0,
             gpu,
         })
     }
@@ -169,6 +173,8 @@ impl Session {
         let file = self.plan(scene);
         let renderer = self.renderer.as_mut().context("a closed engine")?;
         scene.clone_into(&mut self.drawn);
+        self.use_tick += 1;
+        let tick = self.use_tick;
         if self.stages.get(scene).is_none_or(|it| it.0.is_due()) {
             let _s = heaven_asset::trace::span_detail("session", "session.stage_open", || scene.to_owned());
             let seen = Seen::of(&file);
@@ -181,12 +187,14 @@ impl Session {
                 }
             });
             match (made, self.stages.get_mut(scene)) {
-                (Ok(it), _) => drop(self.stages.insert(scene.into(), (Opened { it, stale: false, fails: None }, seen))),
+                (Ok(it), _) => drop(self.stages.insert(scene.into(), (Opened { it, stale: false, fails: None, last_used: tick }, seen))),
                 (Err(why), Some((known, was))) if live::is_on() => (known.stale, known.fails, *was) = (false, Some((format!("{why:#}"), watch)), seen),
                 (Err(why), _) => return Err(why),
             }
         }
-        let stage = &mut self.stages.get_mut(scene).context("just opened")?.0.it;
+        let entry = self.stages.get_mut(scene).context("just opened")?;
+        entry.0.last_used = tick;
+        let stage = &mut entry.0.it;
         {
             let _s = heaven_asset::trace::span_detail("session", "session.stage_refresh", || scene.to_owned());
             stage.refresh(&mut self.gpu, renderer, &mut self.library)?;
@@ -208,6 +216,28 @@ impl Session {
         }
     }
 
+    /// Evict the least-recently-used cached stages (never evicting `keep`) whenever GPU memory
+    /// exceeds `budget_bytes`. No-op with zero synchronization while usage stays within budget.
+    pub fn evict_lru_over(&mut self, keep: &str, budget_bytes: u64) -> usize {
+        if self.gpu.memory() <= budget_bytes || self.stages.len() <= 1 {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        while self.gpu.memory() > budget_bytes {
+            let oldest =
+                self.stages.iter().filter(|(name, _)| name.as_str() != keep).min_by_key(|(_, (opened, _))| opened.last_used).map(|(name, _)| name.clone());
+            let Some(victim) = oldest else { break };
+            self.gpu.idle();
+            self.stages.remove(&victim);
+            if let Some(renderer) = &mut self.renderer {
+                self.library.tidy(renderer);
+            }
+            self.gpu.idle();
+            evicted += 1;
+        }
+        evicted
+    }
+
     /// A place by itself.
     pub fn place(&mut self, name: &str) -> Result<(&mut Gpu, &mut Renderer, &Place)> {
         let renderer = self.renderer.as_mut().context("a closed engine")?;
@@ -215,7 +245,7 @@ impl Session {
         name.clone_into(&mut self.drawn);
         if self.places.get(name).is_none_or(Opened::is_due) {
             let it = Place::open(&mut self.gpu, renderer, &mut self.library, &map, &data)?;
-            self.places.insert(name.into(), Opened { it, stale: false, fails: None });
+            self.places.insert(name.into(), Opened { it, stale: false, fails: None, last_used: 0 });
         }
         let place = &mut self.places.get_mut(name).context("just opened")?.it;
         place.refresh(&mut self.gpu, renderer, &mut self.library)?;

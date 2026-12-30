@@ -562,6 +562,7 @@ impl Prints {
             && let Some((sinks, cached_kinds)) = load_prints_cache(path, gives.len())
         {
             let _s = heaven_asset::trace::span("stage", "prints.cache_hit");
+            heaven_asset::disk_cache::touch(path);
             let grounds = Grounds::read(grounds_src)?;
             let ground_final = ground_arg.as_ref();
             let place = &ground_final.name;
@@ -782,8 +783,10 @@ impl Prints {
             Ok(Kind { on: Vec::new(), kind, contacts, his, others: None, names: gives.on.clone(), brought, number, below, trod: None, over: Over::default() })
         };
         let kinds: Vec<Kind> = (first..).zip(gives.iter().zip(contacts.into_iter().zip(his))).map(kind).collect::<Result<_>>()?;
-        if let Some(path) = cache_file {
-            let _ = save_prints_cache(path, &sinks, &kinds);
+        if let Some(path) = cache_file
+            && save_prints_cache(path, &sinks, &kinds).is_ok()
+        {
+            heaven_asset::disk_cache::prune_default();
         }
         Ok(Self { place: place.into(), kinds, sinks, fps: plan.fps() / EVERY as f64 })
     }

@@ -476,6 +476,7 @@ impl Cushions {
             && let Some(cached) = load_cushions_cache(file, plan.fps())
         {
             let _s = heaven_asset::trace::span("stage", "cushions.cache_hit");
+            heaven_asset::disk_cache::touch(file);
             return Ok(cached);
         }
         let mut found = Vec::new();
@@ -529,8 +530,10 @@ impl Cushions {
         }
         let follows = (0..count).map(|it| it > 0 && before[it] == Some(it - 1)).collect();
         let made = Self { all, follows, fps: plan.fps() };
-        if let Some(file) = &cache_file {
-            let _ = save_cushions_cache(file, &made);
+        if let Some(file) = &cache_file
+            && save_cushions_cache(file, &made).is_ok()
+        {
+            heaven_asset::disk_cache::prune_default();
         }
         Ok(made)
     }

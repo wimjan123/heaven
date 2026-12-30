@@ -29,6 +29,8 @@ use crate::model::{Adjustment, CameraPose, CutSummary, PlanSummary, Preview, Sho
 
 const MAX_SIZE: [u32; 2] = [1920, 1080];
 const READBACK_SLOTS: usize = 2;
+/// Maximum VRAM kept warm across cached scenes in Regie (6 GiB, capped to 75% of device budget).
+const VRAM_BUDGET_CAP: u64 = 6 * 1024 * 1024 * 1024;
 /// Somebody who comes no further than this many metres within a shot stays about where she is.
 const STAYS: f32 = 3.0;
 
@@ -429,7 +431,7 @@ fn ensure_session_and_atlas(host: &Host, session: &mut Option<Session>, atlas: &
             let _s = trace::span("open", "open.session_new");
             Session::new_with_sharpest(host, gpu, &shot, 1024)?
         };
-        sess.set_lazy_places(std::env::var_os("HEAVEN_REGIE_EAGER_PLACES").is_none());
+        sess.set_lazy_places(true);
         if let Ok((gpu, renderer)) = sess.renderer() {
             if renderer.readbacks.available() + renderer.readbacks.pending() < READBACK_SLOTS {
                 let _s = trace::span("open", "open.readbacks_alloc");
@@ -458,9 +460,11 @@ fn open_scene_on_session(
 ) -> Result<(PlanSummary, Option<Arc<Vec<[f32; 2]>>>, Option<String>, bool)> {
     ensure_session_and_atlas(host, session, atlas)?;
     let sess = session.as_mut().context("missing render session")?;
-    if std::env::var_os("HEAVEN_REGIE_EVICT").is_some() {
-        let _s = trace::span("open", "open.sess_evict");
-        sess.only(scene);
+    let device_budget = sess.gpu.memory_budget();
+    let vram_budget = if device_budget > 0 { VRAM_BUDGET_CAP.min(device_budget * 3 / 4) } else { VRAM_BUDGET_CAP };
+    {
+        let _s = trace::span("open", "open.sess_evict_lru");
+        sess.evict_lru_over(scene, vram_budget);
     }
     let open = {
         let _s = trace::span_detail("open", "open.sess_stage", || scene.to_owned());
@@ -488,36 +492,39 @@ fn open_scene_on_session(
         summary
     };
     let cache_key = (scene.to_owned(), summary.key.clone());
-    if let Some(cached_audio) = shared.cached_audio.lock().ok().and_then(|map| map.get(&cache_key).cloned()) {
-        return Ok((summary, Some(cached_audio), None, false));
-    }
-    let duration = f64::from(open.stage.plan.frames()) / open.stage.plan.fps();
-    let score_res = {
-        let _s = trace::span("open", "open.sound_score");
-        sound::Score::open_film(&open.stage.plan)
-    };
-    match score_res {
-        Ok(score) => {
-            let score = Arc::new(score);
-            let shared_audio = Arc::clone(shared);
-            let _ = thread::Builder::new().name("heaven-regie-audio".into()).spawn(move || {
-                let _s = trace::span_detail("audio", "audio.mix_film", || cache_key.0.clone());
-                if shared_audio.active_audio_gen.load(Ordering::Acquire) != generation {
-                    return;
-                }
-                let samples = Arc::new(sound::mix_film(&score, 0.0..duration));
-                if let Ok(mut map) = shared_audio.cached_audio.lock() {
-                    map.insert(cache_key, Arc::clone(&samples));
-                }
-                if shared_audio.active_audio_gen.load(Ordering::Acquire) == generation {
-                    trace::instant("audio", "audio.event_ready", "");
-                    shared_audio.push_event(RenderEvent::AudioReady { generation, audio: Some(samples), audio_error: None });
-                }
-            });
-            Ok((summary, None, None, true))
+    let audio_result = if let Some(cached_audio) = shared.cached_audio.lock().ok().and_then(|map| map.get(&cache_key).cloned()) {
+        (Some(cached_audio), None, false)
+    } else {
+        let duration = f64::from(open.stage.plan.frames()) / open.stage.plan.fps();
+        let score_res = {
+            let _s = trace::span("open", "open.sound_score");
+            sound::Score::open_film(&open.stage.plan)
+        };
+        match score_res {
+            Ok(score) => {
+                let score = Arc::new(score);
+                let shared_audio = Arc::clone(shared);
+                let _ = thread::Builder::new().name("heaven-regie-audio".into()).spawn(move || {
+                    let _s = trace::span_detail("audio", "audio.mix_film", || cache_key.0.clone());
+                    if shared_audio.active_audio_gen.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    let samples = Arc::new(sound::mix_film(&score, 0.0..duration));
+                    if let Ok(mut map) = shared_audio.cached_audio.lock() {
+                        map.insert(cache_key, Arc::clone(&samples));
+                    }
+                    if shared_audio.active_audio_gen.load(Ordering::Acquire) == generation {
+                        trace::instant("audio", "audio.event_ready", "");
+                        shared_audio.push_event(RenderEvent::AudioReady { generation, audio: Some(samples), audio_error: None });
+                    }
+                });
+                (None, None, true)
+            }
+            Err(why) => (None, Some(format!("{why:#}")), false),
         }
-        Err(why) => Ok((summary, None, Some(format!("{why:#}")), false)),
-    }
+    };
+    sess.evict_lru_over(scene, vram_budget);
+    Ok((summary, audio_result.0, audio_result.1, audio_result.2))
 }
 
 /// Compare consecutive camera views using velocity continuity so smooth high-speed
@@ -694,10 +701,11 @@ fn draw_one(
         open.weather(at, dt, frame)?;
     }
 
-    let progressive = std::env::var_os("HEAVEN_REGIE_NO_PROGRESSIVE").is_none();
+    // On still requests, present the first draw immediately and let RegieApp stream the
+    // remaining temporal accumulation draws progressively (reusing `frame_buf`).
     let (draws, more_settle) = if req.still {
         let total: u8 = if frame.cut { 8 } else { 4 };
-        if progressive { (1usize, total - 1) } else { (total as usize, 0) }
+        (1usize, total - 1)
     } else {
         (1, 0)
     };

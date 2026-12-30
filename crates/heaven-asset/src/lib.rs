@@ -6,6 +6,7 @@
 pub mod blob;
 pub mod camera;
 pub mod contact;
+pub mod disk_cache;
 pub mod ground;
 pub mod home;
 pub mod live;

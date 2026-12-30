@@ -811,6 +811,22 @@ impl Gpu {
             .sum()
     }
 
+    /// Total device-local memory budget reported by Vulkan (`EXT_memory_budget`), or 0 when unavailable.
+    pub fn memory_budget(&self) -> u64 {
+        if !self.core.budget {
+            return 0;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut about = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: the card is alive as long as `self`, and the extension is on.
+        unsafe { self.core.instance.get_physical_device_memory_properties2(self.physical, &mut about) };
+        let heaps = about.memory_properties;
+        (0..heaps.memory_heap_count as usize)
+            .filter(|it| heaps.memory_heaps[*it].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|it| budget.heap_budget[it])
+            .sum()
+    }
+
     /// Full breakdown of live allocations, allocator block capacity/empty space, and Vulkan heap usage.
     pub fn memory_report(&self) -> MemoryReport {
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
