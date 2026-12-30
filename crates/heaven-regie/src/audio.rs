@@ -1,4 +1,4 @@
-//! Lock-free stereo 48 kHz in-memory PCM playback for Regie, with variable speed and instant seek.
+//! Stereo 48 kHz in-memory PCM playback for Regie, with variable speed and instant seek.
 
 use std::sync::{
     Arc, Mutex,
@@ -140,7 +140,8 @@ fn fill_output(out: &mut [f32], channels: usize, out_rate: f64, shared: &SharedA
         }
     };
     let total_frames = track.len();
-    let mut pos = shared.cursor();
+    let start_bits = shared.cursor_bits.load(Ordering::Relaxed);
+    let mut pos = f64::from_bits(start_bits);
     for frame in out.chunks_exact_mut(channels) {
         let idx = pos.floor() as usize;
         if total_frames == 0 || idx >= total_frames {
@@ -167,5 +168,5 @@ fn fill_output(out: &mut [f32], channels: usize, out_rate: f64, shared: &SharedA
         }
         pos += step;
     }
-    shared.set_cursor(pos);
+    let _ = shared.cursor_bits.compare_exchange(start_bits, pos.to_bits(), Ordering::Relaxed, Ordering::Relaxed);
 }

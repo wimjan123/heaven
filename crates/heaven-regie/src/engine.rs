@@ -180,12 +180,17 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
             last_camera = None;
             if let Some((program, args)) = prepare_scene.split_first() {
                 shared.push_event(RenderEvent::Progress { generation, text: "De bewegingen en de tijdlijn voorbereiden…".into() });
+                let log_path = std::env::temp_dir().join(format!("heaven-regie-prepare-{}-{generation}.log", std::process::id()));
+                let stderr_cfg = match std::fs::File::create(&log_path) {
+                    Ok(file) => std::process::Stdio::from(file),
+                    Err(_) => std::process::Stdio::null(),
+                };
                 let child = std::process::Command::new(program)
                     .args(args)
                     .arg(&scene)
                     .current_dir(&host.root)
                     .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::piped())
+                    .stderr(stderr_cfg)
                     .spawn();
                 let mut prepared_ok = false;
                 match child {
@@ -194,6 +199,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                         if quit || superseded {
                             let _ = child.kill();
                             let _ = child.wait();
+                            let _ = std::fs::remove_file(&log_path);
                             if quit {
                                 return;
                             }
@@ -205,12 +211,8 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                                 break;
                             }
                             Ok(Some(status)) => {
-                                let mut stderr = String::new();
-                                if let Some(mut err) = child.stderr.take() {
-                                    use std::io::Read;
-                                    let _ = err.read_to_string(&mut stderr);
-                                }
-                                let stderr = stderr.trim();
+                                let raw = std::fs::read_to_string(&log_path).unwrap_or_default();
+                                let stderr = raw.trim();
                                 let message = if stderr.is_empty() { format!("Voorbereiden van {scene} mislukt (exit {status}).") } else { stderr.to_string() };
                                 shared.push_event(RenderEvent::Failed { generation, message });
                                 break;
@@ -226,6 +228,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                         shared.push_event(RenderEvent::Failed { generation, message: format!("Kan {program} niet starten: {why}") });
                     }
                 }
+                let _ = std::fs::remove_file(&log_path);
                 if !prepared_ok {
                     continue;
                 }

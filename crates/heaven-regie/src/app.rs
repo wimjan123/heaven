@@ -467,19 +467,22 @@ impl RegieApp {
                         "Klaar".into()
                     };
                 }
+                let shot_frame = shot.frame;
                 self.loading_message.clear();
                 self.view = Some(shot);
                 self.last_pixels = Some(pixels);
                 self.displayed_camera = request.camera;
 
-                if self.pending_note.is_some()
+                if let Some(pending) = self.pending_note.as_ref()
+                    && shot_frame == pending.start
+                    && request.camera == self.active_camera()
                     && let Some(tx) = tx.as_deref_mut()
                 {
                     self.commit_pending_note(tx);
                 }
                 if self.autoplay {
                     self.autoplay = false;
-                    if let Some(tx) = tx.as_deref_mut() {
+                    if let Some(tx) = tx {
                         self.toggle_play(tx);
                     }
                 } else if self.settle_left > 0

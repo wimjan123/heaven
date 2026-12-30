@@ -9,8 +9,8 @@ pub mod view;
 
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
-    path::{Path, PathBuf},
+    fs::{self, File, OpenOptions},
+    path::Path,
 };
 
 use anyhow::{Context, Result, bail};
@@ -40,44 +40,23 @@ pub fn discover_scenes(root: &Path) -> Vec<SceneInfo> {
     names.into_iter().map(|name| SceneInfo { name, lines: BTreeMap::new() }).collect()
 }
 
-struct FolderLock(PathBuf);
+struct FolderLock {
+    _file: File,
+}
 
 impl FolderLock {
     fn acquire(folder: &Path) -> Result<Self> {
         fs::create_dir_all(folder)?;
         let path = folder.join(".lock");
-        let pid = std::process::id();
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                use std::io::Write;
-                let _ = writeln!(file, "{pid}");
-                Ok(Self(path))
-            }
-            Err(_) => {
-                // Reclaim stale lock if the recorded process is no longer alive.
-                if let Ok(text) = fs::read_to_string(&path)
-                    && let Ok(old_pid) = text.trim().parse::<u32>()
-                    && !Path::new(&format!("/proc/{old_pid}")).exists()
-                {
-                    let _ = fs::remove_file(&path);
-                    let mut file = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)
-                        .context("Regie is al geopend of de map Saved/Regie is niet schrijfbaar.")?;
-                    use std::io::Write;
-                    let _ = writeln!(file, "{pid}");
-                    return Ok(Self(path));
-                }
-                bail!("Regie is al geopend of de map Saved/Regie is niet schrijfbaar.")
-            }
-        }
-    }
-}
-
-impl Drop for FolderLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .context("Regie is al geopend of de map Saved/Regie is niet schrijfbaar.")?;
+        file.try_lock().map_err(|_| anyhow::anyhow!("Regie is al geopend of de map Saved/Regie is niet schrijfbaar."))?;
+        Ok(Self { _file: file })
     }
 }
 
