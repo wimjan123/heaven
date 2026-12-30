@@ -1,5 +1,7 @@
 //! A scene: the plan says what everybody does, the place stands around them, and a [`Frame`] comes out.
 
+mod flex;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
@@ -52,6 +54,7 @@ const LIFTS: f32 = 0.9;
 
 /// A thing that a scene moves.
 struct Prop {
+    flex: Option<flex::Flex>,
     thing: Option<(ShapeId, Vec<heaven_render::MaterialId>)>,
     /// The thing of the place that it moves instead.
     actor: String,
@@ -491,7 +494,16 @@ impl Stage {
             } else {
                 (None, None)
             };
-            props.push(Prop { thing, actor: actor.unwrap_or_default(), _uses: uses });
+            let mut thing = thing;
+            let flex = if let Some(file) = map["props"][index]["flex"].as_str() {
+                let (shape, materials) = thing.as_mut().context("a flexible prop needs its own mesh")?;
+                let (id, flex) = flex::Flex::open(&path.with_file_name(file), mesh, materials, library, gpu, renderer)?;
+                *shape = id;
+                Some(flex)
+            } else {
+                None
+            };
+            props.push(Prop { thing, flex, actor: actor.unwrap_or_default(), _uses: uses });
         }
         // Each place of the scene says for itself what gives way there.
         let (mut prints, mut snow, mut all_brought) = (Vec::new(), Vec::new(), Vec::new());
@@ -678,16 +690,19 @@ impl Stage {
             let at = (thing.visible && there.unwrap_or(true)).then(|| thing.place.matrix());
             shown[index] = at.is_some();
             match (&self.props[index].thing, at) {
-                (Some((shape, materials)), Some(place)) => frame.things.push(Thing {
-                    id: number(index),
-                    shape: *shape,
-                    place,
-                    materials: materials.clone(),
-                    bend: None,
-                    seen: true,
-                    shadow: true,
-                    person: true,
-                }),
+                (Some((shape, materials)), Some(place)) => {
+                    let bend = self.props[index].flex.as_ref().map(|flex| flex.pose(second * self.plan.fps(), place, frame));
+                    frame.things.push(Thing {
+                        id: number(index),
+                        shape: *shape,
+                        place: if bend.is_some() { Affine3A::IDENTITY } else { place },
+                        materials: materials.clone(),
+                        bend,
+                        seen: true,
+                        shadow: true,
+                        person: true,
+                    });
+                }
                 (Some(_), None) => {}
                 (None, at) => {
                     moved.insert(next.map_or(&self.props[index].actor, |it| &self.next[it].actors[index]), at);

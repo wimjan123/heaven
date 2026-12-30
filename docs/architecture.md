@@ -53,7 +53,7 @@ All runtime path helpers live in [crates/heaven-asset/src/home.rs](../crates/hea
 
 ## Physics and procedural motion pipeline
 
-All physics and procedural animation code stays in pure, `#![forbid(unsafe_code)]` Rust across `heaven-anim` and `heaven-clip`:
+Runtime physics and procedural animation stay in pure, `#![forbid(unsafe_code)]` Rust across `heaven-anim` and `heaven-clip`:
 
 1. **Mass and inverse-dynamics metrics (`mass`, `measure_with_mass`):** `BodyMass` builds a 16-segment anthropometric inertia model (de Leva 1996) on any `Human`. `BodyMass::inverse_dynamics_residual` streams over a sliding `O(reach)` window to compute unexplained hip `ghost_force`, `ghost_torque`, and Zero-Moment Point (`zmp_out`) excursion over ground-foot contacts.
 2. **Predictive locomotion (`walk::horizon`):** `Walker::step_with_future` previews up to 2 seconds of upcoming heading, velocity, and terrain height changes so lean, yaw lead, braking, and step bias anticipate turns and stops with zero per-frame heap allocations.
@@ -61,6 +61,13 @@ All physics and procedural animation code stays in pure, `#![forbid(unsafe_code)
 4. **Director score and spacetime solver (`score`, `spacetime`, `solve`):** `Score` compiles JSON or Rust beat sheets (gaze-first cues, contacts, prop mass and expected-vs-actual surprise loads, targets, style profiles) into a kinematic seed with smooth foot-swing arcs between steps. `spacetime::solve` (`solve_score`) optimizes the whole timeline via an `O(N)` banded solver for CoM/ZMP balance, anticipation, and recoil.
 5. **Grading and offline inspection (`studio`, `inspect_take`, `motion_preview.py`):** `studio::grade_take` and `studio::compare_takes` evaluate takes against `GradeThresholds` or compute raw-vs-tracked deltas. Run `cargo run -p heaven-clip --example inspect_take -- --score <file.json> --solve --output trace.json` and pass the JSON to `tools/motion_preview.py` for 3-angle (Front, Side, 3/4) contact sheets and MP4 previews with live CoM, ZMP, and ghost-force HUD overlays.
 6. **Scenes with things in them (`heaven_clip::scene`):** `play` solves everybody's balance first, then places the feet. On soft ground, feet and fallen things go down into their own prints before the hands reach for what they hold. For each hold: whoever holds the other thing, the path of the thing (straight out of its slot first), and then whoever takes it. A hand that does not get there asks the balance for another place to stand. After that come hands that have somebody (`holds`): whoever is held moves first, and whoever holds leans as far as the arm needs. What is let go falls in `heaven-tumble`, the only crate with a physics library (Rapier), and may be asked to end exactly somewhere. Everything that touched the ground comes out as a `Contact`, which `heaven_anim::bed` turns into prints, rims, crumbs and dust. At the end `heaven_anim::handling` measures the bones and things themselves, and `play` returns an error for whatever is beyond a limit. See [using-as-engine.md](using-as-engine.md) and [handling.md](handling.md).
+
+7. **Loose bodies and handovers** in `heaven-clip` use `release`. Call `Bake::prepare` with the original tracks, shape loader, frame rate and scene origin. Call `settle` once per location with static triangles, temporary obstacles and posed people. `finish` returns the changed tracks. A release inherits its source velocity and a pickup begins at the simulated resting pose.
+8. **Motion checks** in `continuity` compare both ends and a third point across frames. A sudden change of velocity can be explained by a solver trajectory only when it matches all three poses and stays continuous at 240 Hz.
+
+Offline authoring tools in `tools/heaven_motion` calculate balance, support, hinges, hanging loads, release windows and coupled impacts. Put the engine's `tools` directory on the Python path to import `heaven_motion`. NumPy is needed for arrays, SciPy and MuJoCo only for articulated simulation. Keep scene cues, geometry, material choices and equipment definitions in the consumer. Include the package sources in the cache key for baked tracks.
+
+The `sheet` module in `heaven-clip` simulates flexible props. Bind its sampled poses to a prop with a `flex` filename beside the plan. The scene uses the existing skinning pass for playback.
 
 ## Shared assets and tools
 
