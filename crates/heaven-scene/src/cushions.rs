@@ -491,7 +491,7 @@ impl Cushions {
         if matched.is_empty() {
             return Ok(Self::default());
         }
-        let cache_file = cache.filter(|_| heaven_asset::packed().is_none() && std::env::var_os("HEAVEN_NO_SCENE_CACHE").is_none()).map(|(cast_sig, stamp)| {
+        let cache_file = cache.filter(|_| crate::derived_cache_enabled()).map(|(cast_sig, stamp)| {
             let sigs: Vec<_> = matched.iter().map(|(t, n, s, _)| (*t, n.clone(), *s, stamp(n))).collect();
             cushions_cache_path(cushions_cache_key(plan, &raw_json, &sigs, cast_sig))
         });

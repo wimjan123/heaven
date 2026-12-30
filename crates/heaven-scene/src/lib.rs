@@ -68,3 +68,198 @@ pub use prints::Gives;
 pub use shelter::Shelter;
 pub use stage::{Around, Carry, Stage};
 pub use studio::Studio;
+
+/// Whether on-disk derived scene caches (prints, cushions, solid BVHs) may be read and written.
+/// Disabled in packed builds, while `trail` is collecting packaging dependencies, while `live`
+/// hot-reload is tracking opened files, or when explicitly opted out via `HEAVEN_NO_SCENE_CACHE`.
+pub(crate) fn derived_cache_enabled() -> bool {
+    heaven_asset::packed().is_none() && !heaven_asset::trail::is_on() && !heaven_asset::live::is_on() && std::env::var_os("HEAVEN_NO_SCENE_CACHE").is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use glam::{Affine3A, Vec3, vec3};
+    use heaven_asset::trail;
+
+    use crate::{Gives, Ground, cushions::Cushions, plan::Plan, prints::Prints, solid::Solids};
+
+    struct TrailGuard;
+    impl Drop for TrailGuard {
+        fn drop(&mut self) {
+            let _ = trail::heard();
+        }
+    }
+
+    #[test]
+    fn warm_derived_caches_do_not_skip_dependencies_while_trail_listens() {
+        let folder = std::env::temp_dir().join(format!("heaven-cache-trail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let prop_rows: Vec<f32> = (0..3).flat_map(|_| [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]).collect();
+        std::fs::write(folder.join("Seat.bin"), prop_rows.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        std::fs::write(folder.join("Cushions.json"), r#"{"Seat": {"up": [0, 0, 1], "deepest": 0.08}}"#).unwrap();
+        let plan_json = serde_json::json!({
+            "scene": "Lane", "key": "trail-test", "fps": 30, "frames": 2, "place": "Lane", "origin": [0, 0, 0], "yaw": 0,
+            "beats": [], "cast": [], "sounds": [], "lamps": [],
+            "props": [{"name": "Seat_0", "mesh": "/Game/Lane/Meshes/Seat", "material": "", "size": [1, 1, 1], "file": "Seat.bin", "frames": 3}]
+        });
+        std::fs::write(folder.join("plan.json"), plan_json.to_string()).unwrap();
+        let plan = Plan::open(&folder.join("plan.json"), |_| anyhow::bail!("nobody speaks")).unwrap();
+
+        let flat = |_: &str| Some(vec![[vec3(-2.0, -2.0, 0.0), vec3(2.0, -2.0, 0.0), vec3(0.0, 2.0, 0.0)]]);
+        let mut solids = Solids::new(Arc::new(flat));
+        solids.stand("/Game/Lane/Meshes/Road", Affine3A::IDENTITY, (Vec3::splat(-2.0), Vec3::splat(2.0)), false);
+        solids.ready();
+        let ground = Ground { name: "Lane".into(), solids, controls: Vec::new(), loose: Vec::new(), arranged: Vec::new(), start: None };
+        let gives = [Gives { ground: "packed_snow".into(), on: vec!["Road".into()], fixed: false, sinks: 0.01, deepest: 0.02, runners: 0.0 }];
+        let sig = 0x51A7_u64 ^ u64::from(std::process::id());
+
+        let seat_tris =
+            vec![[vec3(-0.3, -0.3, 0.0), vec3(0.3, -0.3, 0.0), vec3(0.3, 0.3, 0.0)], [vec3(-0.3, -0.3, 0.0), vec3(0.3, 0.3, 0.0), vec3(-0.3, 0.3, 0.0)]];
+        let mut big_tris = Vec::with_capacity(1152);
+        for y in 0..24 {
+            for x in 0..24 {
+                let (x0, y0) = (x as f32 * 0.08 - 0.96, y as f32 * 0.08 - 0.96);
+                let (x1, y1) = (x0 + 0.08, y0 + 0.08);
+                big_tris.push([vec3(x0, y0, 0.0), vec3(x1, y0, 0.0), vec3(x1, y1, 0.0)]);
+                big_tris.push([vec3(x0, y0, 0.0), vec3(x1, y1, 0.0), vec3(x0, y1, 0.0)]);
+            }
+        }
+        let src = (folder.join("grid.heav"), "v1".to_owned());
+
+        // 1. Cold run with trail off warms Prints, Cushions, and Solids disk caches.
+        let print_calls = AtomicUsize::new(0);
+        let cushion_calls = AtomicUsize::new(0);
+        let solid_calls = Arc::new(AtomicUsize::new(0));
+        let _ = Prints::open_shared_cached(&gives, &plan, &ground, None, Some(sig), || {
+            print_calls.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        })
+        .unwrap();
+        let _ = Cushions::open_cached(
+            &folder,
+            &plan,
+            || {
+                cushion_calls.fetch_add(1, Ordering::Relaxed);
+                Vec::new()
+            },
+            |_| Ok(seat_tris.clone()),
+            sig,
+            |_| "v1".into(),
+        )
+        .unwrap();
+        {
+            let big = big_tris.clone();
+            let cnt = Arc::clone(&solid_calls);
+            let src_cb = src.clone();
+            let mut s = Solids::common(
+                Arc::new(move |_| {
+                    cnt.fetch_add(1, Ordering::Relaxed);
+                    Some(big.clone())
+                }),
+                Arc::new(move |_| Some(src_cb.clone())),
+            );
+            s.stand("grid", Affine3A::IDENTITY, (vec3(-1.0, -1.0, -1.0), vec3(1.0, 1.0, 1.0)), false);
+            s.ready();
+            assert!(s.ray(vec3(0.0, 0.0, 2.0), vec3(0.0, 0.0, -2.0), &|_| false).is_some());
+        }
+        assert_eq!((print_calls.load(Ordering::Relaxed), cushion_calls.load(Ordering::Relaxed), solid_calls.load(Ordering::Relaxed)), (1, 1, 1));
+
+        // 2. Warm run with trail off hits all three disk caches (zero callback invocations).
+        let _ = Prints::open_shared_cached(&gives, &plan, &ground, None, Some(sig), || {
+            print_calls.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        })
+        .unwrap();
+        let _ = Cushions::open_cached(
+            &folder,
+            &plan,
+            || {
+                cushion_calls.fetch_add(1, Ordering::Relaxed);
+                Vec::new()
+            },
+            |_| Ok(seat_tris.clone()),
+            sig,
+            |_| "v1".into(),
+        )
+        .unwrap();
+        {
+            let big = big_tris.clone();
+            let cnt = Arc::clone(&solid_calls);
+            let src_cb = src.clone();
+            let mut s = Solids::common(
+                Arc::new(move |_| {
+                    cnt.fetch_add(1, Ordering::Relaxed);
+                    Some(big.clone())
+                }),
+                Arc::new(move |_| Some(src_cb.clone())),
+            );
+            s.stand("grid", Affine3A::IDENTITY, (vec3(-1.0, -1.0, -1.0), vec3(1.0, 1.0, 1.0)), false);
+            s.ready();
+            assert!(s.ray(vec3(0.0, 0.0, 2.0), vec3(0.0, 0.0, -2.0), &|_| false).is_some());
+        }
+        assert_eq!((print_calls.load(Ordering::Relaxed), cushion_calls.load(Ordering::Relaxed), solid_calls.load(Ordering::Relaxed)), (1, 1, 1));
+
+        // 3. With trail::listen() active (packaging), all three warm disk caches are bypassed and every dependency is recorded.
+        trail::listen();
+        let _guard = TrailGuard;
+        assert!(!crate::derived_cache_enabled());
+        let print_rig_dep = folder.join("print_body_rig.heav");
+        let cushion_rig_dep = folder.join("cushion_body_rig.heav");
+        let cushion_mesh_dep = folder.join("cushion_mesh.heav");
+        let solid_mesh_dep = folder.join("solid_mesh.heav");
+        let _ = Prints::open_shared_cached(&gives, &plan, &ground, None, Some(sig), || {
+            print_calls.fetch_add(1, Ordering::Relaxed);
+            trail::note(&print_rig_dep);
+            Vec::new()
+        })
+        .unwrap();
+        let _ = Cushions::open_cached(
+            &folder,
+            &plan,
+            || {
+                cushion_calls.fetch_add(1, Ordering::Relaxed);
+                trail::note(&cushion_rig_dep);
+                Vec::new()
+            },
+            |_| {
+                trail::note(&cushion_mesh_dep);
+                Ok(seat_tris.clone())
+            },
+            sig,
+            |_| "v1".into(),
+        )
+        .unwrap();
+        {
+            let big = big_tris.clone();
+            let cnt = Arc::clone(&solid_calls);
+            let src_cb = src.clone();
+            let mesh_dep_cb = solid_mesh_dep.clone();
+            let mut s = Solids::common(
+                Arc::new(move |_| {
+                    cnt.fetch_add(1, Ordering::Relaxed);
+                    trail::note(&mesh_dep_cb);
+                    Some(big.clone())
+                }),
+                Arc::new(move |_| Some(src_cb.clone())),
+            );
+            s.stand("grid", Affine3A::IDENTITY, (vec3(-1.0, -1.0, -1.0), vec3(1.0, 1.0, 1.0)), false);
+            s.ready();
+            assert!(s.ray(vec3(0.0, 0.0, 2.0), vec3(0.0, 0.0, -2.0), &|_| false).is_some());
+        }
+        assert_eq!((print_calls.load(Ordering::Relaxed), cushion_calls.load(Ordering::Relaxed), solid_calls.load(Ordering::Relaxed)), (2, 2, 2));
+
+        let heard = trail::heard();
+        assert!(heard.files.contains(&print_rig_dep), "packaging trail must collect prints/rig dependency even with warm cache");
+        assert!(heard.files.contains(&cushion_rig_dep), "packaging trail must collect cushions/rig dependency even with warm cache");
+        assert!(heard.files.contains(&cushion_mesh_dep), "packaging trail must collect cushions/mesh dependency even with warm cache");
+        assert!(heard.files.contains(&solid_mesh_dep), "packaging trail must collect solid mesh dependency even with warm cache");
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}

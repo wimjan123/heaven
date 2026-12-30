@@ -432,8 +432,7 @@ impl Slot {
     fn get(&self, name: &str, fetch: &Fetch) -> &Shape {
         self.shape.get_or_init(|| {
             let _s = heaven_asset::trace::span_detail("solid", "solid.slot_get", || name.to_owned());
-            let cache_path =
-                self.source.as_ref().filter(|_| heaven_asset::packed().is_none() && std::env::var_os("HEAVEN_NO_SCENE_CACHE").is_none()).map(solid_cache_path);
+            let cache_path = self.source.as_ref().filter(|_| crate::derived_cache_enabled()).map(solid_cache_path);
             if let Some(path) = &cache_path
                 && let Some(cached) = load_solid_cache(path)
             {

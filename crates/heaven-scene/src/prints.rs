@@ -569,7 +569,7 @@ impl Prints {
         build_people: impl FnOnce() -> Vec<Option<(Built, f32)>>,
     ) -> Result<Self> {
         let grounds_src = include_str!("../../../assets/grounds.json");
-        let cache_file = cast_sig.filter(|_| heaven_asset::packed().is_none() && std::env::var_os("HEAVEN_NO_SCENE_CACHE").is_none()).map(|sig| {
+        let cache_file = cast_sig.filter(|_| crate::derived_cache_enabled()).map(|sig| {
             let key = prints_cache_key(gives, plan, ground_arg.as_ref(), brought, lies, sig, grounds_src);
             prints_cache_path(key)
         });
