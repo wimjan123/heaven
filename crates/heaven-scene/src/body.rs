@@ -74,6 +74,11 @@ struct Source {
     bone: u16,
 }
 
+/// Both lips on the axes of her head. `bones` are that head, the upper and the lower one.
+fn against_head(posed: &Posed, bones: [u16; 3]) -> [Vec3; 2] {
+    [bones[1], bones[2]].map(|it| posed.bone(it).against(posed.bone(bones[0])).at)
+}
+
 /// The upper and the lower lip against her head, at rest and now.
 pub(crate) struct Mouth {
     pub head: heaven_anim::Place,
@@ -178,6 +183,10 @@ pub struct Body {
     next_up: Option<Box<Next>>,
     body: Muscles,
     face: Option<Muscles>,
+    /// Her head and both lips in the face, and where those lips are against that head at rest.
+    lips: Option<([u16; 3], [Vec3; 2])>,
+    /// Her face already has the moment of this picture.
+    faced: bool,
     pieces: Vec<Piece>,
     /// Where each wrinkle of the face goes in the frame.
     folds: Vec<Option<usize>>,
@@ -197,6 +206,13 @@ impl Body {
         let mut out = Self {
             folds: face.iter().flat_map(|face| face.rig.masks()).map(|name| wrinkles::slot(name)).collect(),
             body,
+            lips: face.as_ref().and_then(|face| {
+                let bones = face.rig.skeleton();
+                let [head, upper, lower] = ["head", "FACIAL_C_LipUpper", "FACIAL_C_LipLower"].map(|name| bones.find(name));
+                let lips = [head?, upper?, lower?];
+                Some((lips, against_head(&bones.rest().placed(bones), lips)))
+            }),
+            faced: false,
             face,
             pieces: Vec::new(),
             strands: Vec::new(),
@@ -474,15 +490,15 @@ impl Body {
 
     /// Her lips in this moment, with the words that she speaks. `rest` is how they are when her face does nothing.
     pub(crate) fn lips(&mut self, moment: &plan::Person) -> Option<Mouth> {
-        let face = self.face.as_mut()?;
-        let bones = face.rig.skeleton();
-        let [head, upper, lower] = ["head", "FACIAL_C_LipUpper", "FACIAL_C_LipLower"].map(|name| bones.find(name));
-        let (head, upper, lower) = (head?, upper?, lower?);
-        let still = bones.rest().placed(bones);
-        let against = |posed: &Posed| [upper, lower].map(|it| posed.bone(it).against(posed.bone(head)).at);
-        let rest = against(&still);
+        let (face, (bones, rest)) = (self.face.as_mut()?, self.lips?);
         face.solve(&moment.body, &moment.face);
-        Some(Mouth { head: *face.posed.bone(head), rest, now: against(&face.posed) })
+        self.faced = true;
+        Some(Mouth { head: *face.posed.bone(bones[0]), rest, now: against_head(&face.posed, bones) })
+    }
+
+    /// A new picture begins, and nobody worked out her face for it yet.
+    pub(crate) fn begins(&mut self) {
+        self.faced = false;
     }
 
     pub(crate) fn shows_head(&self, moment: &plan::Person, lens: Option<Vec3>) -> bool {
@@ -496,7 +512,8 @@ impl Body {
         let air = Air { wind: frame.wind, ..Air::default() };
         self.body.solve(&moment.body, &[]);
         self.room_for_coat(moment.busy);
-        if let Some(face) = &mut self.face {
+        // Whoever has something between her lips has the face of this moment already.
+        if let Some(face) = self.face.as_mut().filter(|_| !std::mem::take(&mut self.faced)) {
             face.solve(&moment.body, &moment.face);
         }
         // Whoever we look through has no head only as long as the camera is in it, whatever the staging says.

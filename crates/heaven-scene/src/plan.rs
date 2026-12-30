@@ -426,7 +426,7 @@ impl Plan {
     /// The same in a moment you already have.
     pub fn fill(&self, second: f64, out: &mut Moment) {
         // A hair past a frame is that frame. Otherwise a second that cannot be written exactly shows the one before.
-        let frame = (second * self.fps()).clamp(0.0, f64::from(self.file.frames));
+        let frame = (second * self.fps() + 1e-6).clamp(0.0, f64::from(self.file.frames));
         let frame = if (frame - frame.round()).abs() < 1e-6 { frame.round() } else { frame };
         let outside = self.is_outside(frame);
         out.people.resize_with(self.people.len(), Person::default);
@@ -537,7 +537,9 @@ impl Plan {
 
     /// Whether one of [`Self::things`] is there at a second.
     pub(crate) fn shows(&self, thing: usize, second: f64) -> bool {
-        self.props.get(thing).is_some_and(|it| self.thing(it, (second * self.fps()).clamp(0.0, f64::from(self.frames()))).visible)
+        // As in [`Self::fill`]: a second that falls on a frame is that frame, and not the end of the one before.
+        let frame = (second * self.fps() + 1e-6).clamp(0.0, f64::from(self.frames()));
+        self.props.get(thing).is_some_and(|it| self.thing(it, frame).visible)
     }
 
     /// The sounds that begin from one second up to another.
@@ -690,6 +692,29 @@ mod tests {
         };
         assert_eq!(seen((-5000).into()), [false, true]);
         assert_eq!(seen(serde_json::Value::Null), [false, false], "a plan that says nothing keeps the usual depth");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn one_frame_on_is_the_next_frame_also_for_seconds_that_do_not_come_out_even() {
+        let folder = std::env::temp_dir().join(format!("heaven-frames-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // There in every even frame.
+        let rows: Vec<[f32; 7]> = (0..=200).map(|it| [0.0, 0.0, if it % 2 == 0 { 0.0 } else { -90000.0 }, 0.0, 0.0, 0.0, 1.0]).collect();
+        std::fs::write(folder.join("Prop.bin"), rows.as_flattened().iter().flat_map(|it| it.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        let plan = serde_json::json!({
+            "scene": "Room", "key": "", "fps": 30, "frames": 200, "place": "Room", "origin": [0, 0, 0], "yaw": 0, "beats": [], "cast": [], "sounds": [],
+            "lamps": [], "props": [{"name": "Rod_0", "mesh": "Cube", "material": "", "size": [1, 1, 1], "file": "Prop.bin", "frames": 201}]
+        });
+        std::fs::write(folder.join("plan.json"), plan.to_string()).unwrap();
+        let plan = Plan::open(&folder.join("plan.json"), |_| anyhow::bail!("nobody speaks")).unwrap();
+        for frame in 1..200 {
+            let here = f64::from(frame) / 30.0;
+            assert_eq!(plan.at(here).things[0].visible, frame % 2 == 0, "frame {frame}");
+            for beside in [-1.0, 1.0] {
+                assert_eq!(plan.shows(0, here + beside / 30.0), frame % 2 != 0, "{beside} from frame {frame}");
+            }
+        }
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

@@ -189,7 +189,11 @@ impl Cloth {
         let spans = apart(&long)
             .iter()
             .zip(batches(&long))
-            .map(|(links, batch)| Span { batch, gap: Wide::of(|k| links.get(k).map_or(0.0, |t| body.skin(middle(t)).1.min(THIN))), wall: Wall::NONE })
+            .map(|(links, batch)| Span {
+                batch,
+                gap: Wide::of(|k| links.get(k).map_or(0.0, |t| if pack.yields { THIN } else { body.skin(middle(t)).1.min(THIN) })),
+                wall: Wall::NONE,
+            })
             .collect();
         let pressed = pressed(&pack);
         let mut spares = vec![Wide3::default(); eights];

@@ -210,6 +210,36 @@ fn a_lamp_over_a_floor() {
     }
 }
 
+/// How far away something is, straight ahead as the lens counts it, and that nothing stands in the sky.
+#[test]
+fn the_distance_to_a_point_in_the_picture() {
+    for settle in [Settle::Network(Quality::Balanced), Settle::Own(Quality::Whole)] {
+        let Some(mut room) = Room::new(settle) else { return };
+        // A box to the left with its front at 4 m, and a wall behind the lower half at 9 m.
+        let boxes = [(Vec3::new(-1.5, 4.5, 0.0), Vec3::splat(0.5)), (Vec3::new(0.0, 9.5, -10.0), Vec3::new(20.0, 0.5, 10.0))];
+        let things = vec![room.stand("depths", &boxes, matte(0.5), 1)];
+        let frame = Frame {
+            camera: Camera::looking(Vec3::ZERO, Vec3::Y, 1.2),
+            lamps: vec![lamp(Vec3::new(0.0, 0.0, 3.0), 100.0)],
+            things,
+            finish: Finish::default(),
+            ..Default::default()
+        };
+        let (gpu, renderer) = room.parts();
+        for _ in 0..4 {
+            renderer.draw(gpu, &frame).unwrap();
+        }
+        // The middle of the box lies 1.5 m to the side at 4 m, and half of the picture is tan(0.6) wide there.
+        let left = 0.5 - 1.5 / 4.0 / 0.6_f32.tan() / 2.0;
+        let mut at = |x: f32, y: f32| renderer.read_distance(gpu, [x, y]).unwrap();
+        assert!((at(left, 0.5).unwrap() - 4.0).abs() < 0.02);
+        assert!((at(0.75, 0.8).unwrap() - 9.0).abs() < 0.05);
+        assert_eq!(at(0.75, 0.1), None);
+        // Neither the edges nor anything past them are a mistake.
+        assert!(at(1.0, 1.0).is_some() && at(2.0, 2.0).is_some());
+    }
+}
+
 /// A lit panel close to the floor, against the sum over its surface.
 #[test]
 fn a_panel_over_a_floor() {

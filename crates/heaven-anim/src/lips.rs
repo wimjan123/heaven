@@ -6,8 +6,10 @@
 
 use glam::{Quat, Vec3};
 
-/// The longest step in seconds.
-const STEP: f32 = 1.0 / 480.0;
+use crate::swing::{STEP, steps};
+
+/// Seconds that it gets to come to rest after a cut.
+const SETTLES: f32 = 1.5;
 /// How gravity turns a rod of 8 cm that is held a centimetre from its end: its middle from the lips over its inertia for each kilogram, in 1/m.
 const FALLS: f32 = 19.5;
 /// How hard shut lips hold the way it points, and a lower lip alone, in 1/s². The last lets it hang about 28 degrees lower.
@@ -18,6 +20,8 @@ const CALMS: [f32; 2] = [28.0, 9.0];
 const PARTS: [f32; 2] = [0.0015, 0.008];
 /// No head is faster than this, in m/s². A jump in the motion would throw it around.
 const JOLT: f32 = 30.0;
+/// A picture that is shorter than this, in seconds, is the same one again.
+const SHORTEST: f32 = 1e-5;
 /// The furthest that it turns away from how it was put there, in radians. Below that is a chin.
 const MOST: f32 = 0.95;
 
@@ -44,8 +48,8 @@ pub struct Hangs {
     /// Which way it points now, and how fast that turns.
     way: Vec3,
     spin: Vec3,
-    /// The lips of the last picture, and how fast they went.
-    last: Option<(Lips, Vec3)>,
+    /// The lips of the last picture, and how fast they went. Nobody knows that yet in the picture of a cut.
+    last: Option<(Lips, Option<Vec3>)>,
 }
 
 impl Hangs {
@@ -53,19 +57,26 @@ impl Hangs {
     /// shut lips would have it.
     pub fn goes(&mut self, lips: Lips, seconds: Option<f32>) -> Quat {
         let last = self.last.take().filter(|_| seconds.is_some());
-        let (from, speed) = last.unwrap_or((lips, Vec3::ZERO));
-        if last.is_none() {
-            (self.way, self.spin) = (lips.way, Vec3::ZERO);
-        }
-        let whole = if last.is_none() { 1.5 } else { seconds.unwrap_or(0.0) };
-        let count = (whole / STEP).ceil().max(1.0);
-        let step = whole / count;
-        let goes = if last.is_none() || whole <= 0.0 { speed } else { (lips.at - from.at) / whole };
-        let pushed = if last.is_none() || whole <= 0.0 { Vec3::ZERO } else { ((goes - speed) / whole).clamp_length_max(JOLT) };
-        let turns = if whole > 0.0 { from.way.cross(lips.way) / whole } else { Vec3::ZERO };
+        let (from, speed) = last.unwrap_or((lips, None));
+        let (count, step) = match (last, seconds) {
+            (Some(_), Some(seconds)) => steps(seconds, STEP),
+            _ => {
+                (self.way, self.spin) = (lips.way, Vec3::ZERO);
+                ((SETTLES / STEP) as usize, STEP)
+            }
+        };
+        let whole = step * count as f32;
+        // Between two pictures of the same moment nothing goes on.
+        let still = last.is_none() || whole < SHORTEST;
+        let goes = if still { speed } else { Some((lips.at - from.at) / whole) };
+        let pushed = match (speed, goes) {
+            (Some(was), Some(goes)) if !still => ((goes - was) / whole).clamp_length_max(JOLT),
+            _ => Vec3::ZERO,
+        };
+        let turns = if still { Vec3::ZERO } else { from.way.cross(lips.way) / whole };
         let down = Vec3::NEG_Z * 9.81;
-        for k in 1..=(if whole > 0.0 { count as usize } else { 0 }) {
-            let t = k as f32 / count;
+        for k in 1..=(if whole < SHORTEST { 0 } else { count }) {
+            let t = k as f32 / count as f32;
             let held = from.way.lerp(lips.way, t).normalize_or(lips.way);
             let open = from.open + (lips.open - from.open) * t;
             let of = |both: [f32; 2]| both[0] + (both[1] - both[0]) * open;
@@ -79,7 +90,8 @@ impl Hangs {
             self.way = (Quat::from_scaled_axis(self.spin * step) * self.way).normalize();
             let off = held.angle_between(self.way);
             if off > MOST {
-                let axis = held.cross(self.way).normalize_or_zero();
+                // Right behind it there is no shorter way around, and any will do.
+                let axis = held.cross(self.way).try_normalize().unwrap_or_else(|| held.any_orthonormal_vector());
                 self.way = Quat::from_axis_angle(axis, MOST) * held;
                 self.spin -= axis * self.spin.dot(axis).max(0.0);
             }
@@ -163,6 +175,28 @@ mod tests {
             hangs.way
         };
         assert!(at(30).angle_between(at(120)).to_degrees() < 2.0, "{} and {}", at(30), at(120));
+    }
+
+    #[test]
+    fn a_head_that_turned_right_round_and_odd_seconds_leave_it_whole() {
+        let mut hangs = Hangs::default();
+        hangs.goes(Lips { at: Vec3::ZERO, way: Vec3::Y, open: 0.0 }, None);
+        let whole = |hangs: &Hangs, turn: Quat| hangs.way.is_normalized() && turn.is_normalized();
+        for (way, seconds) in [(Vec3::NEG_Y, 1.0 / 30.0), (Vec3::Y, 1e-22), (Vec3::NEG_Y, 0.0), (Vec3::X, f32::INFINITY), (Vec3::X, -1.0)] {
+            let turn = hangs.goes(Lips { at: way * 0.001, way, open: 0.5 }, Some(seconds));
+            assert!(whole(&hangs, turn), "{seconds} s towards {way}: {hangs:?}");
+        }
+    }
+
+    #[test]
+    fn somebody_who_walks_across_a_cut_does_not_jolt_it() {
+        let mut hangs = Hangs::default();
+        hangs.goes(lips(Vec3::ZERO, 1.0), None);
+        let still = low(&hangs);
+        for k in 1..30 {
+            hangs.goes(lips(Vec3::X * 1.4 * k as f32 / 30.0, 1.0), Some(1.0 / 30.0));
+            assert!((low(&hangs) - still).abs() < 0.5 && hangs.way.x.abs() < 0.01, "picture {k}: {:?}", hangs.way);
+        }
     }
 
     #[test]

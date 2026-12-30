@@ -362,7 +362,8 @@ pub struct Cloth {
     pub config: serde_json::Value,
     pub slots: Vec<Slot>,
     pub proxies: u32,
-    /// What pushes it, such as a chin in a collar. Without any it is a skirt or a coat, and hips and legs do. The first is what it hangs on.
+    /// What pushes it, such as a chin in a collar. Without any it is a skirt or a coat, and hips and legs do. The cloth settles and turns with the
+    /// joint of the first, so that is one near where it is sewn on.
     pub pushes: Vec<Push>,
     pub bounds: Bounds,
     pub settings: serde_json::Value,

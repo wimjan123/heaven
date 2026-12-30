@@ -108,10 +108,28 @@ fn block(half: [f32; 3], middle: [f32; 3]) -> (Vec<[f32; 3]>, Vec<u32>) {
 fn an_outfit_brings_along_what_pushes_it() {
     let home = Home::new("pushes");
     let store = Store::new(&home.0);
+    let with_hands: Vec<_> = ["chest", "head", "hand_l", "hand_r"]
+        .map(|name| raw::Bone { name: name.into(), parent: -1, rest: raw::Place { turn: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], ..Default::default() } })
+        .into();
     let bones: Vec<_> = [("chest", -1), ("head", 0)]
         .map(|(name, parent)| raw::Bone { name: name.into(), parent, rest: raw::Place { turn: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], ..Default::default() } })
         .into();
-    let legs = ["pelvis", "spine_02", "thigh_l", "calf_l", "foot_l", "ball_l", "thigh_r", "calf_r", "foot_r", "ball_r"];
+    let legs = [
+        "pelvis",
+        "spine_02",
+        "thigh_l",
+        "calf_l",
+        "foot_l",
+        "ball_l",
+        "thigh_r",
+        "calf_r",
+        "foot_r",
+        "ball_r",
+        "hand_l",
+        "middle_03_l",
+        "hand_r",
+        "middle_03_r",
+    ];
     let place = |k: usize| raw::Place { at: [k as f32 * 7.0, 0.0, 10.0], turn: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3] };
     let (skin, faces) = block([40.0; 3], [0.0, 0.0, -80.0]);
     let mut body = Writer::default();
@@ -147,6 +165,16 @@ fn an_outfit_brings_along_what_pushes_it() {
         ..Default::default()
     };
     file.save(&store.raw_path("/Game/Test/Collar"), "cloth", &about).unwrap();
+
+    // A line without a length has no way around it, and that has to be said and not baked.
+    let short = raw::Cloth { pushes: vec![raw::Push { joint: "head".into(), ..Default::default() }], ..about.clone() };
+    file.save(&store.raw_path("/Game/Test/Short"), "cloth", &short).unwrap();
+    assert!(format!("{:#}", store.cloth("/Game/Test/Short", "/Game/Test/Body").unwrap_err()).contains("needs a line"));
+    // A coat with trousers under it may have a collar as well.
+    file.put("coat", "u8", &[1u8]).put("trousers", "f32x3", &cage).put("trouser_indices", "u32x3", &[[0u32, 1, 3]]);
+    let coat = raw::Cloth { bones: with_hands, ..about.clone() };
+    file.save(&store.raw_path("/Game/Test/Coat"), "cloth", &coat).unwrap();
+    assert_eq!(store.cloth("/Game/Test/Coat", "/Game/Test/Body").unwrap().expect("a cage").limbs.len(), 1);
 
     let made = store.cloth("/Game/Test/Collar", "/Game/Test/Body").unwrap().expect("a cage");
     assert_eq!((made.limbs.len(), made.bones[made.limbs[0].joint as usize].as_str(), made.yields), (1, "head", true));

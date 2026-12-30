@@ -314,7 +314,14 @@ pub(crate) fn needed(bones: &[String], joints: &mut [[u16; 8]], weights: &[[f32;
 fn brought(file: &Blobs, pushes: &[raw::Push]) -> Result<Vec<Limb>> {
     let one = |(i, push): (usize, &raw::Push)| {
         let points: Vec<Vec3> = file.get::<[f32; 3]>(&format!("push{i}_points"))?.iter().map(|p| axes::point(*p)).collect();
-        let triangles = corners(file, &format!("push{i}_indices"))?.into_iter().map(axes::triangle).collect();
+        let triangles: Vec<[u32; 3]> = corners(file, &format!("push{i}_indices"))?.into_iter().map(axes::triangle).collect();
+        ensure!(
+            !triangles.is_empty() && triangles.iter().flatten().all(|it| (*it as usize) < points.len()),
+            "the skin of push {i} at {} is not whole",
+            push.joint
+        );
+        let long = Vec3::from(push.from).distance(push.to.into());
+        ensure!(long.is_finite() && long > 1e-3, "push {i} at {} needs a line from one point to another", push.joint);
         let whole = Body {
             joints: vec![[0; 8]; points.len()],
             weights: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; points.len()],
@@ -482,7 +489,8 @@ pub fn bake(raw: &Path, body_path: &Path) -> Result<Cloth> {
     };
     let mut measured = if head.pushes.is_empty() { measured.clone() } else { brought(&file, &head.pushes)? };
     let palms = if file.has("coat") {
-        if file.has("trousers") {
+        // Only the hips and the legs lie under trousers, and what a coat brings along itself does not.
+        if file.has("trousers") && head.pushes.is_empty() {
             over_trousers(&mut measured[..5], file.get("trousers")?, file.get("trouser_indices")?);
         }
         let mut palm = |from: &str, to: &str| -> Result<_> {

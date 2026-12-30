@@ -105,7 +105,6 @@ fn header_bar(s: &RegieApp) -> El {
     let has_prev = s.scene_index > 0;
     let has_next = s.scene_index + 1 < s.scenes.len();
     let has_entries = !s.entries().is_empty();
-    let has_any = s.has_any_notes();
 
     let mut prev = btn("prev-scene", "<", false, false, has_prev).w(32.0).px(0.0);
     if has_prev {
@@ -131,13 +130,9 @@ fn header_bar(s: &RegieApp) -> El {
         },
     );
 
-    let mut copy_all = btn("copy-all", "Kopieer alles", false, false, has_any);
-    if has_any {
-        copy_all = copy_all.on_press(|s: &mut RegieApp, tx: &mut Tx| s.copy_feedback(true, tx));
-    }
-    let mut copy_one = btn("copy-ai", "Kopieer voor AI", false, true, has_entries);
+    let mut copy_all = btn("copy-all", "Kopieer alles", false, true, has_entries);
     if has_entries {
-        copy_one = copy_one.on_press(|s: &mut RegieApp, tx: &mut Tx| s.copy_feedback(false, tx));
+        copy_all = copy_all.on_press(|s: &mut RegieApp, tx: &mut Tx| s.copy_feedback(tx));
     }
 
     row()
@@ -161,7 +156,6 @@ fn header_bar(s: &RegieApp) -> El {
         .child(el().grow(1.0))
         .child(text(s.status.clone()).key("status").font(dim_style()).color(TEXT_DIM))
         .child(copy_all)
-        .child(copy_one)
 }
 
 fn monitor_column(s: &RegieApp, cx: &mut Cx<RegieApp>) -> El {
@@ -411,8 +405,19 @@ fn camera_panel(s: &RegieApp) -> El {
         })
         .child(el().w_full().h(4.0).radius(2.0).fill(BORDER).child(el().w(speed_ratio * 150.0).h(4.0).radius(2.0).fill(MINT)));
 
-    let cam = s.camera.rounded();
-    let fov_label = if cam.fov == 0.0 { "Volg shot".into() } else { format!("{:.0}°", cam.fov) };
+    let cam = s.camera().rounded();
+    let follows = |value: f32, label: String| if value == 0.0 { "Volg shot".into() } else { label };
+    let mut lens_btn = btn("lens-auto", "Lens volgt shot", cam.fov == 0.0 && cam.focus == 0.0 && cam.fstop == 0.0, false, ready).grow(1.0);
+    if ready {
+        lens_btn = lens_btn.on_press(|s: &mut RegieApp| s.lens_follows_shot());
+    }
+    let shot = s.current_cut_index().map_or(1, |it| it + 1);
+    let mut along_btn = btn("cam-along", "Beweegt mee", cam.still.is_none(), false, ready).grow(1.0);
+    let mut still_btn = btn("cam-still", "Staat stil", cam.still.is_some(), false, ready).grow(1.0);
+    if ready {
+        along_btn = along_btn.on_press(|s: &mut RegieApp| s.set_still(false));
+        still_btn = still_btn.on_press(|s: &mut RegieApp| s.set_still(true));
+    }
 
     let mut orig_btn = btn("cam-orig", "Origineel (O)", s.show_original, false, ready).grow(1.0);
     if ready {
@@ -427,11 +432,13 @@ fn camera_panel(s: &RegieApp) -> El {
         cap_btn = cap_btn.on_press(|s: &mut RegieApp, tx: &mut Tx| s.add_note(s.frame, s.frame, None, tx));
     }
 
-    col()
-        .key("camera-panel")
+    let fields = col()
+        .key("camera-fields")
         .w_full()
         .grow(1.0)
-        .gap(9.0)
+        .min_h(0.0)
+        .gap(5.5)
+        .scroll(ScrollSpec::default())
         .child(
             row()
                 .w_full()
@@ -463,12 +470,55 @@ fn camera_panel(s: &RegieApp) -> El {
                 .child(speed_slider)
                 .child(text(speed_str).font(heading_style()).color(TEXT)),
         )
-        .child(text("Sleep om te kijken. Middelste knop schuift. Scrol rijdt, Ctrl + scrol zoomt.").font(dim_style()).color(TEXT_DIM).wrap())
+        .child(
+            text("Klik om scherp te stellen, sleep om te kijken. Middelste knop schuift, scrol rijdt, Ctrl + scrol zoomt.")
+                .font(dim_style())
+                .color(TEXT_DIM)
+                .wrap(),
+        )
+        .child(text(format!("Geldt alleen voor shot {shot}")).key("camera-shot").font(heading_style()).color(PURPLE))
         .child(
             row()
                 .w_full()
                 .gap(8.0)
                 .child(stepper(
+                    ready,
+                    "focus",
+                    "Scherp op",
+                    follows(cam.focus, format!("{:.2} m", cam.focus)),
+                    Adjustment { focus: -1.0, ..Default::default() },
+                    Adjustment { focus: 1.0, ..Default::default() },
+                ))
+                .child(stepper(
+                    ready,
+                    "fstop",
+                    "Diafragma",
+                    follows(cam.fstop, format!("f/{:.1}", cam.fstop)),
+                    Adjustment { fstop: -1.0, ..Default::default() },
+                    Adjustment { fstop: 1.0, ..Default::default() },
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_end()
+                .child(stepper(
+                    ready,
+                    "fov",
+                    "Beeldhoek",
+                    follows(cam.fov, format!("{:.0}°", cam.fov)),
+                    Adjustment { fov: -2.0, ..Default::default() },
+                    Adjustment { fov: 2.0, ..Default::default() },
+                ))
+                .child(lens_btn),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(stepper(
+                    ready,
                     "right",
                     "Rechts",
                     format!("{:.3} m", cam.right),
@@ -476,6 +526,7 @@ fn camera_panel(s: &RegieApp) -> El {
                     Adjustment { right: 0.05, ..Default::default() },
                 ))
                 .child(stepper(
+                    ready,
                     "pan",
                     "Draai rechts",
                     format!("{:.1}°", cam.pan),
@@ -488,6 +539,7 @@ fn camera_panel(s: &RegieApp) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(stepper(
+                    ready,
                     "forward",
                     "Vooruit",
                     format!("{:.3} m", cam.forward),
@@ -495,6 +547,7 @@ fn camera_panel(s: &RegieApp) -> El {
                     Adjustment { forward: 0.05, ..Default::default() },
                 ))
                 .child(stepper(
+                    ready,
                     "tilt",
                     "Kantel op",
                     format!("{:.1}°", cam.tilt),
@@ -507,6 +560,7 @@ fn camera_panel(s: &RegieApp) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(stepper(
+                    ready,
                     "up",
                     "Omhoog",
                     format!("{:.3} m", cam.up),
@@ -514,6 +568,7 @@ fn camera_panel(s: &RegieApp) -> El {
                     Adjustment { up: 0.05, ..Default::default() },
                 ))
                 .child(stepper(
+                    ready,
                     "roll",
                     "Rol",
                     format!("{:.1}°", cam.roll),
@@ -521,20 +576,26 @@ fn camera_panel(s: &RegieApp) -> El {
                     Adjustment { roll: 1.0, ..Default::default() },
                 )),
         )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(stepper("fov", "Beeldhoek", fov_label, Adjustment { fov: -2.0, ..Default::default() }, Adjustment { fov: 2.0, ..Default::default() }))
-                .child(btn("fov-auto", "Volg shot", cam.fov == 0.0, false, ready).grow(1.0).on_press(|s: &mut RegieApp| s.reset_fov())),
-        )
+        .child(row().w_full().gap(6.0).child(along_btn).child(still_btn));
+
+    // What one always needs stays in sight in a low window, and the rest scrolls.
+    col()
+        .key("camera-panel")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(fields)
         .child(row().w_full().gap(6.0).child(orig_btn).child(reset_btn))
         .child(cap_btn)
-        .child(el().grow(1.0))
 }
 
-fn stepper(id: &'static str, title: &'static str, value: String, minus: Adjustment, plus: Adjustment) -> El {
+fn stepper(ready: bool, id: &'static str, title: &'static str, value: String, minus: Adjustment, plus: Adjustment) -> El {
+    let step = |name: &str, sign: &'static str, step: Adjustment| {
+        let press = el().key(format!("{id}-{name}")).w(24.0).h_full().center();
+        let press = if ready { press.hover(BG_CTRL_HOVER).cursor(Cursor::Pointer).on_press(move |s: &mut RegieApp| s.step_camera_field(step)) } else { press };
+        press.child(text(sign).font(heading_style()).color(if ready { TEXT } else { TEXT_DIM }))
+    };
     col().grow(1.0).gap(3.0).child(text(title).font(dim_style()).color(TEXT_DIM)).child(
         row()
             .w_full()
@@ -543,27 +604,9 @@ fn stepper(id: &'static str, title: &'static str, value: String, minus: Adjustme
             .radius(6.0)
             .fill(BG_CTRL)
             .border(1.0, BORDER)
-            .child(
-                el().key(format!("{id}-minus"))
-                    .w(24.0)
-                    .h_full()
-                    .center()
-                    .hover(BG_CTRL_HOVER)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RegieApp| s.step_camera_field(minus))
-                    .child(text("-").font(heading_style()).color(TEXT)),
-            )
+            .child(step("minus", "-", minus))
             .child(el().grow(1.0).center().child(text(value).font(dim_style()).color(TEXT)))
-            .child(
-                el().key(format!("{id}-plus"))
-                    .w(24.0)
-                    .h_full()
-                    .center()
-                    .hover(BG_CTRL_HOVER)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RegieApp| s.step_camera_field(plus))
-                    .child(text("+").font(heading_style()).color(TEXT)),
-            ),
+            .child(step("plus", "+", plus)),
     )
 }
 
@@ -675,7 +718,13 @@ fn tracks_bar(s: &RegieApp, cx: &mut Cx<RegieApp>) -> El {
                     el().absolute(x0 + 5.0, 102.0).w((cw - 8.0).max(1.0)).clip_x().child(
                         text(tag)
                             .font(TextStyle::new(10.0, 600.0).mono())
-                            .color(if cut.directed { rgb(0xff, 0xd8, 0xb8) } else { rgb(0xbe, 0xdd, 0xf2) })
+                            .color(if s.cameras.contains_key(&cut.frame) {
+                                PURPLE
+                            } else if cut.directed {
+                                rgb(0xff, 0xd8, 0xb8)
+                            } else {
+                                rgb(0xbe, 0xdd, 0xf2)
+                            })
                             .max_lines(1)
                             .ellipsis("…"),
                     ),
@@ -807,7 +856,14 @@ fn draw_timeline(s: &RegieApp, w: f32, _h: f32) -> Shape {
         let cx0 = x0.max(12.0);
         let cx1 = x1.min(w - 12.0);
         let bw = (cx1 - cx0 - 1.6).max(1.0);
-        let color = if cut.directed { if i % 2 == 0 { rgb(0x5c, 0x3b, 0x2e) } else { rgb(0x4b, 0x33, 0x2d) } } else { rgb(0x27, 0x3a, 0x4b) };
+        let changed = s.cameras.contains_key(&cut.frame);
+        let color = if changed {
+            rgb(0x46, 0x3a, 0x66)
+        } else if cut.directed {
+            if i % 2 == 0 { rgb(0x5c, 0x3b, 0x2e) } else { rgb(0x4b, 0x33, 0x2d) }
+        } else {
+            rgb(0x27, 0x3a, 0x4b)
+        };
         shape = shape.rounded_rect([cx0, 99.0, bw, 22.0], 3.0, color);
         if i > 0 && x0 >= 12.0 && x0 <= w - 12.0 {
             // Crisp vertical cut line spanning the camera & beat lanes.

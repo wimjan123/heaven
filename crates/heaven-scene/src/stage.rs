@@ -337,6 +337,7 @@ impl Stage {
         self.mounts.clear();
         self.parts.clear();
         self.stands.clear();
+        self.between.iter_mut().for_each(|it| it.hangs.lets_go());
         (self.reacts, self.reaction) = (None, Reaction::default());
         self.carry = None;
         self.stride.iter_mut().for_each(Walks::cut);
@@ -431,7 +432,8 @@ impl Stage {
         let holds: Vec<Option<String>> = plan.things().map(|(name, ..)| Some(held(name)?.split('.').next()?.to_owned())).collect();
         let at_lips = |name: &str| {
             let known = &staged["props"];
-            known.get(name).or_else(|| known.get(name.rsplit_once('_')?.0)).is_some_and(|it| it["lips"] == true)
+            let about = known.get(name).or_else(|| known.get(name.rsplit_once('_')?.0));
+            about.is_some_and(|it| it["lips"] == true && it["held"].as_str().is_some_and(|it| it.ends_with(".head")))
         };
         let between = plan
             .cast()
@@ -445,7 +447,7 @@ impl Stage {
         let shows_hands = [&staged["cues"], &staged["lines"]]
             .into_iter()
             .flat_map(|it| it.as_object().into_iter().flatten())
-            .filter(|(_, it)| it["hands"] == true || it["hands"].is_string())
+            .filter(|(_, it)| it["hands"] == true || it["hands"] == "there")
             .map(|(name, _)| name.clone())
             .collect();
         // A lamp hangs on somebody, or on a thing that somebody holds.
@@ -623,6 +625,11 @@ impl Stage {
         let passed_here = passed.filter(|_| !frame.cut);
         self.tread(&way, second, passed_here, passed_here.filter(|it| goes_on(last, second, *it)), &lifted);
         self.react(second, passed);
+        // What she has on decides which face she has.
+        let worn = self.plan.worn(&way, second);
+        for ((who, body), closet) in self.plan.cast().zip(&mut self.bodies).zip(&mut self.closets) {
+            closet.change(body, worn.iter().find(|it| it.who == who.name && it.switch == OUTFIT).and_then(|it| it.state));
+        }
         self.hang_from_lips(second, passed.filter(|_| !frame.cut));
         let climate = self.climate(&way, second);
         self.climate = (!self.reel.is_empty()).then(|| climate.clone());
@@ -630,9 +637,6 @@ impl Stage {
         self.lit = mood.clone();
         let moment = &self.moment;
         let worn = self.plan.worn(&way, second);
-        for ((who, body), closet) in self.plan.cast().zip(&mut self.bodies).zip(&mut self.closets) {
-            closet.change(body, worn.iter().find(|it| it.who == who.name && it.switch == OUTFIT).and_then(|it| it.state));
-        }
         self.wore = worn.iter().filter_map(|it| Some((it.who.to_string(), it.switch.to_string(), it.state?.to_string()))).collect();
 
         let names: Vec<&str> = self.plan.things().map(|(name, ..)| name).collect();
@@ -1218,6 +1222,7 @@ impl Stage {
 
     /// What somebody has between her lips goes along with those, and hangs from them.
     fn hang_from_lips(&mut self, second: f64, passed: Option<f32>) {
+        self.bodies.iter_mut().flatten().for_each(Body::begins);
         for Between { who, things, hangs } in &mut self.between {
             let person = &self.moment.people[*who];
             // Before the eyes of a player who looks for himself it already has another place.
@@ -1232,8 +1237,13 @@ impl Stage {
             let hers = |at: f64| things.iter().any(|it| self.plan.shows(*it, at));
             let step = 1.0 / self.plan.fps();
             let far = |way: f64| (1..).map(|k| f64::from(k) * step).find(|it| *it > lips::TAKES + step || !hers(second + way * it)).unwrap_or(0.0) - step;
-            let thing = &mut self.moment.things[now];
-            thing.place = lips::hang(hangs, &mouth, thing.place, lips::share(far(-1.0), far(1.0)), passed);
+            let planned = self.moment.things[now].place;
+            let hung = lips::hang(hangs, &mouth, planned, lips::share(far(-1.0), far(1.0)), passed);
+            // A shape of several parts goes as one.
+            for part in things.iter().copied().filter(|it| self.moment.things[*it].visible).collect::<Vec<_>>() {
+                let part = &mut self.moment.things[part];
+                part.place = heaven_anim::Place { scale: part.place.scale, ..part.place.against(&planned).within(&hung) };
+            }
         }
     }
 

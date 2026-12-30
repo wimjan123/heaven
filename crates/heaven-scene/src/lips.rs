@@ -28,7 +28,7 @@ pub(crate) fn hang(hangs: &mut Hangs, mouth: &Mouth, planned: Place, share: f32,
     let turned = |it: Vec3| mouth.head.turn * (mouth.head.scale * it);
     let along = turned(upper.lerp(lower, LOWER)) * share;
     let apart = |it: &[Vec3; 2]| (mouth.head.scale * (it[0] - it[1])).length();
-    let ahead = turned(mouth.rest[0].midpoint(mouth.rest[1])) - turned(Vec3::ZERO);
+    let ahead = turned(mouth.rest[0].midpoint(mouth.rest[1]));
     // It is long the way that looks most out of her mouth.
     let way = [Vec3::X, Vec3::Y, Vec3::Z]
         .into_iter()
