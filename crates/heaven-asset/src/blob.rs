@@ -126,6 +126,12 @@ impl Blobs {
         self.entries.contains_key(name)
     }
 
+    /// Whether it came with this array, also when only the header went along in a packed game. That names them all in `"had"`, because some
+    /// questions are about what there was and not about what is in it.
+    pub fn had(&self, name: &str) -> bool {
+        self.has(name) || self.header["had"].as_array().is_some_and(|it| it.iter().any(|it| it == name))
+    }
+
     pub fn names(&self) -> impl Iterator<Item = (&str, &Entry)> {
         self.entries.iter().map(|(name, entry)| (name.as_str(), entry))
     }
@@ -282,6 +288,17 @@ impl Writer {
     }
 }
 
+/// What a file says about itself, without its arrays, and which ones it had.
+pub fn bare(from: &Path, to: &Path) -> Result<()> {
+    let file = Blobs::open(from)?;
+    let mut about = file.header.clone();
+    if let Some(about) = about.as_object_mut() {
+        about.retain(|key, _| !matches!(key.as_str(), "kind" | "blobs"));
+        about.insert("had".into(), file.entries.keys().cloned().collect());
+    }
+    Writer::default().save(to, file.kind(), &about)
+}
+
 /// Writes the same file with its arrays packed, for [`Blobs::open`] to read as before. `level` is that of zstd, up to 22: more takes longer
 /// here and not when it is read. What hardly gets smaller stays as it is. Every array is read back before this says that it went well.
 pub fn press(from: &Path, to: &Path, level: i32) -> Result<()> {
@@ -338,6 +355,19 @@ mod tests {
         assert_eq!(mem.header::<Header>().unwrap(), Header { name: "InMemory".into() });
         assert_eq!(mem.get::<[f32; 3]>("points").unwrap(), points);
         assert_eq!(mem.get::<u8>("odd").unwrap(), [7, 8, 9]);
+    }
+
+    #[test]
+    fn a_bare_header_still_says_what_there_was() {
+        let folder = std::env::temp_dir().join(format!("heaven-bare-{}", std::process::id()));
+        let (whole, header) = (folder.join("whole.heav"), folder.join("bare.heav"));
+        Writer::default().put("dna", "u8", &[1u8; 5000]).save(&whole, "skin", &Header { name: "Face".into() }).unwrap();
+        bare(&whole, &header).unwrap();
+        let file = Blobs::open(&header).unwrap();
+        assert_eq!((file.kind(), file.header::<Header>().unwrap().name.as_str()), ("skin", "Face"));
+        assert!(!file.has("dna") && file.had("dna") && !file.had("covers") && Blobs::open(&whole).unwrap().had("dna"));
+        assert!(header.metadata().unwrap().len() < 200);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

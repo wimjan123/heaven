@@ -345,7 +345,7 @@ impl Fresh {
         let Some(face) = pieces.iter().find(|it| it.part.name == "Face") else { return Ok(Vec::new()) };
         let mut cloths = Vec::new();
         for piece in pieces.iter().filter(|it| it.part.visible && it.part.when.is_empty() && it.part.class == "ChaosClothComponent") {
-            if store.raw(&piece.part.asset)?.has("covers_face") {
+            if store.raw(&piece.part.asset)?.had("covers_face") {
                 cloths.push(piece.part.asset.as_str());
             }
         }

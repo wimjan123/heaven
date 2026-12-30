@@ -329,7 +329,7 @@ impl Store {
 
     /// The rig of a face. One that came without muscles gets those of `like`.
     pub fn face(&self, name: &str, like: &str) -> Result<pack::Rig> {
-        if like.is_empty() || self.raw(name)?.has("dna") {
+        if like.is_empty() || self.raw(name)?.had("dna") {
             return self.rig(name);
         }
         let path = self.baked_path(name, &format!("{:016x}.like", short(format!("{} {} 1", self.stamp(name)?, self.stamp(like)?))));
