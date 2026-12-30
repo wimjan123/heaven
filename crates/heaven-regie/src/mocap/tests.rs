@@ -202,6 +202,7 @@ fn a_recording_of_everything_at_once() {
     let now = told(&url, "clock")["now"].as_f64().unwrap();
     let seen = json!([{ "at": now, "image": vec![[0.5, 0.5, 1.0]; 33], "world": vec![[0.0, 0.0, 0.0]; 33] }]).to_string();
     assert_eq!(ask(&url, "pose?me=a", Some(seen.as_bytes())).0, 200);
+    assert!(mocap.body().is_some_and(|it| it.stance().is_none()), "all points in one place stand no way");
     let began = Instant::now();
     until(&mut mocap, "a second", |_, _| began.elapsed() > Duration::from_millis(1000));
     mocap.stop(90);

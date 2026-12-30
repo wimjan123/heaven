@@ -44,7 +44,7 @@ pub use gait::Gait;
 pub use ground::Ground;
 /// Somebody whom a vehicle carries.
 pub use heaven_anim::{
-    Place as Stands,
+    Place as Stands, Watched,
     grasp::Shape as FingerShape,
     mount::{Fist, Holds, Mount},
 };

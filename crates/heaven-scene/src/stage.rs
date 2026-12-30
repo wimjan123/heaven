@@ -203,7 +203,7 @@ pub struct Stage {
     /// How somebody who leads the player heeds him, on top of her strip.
     pub reacts: Option<Reacts>,
     reaction: Reaction,
-    /// The face of somebody who performs right now, instead of the one of the staging.
+    /// Somebody who performs right now, instead of the staging.
     pub performed: Option<Performed>,
     /// The second of the strip in which she did so last.
     reacted: f64,
@@ -558,7 +558,7 @@ impl Stage {
         // Somebody may come into a scene right in front of the lens.
         frame.hides = 0.0;
         if let Some(live) = &self.performed
-            && self.plan.learn(live.curves.keys().map(String::as_str))
+            && self.plan.learn(live.curves.iter().flatten().map(|it| it.0.as_str()))
         {
             let worn = self.bodies.iter_mut().chain(self.closets.iter_mut().flat_map(|it| it.others.values_mut()));
             worn.flatten().for_each(|body| body.follows(self.plan.controls()));
@@ -1201,13 +1201,13 @@ impl Stage {
         self.moment.lamps.iter_mut().zip(&self.shines).filter(|it| holds(&it.1.0)).for_each(|(it, _)| it.place.at += by);
     }
 
-    /// Gives somebody the face that is performed now, and the head on top of how she was staged.
+    /// Gives somebody what is performed now, on top of how she was staged.
     fn perform(&mut self) {
         let Some(live) = &self.performed else { return };
         let Some((index, about)) = self.plan.cast().enumerate().find(|(_, it)| it.name == live.who) else { return };
         let person = &mut self.moment.people[index];
         live.lay(self.plan.controls(), &mut person.face);
-        if live.head == Quat::IDENTITY || person.body.is_empty() {
+        if live.head.is_none() && live.body.is_none() || person.body.is_empty() {
             return;
         }
         self.built.resize_with(self.plan.cast().len(), || None);
@@ -1215,7 +1215,7 @@ impl Stage {
         let Some(built) = &self.built[index] else { return };
         let before = built.pose(&person.body);
         let mut pose = before.clone();
-        live.turn(&built.human, &mut pose);
+        live.pose(&built.human, &mut pose);
         built.put(&pose, &before, &mut person.body);
     }
 

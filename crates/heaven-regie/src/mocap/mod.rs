@@ -1,6 +1,7 @@
 //! Motion capture in Regie: a face from an iPhone with Live Link Face and a body from any camera that a browser has, both live, recorded
 //! together on the time of the scene, and handed over to an agent as a folder with a description.
 
+pub mod body;
 pub mod livelink;
 pub mod phone;
 pub mod store;
@@ -17,6 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use glam::Quat;
+use heaven_scene::Watched;
 use rune::Waker;
 
 use livelink::{Face, Rest};
@@ -212,6 +215,8 @@ pub struct Mocap {
     pub phone_films: bool,
     /// How the performer looks at rest. None before the first face.
     pub rest: Option<Rest>,
+    /// How whoever looked straight ahead stood before the camera of the body.
+    level: Quat,
     pub phase: Phase,
     closing: Vec<Closing>,
     /// When each recording of this session had its zero.
@@ -235,6 +240,7 @@ impl Mocap {
             no_camera: None,
             phone_films: true,
             rest: None,
+            level: Quat::IDENTITY,
             phase: Phase::Idle,
             closing: Vec::new(),
             zeros: Vec::new(),
@@ -334,11 +340,26 @@ impl Mocap {
         open(&self.shared.faces).times.iter().filter(|it| now - **it <= 1.0).count()
     }
 
-    /// The face as it is now is at rest and looks straight ahead.
+    /// The face as it is now is at rest, and whoever performs stands upright and looks straight ahead. Says whether there was anybody.
     pub fn calibrate(&mut self) -> bool {
-        let Some(Sample { face, .. }) = self.face() else { return false };
-        self.rest = Some(Rest { head: face.head, face: Some(face) });
-        true
+        let stance = self.web.as_ref().and_then(|it| it.body()?.1.stance());
+        self.level = stance.unwrap_or(self.level);
+        if let Some(Sample { face, .. }) = self.face() {
+            self.rest = Some(Rest { head: face.head, face: Some(face) });
+            return true;
+        }
+        stance.is_some()
+    }
+
+    /// The body as it is now, against how it stood straight.
+    pub fn body(&self) -> Option<Watched> {
+        Some(self.web.as_ref()?.body()?.1.turned(self.level.conjugate()))
+    }
+
+    /// When the last face or body was there.
+    pub fn newest(&self) -> f64 {
+        let body = self.web.as_ref().and_then(|it| it.body()).map_or(0.0, |it| it.0);
+        self.face().map_or(0.0, |it| it.at).max(body)
     }
 
     /// The numbers of a face and the turn of its head, against the rest of whoever performs.
@@ -452,7 +473,7 @@ impl Mocap {
         if !seen.is_empty() {
             match store::write_pose(&take.path("pose.json"), &seen, zero, seconds) {
                 Ok(0) => {}
-                Ok(frames) => take.pose = Some(PoseFile { file: "pose.json".into(), frames }),
+                Ok(frames) => take.pose = Some(PoseFile { file: "pose.json".into(), frames, level: self.level.to_array() }),
                 Err(why) => take.problems.push(format!("Het skelet is niet bewaard: {why:#}")),
             }
         }

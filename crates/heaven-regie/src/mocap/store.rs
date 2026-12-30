@@ -94,6 +94,14 @@ pub struct CameraFile {
 pub struct PoseFile {
     pub file: String,
     pub frames: u32,
+    /// How somebody stood in it who stands upright and looks straight ahead, as a quaternion with X to her left, Y back and Z up. The points
+    /// are as the camera has them.
+    #[serde(default = "level")]
+    pub level: [f32; 4],
+}
+
+fn level() -> [f32; 4] {
+    glam::Quat::IDENTITY.to_array()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

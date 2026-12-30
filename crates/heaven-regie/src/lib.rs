@@ -628,10 +628,11 @@ mod tests {
         rt.state.mocap.sees(face(0.0));
         rt.frame(0.016);
         rt.state.mocap.sees(face(0.5));
-        let live = rt.state.face_at(0).unwrap();
-        assert_eq!((live.who.as_str(), live.values[0], live.head), ("A", 0.5, [0.5, 0.0, 0.0]));
+        let live = rt.state.live_at(0).unwrap();
+        let own = live.face.unwrap();
+        assert_eq!((live.who.as_str(), own.values[0], own.head, live.body), ("A", 0.5, [0.5, 0.0, 0.0], None));
         rt.state.live = false;
-        assert!(rt.state.face_at(0).is_none());
+        assert!(rt.state.live_at(0).is_none());
         rt.state.live = true;
 
         // While it counts down nobody can go elsewhere by accident, and Escape ends it without a folder.
@@ -673,8 +674,8 @@ mod tests {
         };
         tap(&mut rt, "take-play");
         assert!(rt.state.playing && rt.state.replay.is_some());
-        let half = rt.state.face_at(55).unwrap();
-        assert!(half.who == "B" && (half.values[0] - 0.5).abs() < 1e-3, "{half:?}");
+        let half = rt.state.live_at(55).unwrap();
+        assert!(half.who == "B" && (half.face.as_ref().unwrap().values[0] - 0.5).abs() < 1e-3, "{half:?}");
         rt.frame(2.0);
         rt.frame(0.016);
         assert!(!rt.state.playing && rt.state.replay.is_none());
@@ -690,7 +691,7 @@ mod tests {
 
         // Somewhere else she has her own face again.
         rt.state.set_tab(app::SidebarTab::Camera);
-        assert!(rt.state.face_at(0).is_none());
+        assert!(rt.state.live_at(0).is_none());
         rt.state.mocap.quit(0);
         let _ = fs::remove_dir_all(&dir);
     }

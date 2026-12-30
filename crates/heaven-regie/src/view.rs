@@ -816,6 +816,7 @@ fn mocap_panel(s: &RegieApp) -> El {
 
     // The phone.
     let has_face = sample.is_some();
+    let has_body = s.mocap.body().is_some();
     let says = match (&status.link, has_face) {
         (_, true) => {
             let battery = status.battery.map_or_else(String::new, |it| format!("  ·  {:.0}%", it * 100.0));
@@ -826,6 +827,14 @@ fn mocap_panel(s: &RegieApp) -> El {
         (Link::Fails(_), _) => "Niet verbonden".into(),
         (Link::Off, _) => "Vul het adres in".into(),
     };
+    let calibrate = || {
+        btn("mocap-calibrate", "Kalibreer", false, false, (has_face || has_body) && !busy).on_press(|s: &mut RegieApp| {
+            // All of a recording counts from one rest.
+            if !s.mocap.is_busy() && s.mocap.calibrate() {
+                s.status = "Gekalibreerd op hoe je nu staat en kijkt".into();
+            }
+        })
+    };
     let mut phone = col().key("mocap-phone").w_full().gap(6.0).child(source(has_face, s.mocap.address.is_some(), "iPhone", says));
     if status.hot {
         phone = phone.child(text("De iPhone is te warm en slaat beelden over. Laat hem even afkoelen.").font(dim_style()).color(GOLD).wrap());
@@ -833,15 +842,15 @@ fn mocap_panel(s: &RegieApp) -> El {
     if status.link == Link::On || has_face {
         let own = sample.as_ref().map(|it| (it.face.names.clone(), s.mocap.off(&it.face)));
         let turned = own.as_ref().map(|(names, (values, head))| (&names[..], &values[..], *head));
-        let neutral = btn("mocap-calibrate", "Kalibreer", false, false, has_face && !busy).on_press(|s: &mut RegieApp| {
-            // All of a recording counts from one rest.
-            if !s.mocap.is_busy() && s.mocap.calibrate() {
-                s.status = "Gekalibreerd op je rustgezicht".into();
-            }
-        });
-        phone = phone.child(row().w_full().items_center().gap(12.0).child(canvas(draw_face(turned, 88.0, 88.0)).key("mocap-face").w(88.0).h(88.0)).child(
-            col().grow(1.0).gap(6.0).child(text("Kijk recht vooruit met een ontspannen gezicht:").font(dim_style()).color(TEXT_DIM).wrap()).child(neutral),
-        ));
+        phone = phone.child(
+            row().w_full().items_center().gap(12.0).child(canvas(draw_face(turned, 88.0, 88.0)).key("mocap-face").w(88.0).h(88.0)).child(
+                col()
+                    .grow(1.0)
+                    .gap(6.0)
+                    .child(text("Sta en kijk recht vooruit, met een ontspannen gezicht:").font(dim_style()).color(TEXT_DIM).wrap())
+                    .child(calibrate()),
+            ),
+        );
     } else {
         if let Link::Fails(why) = &status.link {
             phone = phone.child(text(why.clone()).font(dim_style()).color(GOLD).wrap());
@@ -889,6 +898,10 @@ fn mocap_panel(s: &RegieApp) -> El {
         camera = camera.child(copy);
     }
 
+    if has_body && status.link != Link::On && !has_face {
+        camera = camera.child(calibrate().w_full());
+    }
+
     // What is recorded, and for whom.
     let has_people = s.plan.as_ref().is_some_and(|it| !it.people.is_empty());
     let mut who =
@@ -897,12 +910,23 @@ fn mocap_panel(s: &RegieApp) -> El {
     if has_people && !busy {
         who = who.on_press(|s: &mut RegieApp| s.open_menu = if s.open_menu == Some(OpenMenu::Performer) { None } else { Some(OpenMenu::Performer) });
     }
-    let live = btn("mocap-live", if s.live { "Live aan" } else { "Live uit" }, s.live, false, true).on_press(|s: &mut RegieApp| {
-        s.live = !s.live;
-        if !s.live && s.is_ready() && !s.playing {
-            s.send_draw(s.frame, true);
-        }
-    });
+    // One toggle for each part of her that follows whoever performs.
+    let part = |key: &'static str, name: &'static str, on: bool, of: fn(&mut RegieApp) -> &mut bool| {
+        btn(key, name, on, false, true).grow(1.0).on_press(move |s: &mut RegieApp| {
+            let on = of(s);
+            *on = !*on;
+            if !*on && s.is_ready() && !s.playing {
+                s.send_draw(s.frame, true);
+            }
+        })
+    };
+    let live = row()
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .child(text("Live").font(dim_style()).color(TEXT_DIM))
+        .child(part("mocap-live", "Gezicht", s.live, |s| &mut s.live))
+        .child(part("mocap-body", "Lichaam", s.live_body, |s| &mut s.live_body));
     let mut along = btn("mocap-along", "Scène speelt mee", s.along, false, !busy).grow(1.0);
     let mut films = btn("mocap-films", "Ook op iPhone", s.mocap.phone_films, false, !busy).grow(1.0);
     if !busy {
@@ -973,7 +997,8 @@ fn mocap_panel(s: &RegieApp) -> El {
                 .scroll(ScrollSpec::default())
                 .child(phone)
                 .child(camera)
-                .child(row().w_full().gap(6.0).child(who).child(live))
+                .child(row().w_full().child(who))
+                .child(live)
                 .child(row().w_full().gap(6.0).child(along).child(films))
                 .child(heading)
                 .child(list),
@@ -983,7 +1008,7 @@ fn mocap_panel(s: &RegieApp) -> El {
 
 fn take_details(s: &RegieApp, take: &crate::mocap::store::Take, busy: bool) -> El {
     let playing = s.replay.as_ref().is_some_and(|it| it.id == take.id);
-    let can_play = take.face.is_some() && s.is_ready() && !busy;
+    let can_play = (take.face.is_some() || take.pose.is_some()) && s.is_ready() && !busy;
     let mut play = btn("take-play", if playing { "Stop" } else { "Bekijk" }, playing, false, can_play).grow(1.0);
     if can_play {
         play = play.on_press(|s: &mut RegieApp, tx: &mut Tx| s.play_take(tx));

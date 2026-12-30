@@ -17,6 +17,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use heaven_scene::Watched;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,7 +27,7 @@ use zune_jpeg::{
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
 };
 
-use super::{Event, Shared, store, store::CameraFile};
+use super::{Event, Shared, body::Steady, store, store::CameraFile};
 
 const PORT: u16 = 7413;
 const PAGE: &str = include_str!("camera.html");
@@ -129,6 +130,9 @@ struct State {
     last: Option<f64>,
     size: [u32; 2],
     pose: Option<Seen>,
+    /// The same body, calm enough to put on somebody.
+    body: Option<(f64, Watched)>,
+    steady: Steady,
     /// Everything that was seen during a recording.
     kept: Option<Vec<Seen>>,
     address: Address,
@@ -240,6 +244,12 @@ impl Web {
     pub fn pose(&self) -> Option<Seen> {
         let now = self.state.shared.now();
         self.state.with(|it| it.pose.clone().filter(|it| now - it.at < SLOW))
+    }
+
+    /// The body as it is now, and when that was.
+    pub fn body(&self) -> Option<(f64, Watched)> {
+        let now = self.state.shared.now();
+        self.state.with(|it| it.body.filter(|it| now - it.0 < SLOW))
     }
 
     /// Lets the page film into this folder until [`Web::stop`].
@@ -565,6 +575,9 @@ fn answer(desk: &Desk, asked: &Request) -> Result<Answer> {
             let seen: Vec<Seen> = serde_json::from_slice(&asked.body)?;
             ensure!(seen.iter().all(|it| it.at.is_finite() && it.image.len() <= 64 && it.world.len() <= 64), "geen lichaam");
             desk.with(|it| {
+                for one in &seen {
+                    it.body = one.watched().map(|body| (one.at, it.steady.step(one.at, body)));
+                }
                 it.pose = seen.last().cloned();
                 if let Some(kept) = &mut it.kept {
                     kept.extend(seen);

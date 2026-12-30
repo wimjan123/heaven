@@ -7,15 +7,16 @@ use std::{
     time::Duration,
 };
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use rune::native_surface::NativeSurface;
 use rune::{ClipboardContent, Drag, Key, KeyEvent, Mods, Phase, PointerButton, TextEdit, Tx, Waker, WheelEvent};
 
 use crate::{
     audio::AudioPlayer,
-    engine::{DrawRequest, LiveFace, RenderBackend, RenderEvent},
+    engine::{DrawRequest, Live, LiveFace, RenderBackend, RenderEvent},
     mocap::{
-        Mocap, News, Piece,
+        Mocap, News, Piece, Sample,
+        body::Moves,
         store::{self, Take, Track},
     },
     model::{
@@ -55,7 +56,9 @@ pub struct Replay {
     pub id: String,
     begin: u32,
     end: u32,
-    track: Track,
+    track: Option<Track>,
+    moves: Option<Moves>,
+    level: Quat,
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +158,8 @@ pub struct RegieApp {
     pub performer: Option<String>,
     /// The live face is on her in the picture.
     pub live: bool,
+    /// And so is the body, as far as the camera sees it.
+    pub live_body: bool,
     /// The scene plays while somebody records.
     pub along: bool,
     pub takes: Vec<Take>,
@@ -271,6 +276,7 @@ impl RegieApp {
             mocap_view: MocapView::Scene,
             performer: None,
             live: true,
+            live_body: true,
             along: true,
             takes: Vec::new(),
             active_take: None,
@@ -610,7 +616,7 @@ impl RegieApp {
                 self.view = Some(shot);
                 self.last_pixels = Some(pixels);
                 self.displayed_camera = request.camera;
-                self.displayed_face = request.face.is_some();
+                self.displayed_face = request.live.is_some();
                 if let Some(distance) = distance {
                     self.focus_at(&request, distance);
                 }
@@ -619,7 +625,7 @@ impl RegieApp {
                 if let Some(pending) = self.pending_note.as_ref()
                     && shot_frame == pending.start
                     && request.camera == pending.camera
-                    && request.face.is_none()
+                    && request.live.is_none()
                     && let Some(tx) = tx.as_deref_mut()
                 {
                     self.commit_pending_note(tx);
@@ -669,7 +675,7 @@ impl RegieApp {
         // The point is only where it was in the picture that somebody clicked in.
         self.measuring = self.measuring.filter(|it| it.frame == frame && it.camera == camera);
         let measure = self.measuring.map(|it| it.at);
-        let req = DrawRequest { generation: self.generation, frame, camera, still, quality: self.quality, measure, face: self.face_at(frame) };
+        let req = DrawRequest { generation: self.generation, frame, camera, still, quality: self.quality, measure, live: self.live_at(frame) };
         if self.in_flight {
             self.queued_draw = Some(req);
         } else {
@@ -1576,20 +1582,27 @@ impl RegieApp {
     }
 
     /// The face that somebody of the cast has in this frame, when it is not her own.
-    pub(crate) fn face_at(&self, frame: u32) -> Option<LiveFace> {
+    pub(crate) fn live_at(&self, frame: u32) -> Option<Live> {
         if self.tab != SidebarTab::Mocap {
             return None;
         }
         let who = self.performer.clone()?;
-        if let Some(replay) = &self.replay {
-            let fps = self.plan.as_ref()?.fps.max(1);
-            let row = (frame.saturating_sub(replay.begin) * store::RATE / fps) as usize;
-            let (values, head) = replay.track.rows.get(row).or(replay.track.rows.last())?;
-            return Some(LiveFace { who, names: replay.track.names.clone(), values: values.clone(), head: *head });
-        }
-        let face = self.mocap.face().filter(|_| self.live)?.face;
-        let (values, head) = self.mocap.off(&face);
-        Some(LiveFace { who, names: face.names, values, head })
+        let (face, body) = if let Some(replay) = &self.replay {
+            let second = f64::from(frame.saturating_sub(replay.begin)) / f64::from(self.plan.as_ref()?.fps.max(1));
+            let row = (second * f64::from(store::RATE)).round() as usize;
+            let face = replay.track.as_ref().and_then(|track| {
+                let (values, head) = track.rows.get(row).or(track.rows.last())?;
+                Some(LiveFace { names: track.names.clone(), values: values.clone(), head: *head })
+            });
+            (face, replay.moves.as_ref().and_then(|it| it.at(second)).map(|it| it.turned(replay.level.conjugate())))
+        } else {
+            let face = self.mocap.face().filter(|_| self.live).map(|Sample { face, .. }| {
+                let (values, head) = self.mocap.off(&face);
+                LiveFace { names: face.names, values, head }
+            });
+            (face, self.mocap.body().filter(|_| self.live_body))
+        };
+        (face.is_some() || body.is_some()).then(|| Live { who, face, body: body.map(Arc::new) })
     }
 
     fn poll_mocap(&mut self, tx: &mut Tx) -> bool {
@@ -1625,9 +1638,9 @@ impl RegieApp {
         }
         if self.tab == SidebarTab::Mocap {
             // A picture with the newest face, as soon as the one before is there.
-            let newest = self.mocap.face().map_or(0.0, |it| it.at);
+            let newest = self.mocap.newest();
             if newest > self.drawn_face
-                && self.live
+                && (self.live || self.live_body)
                 && self.replay.is_none()
                 && self.is_ready()
                 && !self.playing
@@ -1722,16 +1735,21 @@ impl RegieApp {
             return;
         }
         let Some(take) = self.take().cloned() else { return };
-        let Some(face) = take.face.as_ref().filter(|_| self.is_ready() && !self.mocap.is_busy()) else { return };
-        match Track::read(&take.path(&face.file)) {
-            Ok(track) => {
+        if !self.is_free() {
+            return;
+        }
+        let track = take.face.as_ref().map(|it| Track::read(&take.path(&it.file))).transpose();
+        let moves = take.pose.as_ref().map(|it| Moves::read(&take.path(&it.file))).transpose();
+        match track.and_then(|track| Ok((track, moves?))) {
+            Ok((track, moves)) => {
+                let level = take.pose.as_ref().map_or(Quat::IDENTITY, |it| Quat::from_array(it.level).normalize());
                 let frames = (take.seconds * f64::from(take.fps)).round() as u32;
                 self.seek(take.begin, false);
                 if let Some(who) = take.who.filter(|who| self.plan.as_ref().is_some_and(|it| it.people.contains(who))) {
                     self.performer = Some(who);
                 }
                 self.mocap_view = MocapView::Scene;
-                self.replay = Some(Replay { id: take.id, begin: take.begin, end: take.begin + frames, track });
+                self.replay = Some(Replay { id: take.id, begin: take.begin, end: take.begin + frames, track, moves, level });
                 self.toggle_play(tx);
             }
             Err(why) => self.status = format!("De opname is niet te lezen: {why:#}"),

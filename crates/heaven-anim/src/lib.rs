@@ -38,6 +38,7 @@ mod stroll;
 pub mod swing;
 mod take;
 pub mod walk;
+pub mod watched;
 pub mod whole;
 
 pub use human::{AHEAD, FINGERS, Human, LEFT, RIGHT, heading};
@@ -52,3 +53,4 @@ pub use roles::{Part, Roles};
 pub use skeleton::{Binding, Follow, Pose, Posed, Skeleton, Socket};
 pub use stroll::Stroll;
 pub use take::{Take, Touch};
+pub use watched::Watched;

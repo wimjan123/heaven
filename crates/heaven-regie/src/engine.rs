@@ -18,7 +18,7 @@ use heaven_gpu::Gpu;
 use heaven_play::{Host, Session, Shot};
 use heaven_render::{Camera, Frame, Readbacks};
 use heaven_scene::{
-    Atlas, Performed,
+    Atlas, Performed, Watched,
     plan::{Moment, Plan, View},
 };
 use rune::Waker;
@@ -31,10 +31,9 @@ const READBACK_SLOTS: usize = 2;
 /// Somebody who comes no further than this many metres within a shot stays about where she is.
 const STAYS: f32 = 3.0;
 
-/// A face of somebody who performs, on one of the cast.
+/// The face of somebody who performs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveFace {
-    pub who: String,
     /// Controls of a MetaHuman or shapes of ARKit, each with its value.
     pub names: Arc<[String]>,
     pub values: Arc<[f32]>,
@@ -42,16 +41,26 @@ pub struct LiveFace {
     pub head: [f32; 3],
 }
 
-impl LiveFace {
+/// Somebody who performs, on one of the cast.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Live {
+    pub who: String,
+    pub face: Option<LiveFace>,
+    pub body: Option<Arc<Watched>>,
+}
+
+impl Live {
     fn performed(&self, controls: &Controls) -> Performed {
-        let mut curves = std::collections::BTreeMap::new();
-        for (name, value) in self.names.iter().zip(self.values.iter()) {
-            controls.add(name, *value, 0, 1, &mut curves);
-        }
-        let [aside, up, over] = self.head;
+        let curves = self.face.as_ref().map(|face| {
+            let mut curves = std::collections::BTreeMap::new();
+            for (name, value) in face.names.iter().zip(face.values.iter()) {
+                controls.add(name, *value, 0, 1, &mut curves);
+            }
+            curves.into_iter().map(|(name, row)| (name, row[0])).collect()
+        });
         // The same way around as the reader of recordings has it.
-        let head = Quat::from_euler(EulerRot::ZXY, aside, -up, over);
-        Performed { who: self.who.clone(), curves: curves.into_iter().map(|(name, row)| (name, row[0])).collect(), head }
+        let head = self.face.as_ref().map(|it| Quat::from_euler(EulerRot::ZXY, it.head[0], -it.head[1], it.head[2]));
+        Performed { who: self.who.clone(), curves, head, body: self.body.as_deref().copied() }
     }
 }
 
@@ -64,8 +73,8 @@ pub struct DrawRequest {
     pub quality: Preview,
     /// A point in the picture, in shares of it from the top left, that somebody wants to know the distance to.
     pub measure: Option<[f32; 2]>,
-    /// A face that replaces the one of the staging.
-    pub face: Option<LiveFace>,
+    /// Somebody who performs instead of the staging.
+    pub live: Option<Live>,
 }
 
 #[derive(Clone, Debug)]
@@ -470,7 +479,7 @@ fn draw_one(
     } else {
         None
     };
-    open.stage.performed = req.face.as_ref().map(|it| it.performed(controls));
+    open.stage.performed = req.live.as_ref().map(|it| it.performed(controls));
     open.stage.frame(at, frame);
     frame.words.clear();
     let original = stands.unwrap_or(frame.camera);
