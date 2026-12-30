@@ -653,6 +653,7 @@ fn tracks_bar(s: &RegieApp, cx: &mut Cx<RegieApp>) -> El {
                 timeline = timeline.child(
                     el().absolute(x0 + 5.0, 72.0)
                         .w((bw - 10.0).max(1.0))
+                        .clip_x()
                         .child(text(beat.id.replace('_', " ")).font(TextStyle::new(11.0, 500.0)).color(rgb(0xdc, 0xf0, 0xee)).max_lines(1).ellipsis("…")),
                 );
             }
@@ -671,7 +672,7 @@ fn tracks_bar(s: &RegieApp, cx: &mut Cx<RegieApp>) -> El {
                     format!("C{} FP", i + 1)
                 };
                 timeline = timeline.child(
-                    el().absolute(x0 + 5.0, 102.0).w((cw - 8.0).max(1.0)).child(
+                    el().absolute(x0 + 5.0, 102.0).w((cw - 8.0).max(1.0)).clip_x().child(
                         text(tag)
                             .font(TextStyle::new(10.0, 600.0).mono())
                             .color(if cut.directed { rgb(0xff, 0xd8, 0xb8) } else { rgb(0xbe, 0xdd, 0xf2) })

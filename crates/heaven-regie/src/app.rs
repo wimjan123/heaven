@@ -328,7 +328,7 @@ impl RegieApp {
 
         // 2. Drain events from the background render worker.
         for event in self.backend.drain_events() {
-            if self.handle_render_event(event, tx) {
+            if self.handle_render_event(event, Some(tx)) {
                 changed = true;
             }
         }
@@ -384,7 +384,25 @@ impl RegieApp {
         changed
     }
 
-    fn handle_render_event(&mut self, event: RenderEvent, tx: &mut Tx) -> bool {
+    /// Block until the initial scene finishes loading and renders its first frame (for headless captures).
+    pub fn wait_for_initial_frame(&mut self, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while self.view.is_none() && std::time::Instant::now() < deadline {
+            let mut failed = false;
+            for event in self.backend.drain_events() {
+                if matches!(event, RenderEvent::Failed { .. }) {
+                    failed = true;
+                }
+                self.handle_render_event(event, None);
+            }
+            if failed || self.view.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn handle_render_event(&mut self, event: RenderEvent, mut tx: Option<&mut Tx>) -> bool {
         match event {
             RenderEvent::Progress { generation, text } => {
                 if generation != self.generation || self.plan.is_some() {
@@ -454,12 +472,16 @@ impl RegieApp {
                 self.last_pixels = Some(pixels);
                 self.displayed_camera = request.camera;
 
-                if self.pending_note.is_some() {
+                if self.pending_note.is_some()
+                    && let Some(tx) = tx.as_deref_mut()
+                {
                     self.commit_pending_note(tx);
                 }
                 if self.autoplay {
                     self.autoplay = false;
-                    self.toggle_play(tx);
+                    if let Some(tx) = tx.as_deref_mut() {
+                        self.toggle_play(tx);
+                    }
                 } else if self.settle_left > 0
                     && !self.playing
                     && self.pending_note.is_none()

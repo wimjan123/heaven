@@ -97,7 +97,10 @@ pub fn run(host: &Host, mut config: Config) -> Result<()> {
     let audio = AudioPlayer::open();
     let title = format!("Regie  /  {}", config.game);
     let rune_args = std::mem::take(&mut config.rune_args);
-    let state = RegieApp::new(host.root.clone(), folder, config, surface, backend, audio)?;
+    let mut state = RegieApp::new(host.root.clone(), folder, config, surface, backend, audio)?;
+    if rune_args.iter().any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--video" | "--out" | "--strip")) {
+        state.wait_for_initial_frame(std::time::Duration::from_secs(180));
+    }
 
     let spec = AppSpec {
         min_size: Some((1020.0, 660.0)),

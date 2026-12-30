@@ -180,18 +180,54 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
             last_camera = None;
             if let Some((program, args)) = prepare_scene.split_first() {
                 shared.push_event(RenderEvent::Progress { generation, text: "De bewegingen en de tijdlijn voorbereiden…".into() });
-                match std::process::Command::new(program).args(args).arg(&scene).current_dir(&host.root).output() {
-                    Ok(out) if out.status.success() => {}
-                    Ok(out) => {
-                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        let message = if stderr.is_empty() { format!("Voorbereiden van {scene} mislukt (exit {}).", out.status) } else { stderr };
-                        shared.push_event(RenderEvent::Failed { generation, message });
-                        continue;
-                    }
+                let child = std::process::Command::new(program)
+                    .args(args)
+                    .arg(&scene)
+                    .current_dir(&host.root)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn();
+                let mut prepared_ok = false;
+                match child {
+                    Ok(mut child) => loop {
+                        let (quit, superseded) = shared.mailbox.lock().map_or((true, false), |b| (b.quit, b.open.is_some()));
+                        if quit || superseded {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            if quit {
+                                return;
+                            }
+                            break;
+                        }
+                        match child.try_wait() {
+                            Ok(Some(status)) if status.success() => {
+                                prepared_ok = true;
+                                break;
+                            }
+                            Ok(Some(status)) => {
+                                let mut stderr = String::new();
+                                if let Some(mut err) = child.stderr.take() {
+                                    use std::io::Read;
+                                    let _ = err.read_to_string(&mut stderr);
+                                }
+                                let stderr = stderr.trim();
+                                let message = if stderr.is_empty() { format!("Voorbereiden van {scene} mislukt (exit {status}).") } else { stderr.to_string() };
+                                shared.push_event(RenderEvent::Failed { generation, message });
+                                break;
+                            }
+                            Ok(None) => thread::sleep(std::time::Duration::from_millis(25)),
+                            Err(why) => {
+                                shared.push_event(RenderEvent::Failed { generation, message: format!("Wachten op {program} mislukt: {why}") });
+                                break;
+                            }
+                        }
+                    },
                     Err(why) => {
                         shared.push_event(RenderEvent::Failed { generation, message: format!("Kan {program} niet starten: {why}") });
-                        continue;
                     }
+                }
+                if !prepared_ok {
+                    continue;
                 }
             }
             shared.push_event(RenderEvent::Progress { generation, text: "Scène en geluid laden. De eerste keer kan dit enkele minuten duren.".into() });
@@ -268,12 +304,24 @@ fn open_scene_on_session(
     Ok((summary, audio, audio_error))
 }
 
+/// Compare consecutive camera views using velocity continuity so smooth high-speed
+/// motion (like downhill movement) is not misclassified as a sequence of cuts.
+fn is_view_cut(prev: &heaven_scene::plan::View, curr: &heaven_scene::plan::View, prev_delta: Option<glam::Vec3>) -> bool {
+    let delta = curr.at - prev.at;
+    let position_jump = match prev_delta {
+        Some(before) => (delta - before).length() > 0.5,
+        None => delta.length() > 0.6,
+    };
+    position_jump || curr.turn.angle_between(prev.turn) > 0.35 || (curr.fov - prev.fov).abs() > 8.0
+}
+
 /// Scan the planned camera strip to find every camera cut and directed/first-person transition.
 fn detect_camera_cuts(plan: &heaven_scene::plan::Plan) -> Vec<CutSummary> {
     let fps = plan.fps();
     let frames = plan.frames();
     let mut cuts = Vec::new();
     let mut prev_view: Option<heaven_scene::plan::View> = None;
+    let mut prev_delta: Option<glam::Vec3> = None;
     let mut prev_directed: Option<bool> = None;
     let mut prev_place: Option<String> = None;
     for frame in 0..frames {
@@ -285,12 +333,15 @@ fn detect_camera_cuts(plan: &heaven_scene::plan::Plan) -> Vec<CutSummary> {
             || prev_directed != Some(directed)
             || prev_place.as_deref() != Some(place)
             || match (prev_view.as_ref(), view.as_ref()) {
-                (Some(prev), Some(curr)) => curr.cuts(prev),
+                (Some(prev), Some(curr)) => is_view_cut(prev, curr, prev_delta),
                 (None, Some(_)) | (Some(_), None) => true,
                 (None, None) => false,
             };
         if is_cut {
             cuts.push(CutSummary { frame, directed, fov: view.as_ref().map_or(0.0, |v| v.fov) });
+            prev_delta = None;
+        } else if let (Some(prev), Some(curr)) = (prev_view.as_ref(), view.as_ref()) {
+            prev_delta = Some(curr.at - prev.at);
         }
         prev_view = view;
         prev_directed = Some(directed);
@@ -370,4 +421,33 @@ fn draw_one(
         view: CameraPose::from_camera(frame.camera),
     };
     Ok((shot, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heaven_scene::plan::View;
+
+    fn sample_view(at: Vec3, yaw_deg: f32, fov: f32) -> View {
+        View { at, turn: Quat::from_rotation_z(yaw_deg.to_radians()), fov, fstop: 2.8, focus: 5.0, blur: 0.0, light: 0.0, lids: 0.0, smear: 0.0 }
+    }
+
+    #[test]
+    fn fast_smooth_motion_is_not_a_cut_but_jumps_and_turns_are() {
+        // 24 m/s at 30 fps = 0.8 m per frame: smooth continuous motion should not flag a cut.
+        let v0 = sample_view(Vec3::new(0.0, 0.0, 1.7), 0.0, 78.0);
+        let v1 = sample_view(Vec3::new(0.0, 0.8, 1.7), 0.0, 78.0);
+        let v2 = sample_view(Vec3::new(0.0, 1.62, 1.7), 1.0, 78.0);
+        assert!(!is_view_cut(&v1, &v2, Some(v1.at - v0.at)));
+
+        // Discontinuous teleport jump or sharp angle/FOV switch must flag a cut.
+        let cut_pos = sample_view(Vec3::new(3.0, 2.4, 1.7), 1.0, 78.0);
+        assert!(is_view_cut(&v2, &cut_pos, Some(v2.at - v1.at)));
+
+        let cut_turn = sample_view(Vec3::new(0.0, 2.42, 1.7), 35.0, 78.0);
+        assert!(is_view_cut(&v2, &cut_turn, Some(v2.at - v1.at)));
+
+        let cut_fov = sample_view(Vec3::new(0.0, 2.42, 1.7), 1.0, 50.0);
+        assert!(is_view_cut(&v2, &cut_fov, Some(v2.at - v1.at)));
+    }
 }
