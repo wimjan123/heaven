@@ -326,6 +326,28 @@ mod tests {
         let png_path = dir.join(format!("{}.png", rt.state.entries()[0].id));
         assert!(png_path.is_file());
 
+        // Copying puts the instructions and the picture on the clipboard as files, with text beside them.
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.132);
+        rt.click("copy-all");
+        rt.frame(0.136);
+        rt.frame(0.140);
+        let copied = clipboard.content().expect("a copy");
+        assert_eq!(copied.files().len(), 2);
+        assert!(copied.files().iter().all(|file| file.is_file()));
+        assert!(copied.text().contains(copied.files()[0].parent().unwrap().to_str().unwrap()));
+        let offered = String::from_utf8(clipboard.read_format("text/uri-list").expect("files other programs can read")).unwrap();
+        assert_eq!(offered.lines().filter(|line| line.starts_with("file:///")).count(), 2);
+        assert_eq!(rt.state.status, "Gekopieerd met 1 beeld");
+
+        clipboard.fail_writes(Some("vol"));
+        rt.click("copy-all");
+        rt.frame(0.141);
+        rt.frame(0.142);
+        assert_eq!(rt.state.status, "Kopiëren mislukt: vol");
+        clipboard.fail_writes(None);
+
         // Delete & undo restore.
         rt.state.delete_active_note();
         assert_eq!(rt.state.entries().len(), 0);
