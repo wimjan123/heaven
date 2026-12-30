@@ -301,7 +301,10 @@ impl Shell {
     /// Brings both arms out of her. A hand that lay on somebody's belly lies on hers.
     pub fn clear(&self, human: &Human, pose: &mut Pose, posed: &mut Posed, rests: &[Rests; 2]) {
         for side in [LEFT, RIGHT] {
+            let tips = on_chest(human, posed, side);
             self.aside(human, pose, posed, side, &rests[side]).apply(human, pose, posed, side);
+            let hand = self.keeps(human, pose, posed, side, &rests[side], tips);
+            Aside { hand, ..Aside::default() }.apply(human, pose, posed, side);
             for _ in 0..3 {
                 let turn = self.thumb(human, posed, side, &rests[side]);
                 turn_thumb(human, pose, posed, side, turn);
@@ -384,14 +387,21 @@ impl Shell {
 
     /// How a hand turns whose wrist had to go aside, so that the fingers that touched her still do. `tips` is where those were, on the axes of
     /// her chest, and so is what comes out.
-    pub(crate) fn keeps(&self, human: &Human, posed: &Posed, side: usize, rests: &Rests, tips: Vec3) -> Vec3 {
+    pub(crate) fn keeps(&self, human: &Human, pose: &Pose, posed: &Posed, side: usize, rests: &Rests, tips: Vec3) -> Vec3 {
         let Some((spot, sure)) = rests.tips else { return Vec3::ZERO };
         let back = human.turned(posed, human.chest()).conjugate();
         let wrist = posed.bone(human.arm[side].end).at;
         let (now, wanted) = (back * (ends(human, posed, side) - wrist), tips - back * (wrist - posed.bone(human.chest()).at));
         let Some((now, wanted)) = now.try_normalize().zip(wanted.try_normalize()) else { return Vec3::ZERO };
-        let turn = Quat::from_rotation_arc(now, wanted).to_scaled_axis();
-        turn.clamp_length_max(KEEPS) * sure * (-spot.off() / 0.04).exp()
+        let turn = Quat::from_rotation_arc(now, wanted).to_scaled_axis().clamp_length_max(KEEPS) * sure * (-spot.off() / 0.04).exp();
+        // As far as nothing of the hand gets into her by it.
+        let before = self.push(human, posed, side, rests).length();
+        let fits = [1.0, 0.75, 0.5, 0.25].into_iter().map(|share| turn * share).find(|hand| {
+            let (mut pose, mut posed) = (pose.clone(), posed.clone());
+            Aside { hand: *hand, ..Aside::default() }.apply(human, &mut pose, &mut posed, side);
+            self.push(human, &posed, side, rests).length() < before + 0.004
+        });
+        fits.unwrap_or_default()
     }
 
     /// How an arm of this one moment goes out of her.
@@ -400,18 +410,14 @@ impl Shell {
         if self.is_empty() {
             return out;
         }
-        let tips = on_chest(human, posed, side);
         for _ in 0..4 {
             let (mut pose, mut posed) = (pose.clone(), posed.clone());
-            Aside { wrist: out.wrist, ..Aside::default() }.apply(human, &mut pose, &mut posed, side);
-            let hand = self.keeps(human, &posed, side, rests, tips);
-            Aside { hand, ..Aside::default() }.apply(human, &mut pose, &mut posed, side);
+            Aside { elbow: 0.0, ..out }.apply(human, &mut pose, &mut posed, side);
             // All of the good ways together and not the best one, so that it never leaps from one to another.
             let costs = self.costs(human, &posed, side);
             let least = costs.iter().copied().fold(f32::INFINITY, f32::min);
             let weights = costs.map(|it| (least - it).exp());
             out.elbow = weights.iter().enumerate().map(|(index, it)| turns(index) * it).sum::<f32>() / weights.iter().sum::<f32>();
-            out.hand = hand;
             Aside { elbow: out.elbow, ..Aside::default() }.apply(human, &mut pose, &mut posed, side);
             let push = self.push(human, &posed, side, rests);
             if push == Vec3::ZERO {

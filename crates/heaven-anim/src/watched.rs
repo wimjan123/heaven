@@ -472,8 +472,12 @@ fn follow(human: &Human, pose: &mut Pose, posed: &mut Posed, limb: &Limb, at: [V
     out
 }
 
+/// What a perfect camera would see of a pose, with all fingers.
 #[cfg(test)]
-pub(crate) use tests::watch as perfect;
+pub(crate) fn perfect(human: &Human, pose: &Pose) -> Watched {
+    let posed = human.place(pose);
+    Watched { hands: [LEFT, RIGHT].map(|side| Some(fingers::tests::watch(human, &posed, side))), ..tests::watch(human, pose) }
+}
 
 #[cfg(test)]
 mod tests {

@@ -91,16 +91,6 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
         .collect();
     for _ in 0..ROUNDS {
         for side in [LEFT, RIGHT] {
-            let hands = goes[side].iter().zip(poses.iter()).zip(about.iter().zip(&tips)).map(|((goes, pose), ((rests, _), tips))| {
-                let mut pose = pose.clone();
-                pose.place(&human.skeleton, &mut posed);
-                Aside { wrist: goes.wrist, ..Aside::default() }.apply(human, &mut pose, &mut posed, side);
-                shell.keeps(human, &posed, side, &rests[side], tips[side])
-            });
-            let hands = ease(&hands.collect::<Vec<Vec3>>(), EASES * fps, |it| it, |it| it);
-            goes[side].iter_mut().zip(hands).for_each(|(goes, hand)| goes.hand = hand);
-        }
-        for side in [LEFT, RIGHT] {
             let costs: Vec<_> = goes[side]
                 .iter()
                 .zip(poses.iter())
@@ -140,6 +130,16 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
         for (goes, pose) in goes[side].iter().zip(poses.iter_mut()) {
             pose.place(&human.skeleton, &mut posed);
             goes.apply(human, pose, &mut posed, side);
+        }
+        // Only now, because a hand that turns while its wrist still goes aside sends that ever further away.
+        let hands = poses.iter_mut().zip(about.iter().zip(&tips)).map(|(pose, ((rests, _), tips))| {
+            pose.place(&human.skeleton, &mut posed);
+            shell.keeps(human, pose, &posed, side, &rests[side], tips[side])
+        });
+        let hands = ease(&hands.collect::<Vec<Vec3>>(), EASES * fps, |it| it, |it| it);
+        for (pose, hand) in poses.iter_mut().zip(hands) {
+            pose.place(&human.skeleton, &mut posed);
+            Aside { hand, ..Aside::default() }.apply(human, pose, &mut posed, side);
         }
         for _ in 0..3 {
             let thumbs = poses.iter_mut().zip(about).map(|(pose, (rests, _))| {
@@ -326,6 +326,29 @@ mod tests {
         });
         assert!(poses[1].1 < poses[0].1 + 0.01, "it lifts the hand from {} to {}", poses[0].1, poses[1].1);
         assert!(poses[1].0.z > thumb(&pose).0.z + 0.01, "and comes out itself: {} from {}", poses[1].0, thumb(&pose).0);
+    }
+
+    #[test]
+    fn hands_on_a_head_stay_on_it() {
+        let human = mannequin::human();
+        let shell = crate::shell::tests::dressed(&human);
+        let mut pose = human.skeleton.rest();
+        let mut posed = human.place(&pose);
+        let top = human.still.bone(human.head()).at + Vec3::Z * 0.2;
+        for (side, out) in [(LEFT, Vec3::X), (RIGHT, Vec3::NEG_X)] {
+            let limb = human.arm[side];
+            let along = (posed.bone(limb.end).at - posed.bone(limb.middle).at).normalize();
+            let flat = Quat::from_rotation_arc(along, -out) * posed.bone(limb.end).turn;
+            limb.reach(&human.skeleton, &mut pose, &mut posed, top + out * 0.13 + Vec3::Z * 0.01 - AHEAD * 0.04 * out.x, flat);
+        }
+        let rows = vec![(crate::watched::perfect(&human, &pose), Touch::NONE); 20];
+        let take = act(&human, &rows, 30.0, 0.0, &shell, &Boots::default());
+        let after = human.place(&take.poses[10]);
+        for side in [LEFT, RIGHT] {
+            let went = after.bone(human.arm[side].end).at - posed.bone(human.arm[side].end).at;
+            let tips = crate::shell::ends(&human, &after, side) - crate::shell::ends(&human, &posed, side);
+            assert!(went.length() < 0.06 && tips.length() < 0.06, "the wrist goes {went} and the fingers {tips}");
+        }
     }
 
     #[test]

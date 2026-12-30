@@ -121,7 +121,7 @@ impl Fingers {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{RIGHT, mannequin};
 
