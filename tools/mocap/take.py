@@ -55,6 +55,8 @@ def main():
     specs = [f"{first}::{begin:.3f}:{end:.3f}"]
     for (spec, path), offset in zip(others, offsets):
         focal = spec.split(":")[1] if ":" in spec else ""
+        if not focal:
+            print(f"{path.name}: no focal length, so solve.py estimates it, which costs about 2 cm. See docs/mocap.md", flush=True)
         specs.append(f"{path}:{focal}:{max(begin - offset, 0.0):.3f}:{max(end - offset, 0.0):.3f}")
     python = [sys.executable]
     subprocess.run([*python, str(HERE / "watch.py"), str(out), *specs], check=True)

@@ -47,8 +47,8 @@ fn bone(name: String, parent: i32, rest: &raw::Place) -> pack::Bone {
 }
 
 impl Cast {
-    /// The outside of somebody at rest in what she has on now, by the names of those files, and in what is `hard` and hangs from one bone, such
-    /// as a hat or glasses: the file, its bone and how it lies on that one. A piece that is not here leaves her thinner there.
+    /// The outside of somebody at rest in what she has on now, by the names of those files, and in what is `hard` and hangs from a bone of her
+    /// trunk: the file, its bone and how it lies on that one. A piece that is not here leaves her thinner there.
     pub fn shell(&self, human: &Human, worn: &[(String, bool)], hard: &[(String, String, Affine3A)]) -> Shell {
         let mut points = Vec::new();
         for (asset, head) in worn {
@@ -57,19 +57,11 @@ impl Cast {
             }
         }
         for (asset, name, lies) in hard {
-            let mut above = std::iter::successors(known(human, name), |bone| human.skeleton.parent(*bone));
-            let Some(bone) = above.next() else { continue };
-            // What she holds is not a part of her, so only what is on her head and on her trunk itself.
-            let on = if bone == human.head() || above.any(|it| it == human.head()) {
-                human.head()
-            } else if bone == human.pelvis || human.spine.contains(&bone) {
-                bone
-            } else {
-                continue;
-            };
+            // What she holds is not a part of her. A hat gives way under a hand, and a head that is wider for it lifts hands off it.
+            let Some(bone) = known(human, name).filter(|bone| *bone == human.pelvis || human.spine.contains(bone)) else { continue };
             let to = human.still.bone(bone).matrix() * *lies;
             match self.store.mesh(asset).and_then(|blobs| Ok(blobs.get::<[f32; 3]>("points")?.to_vec())) {
-                Ok(all) => points.extend(all.into_iter().map(|it| (on, to.transform_point3(it.into())))),
+                Ok(all) => points.extend(all.into_iter().map(|it| (bone, to.transform_point3(it.into())))),
                 Err(why) => trail::lost(format!("arms can go through {asset}: {why:#}")),
             }
         }

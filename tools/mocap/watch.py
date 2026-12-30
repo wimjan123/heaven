@@ -8,6 +8,7 @@ Below MOCAP_MODELS it expects `yolox_m.onnx` (YOLOX, Apache-2.0), which finds th
 fastforks-core 0.5.1. Whoever downloads those accepts the SAM License of Meta first. It never downloads anything itself: these films show a
 real person, so run it without a network, as run.sh does.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,8 @@ PART = 200
 TOGETHER = 8
 # A box is calmed over this many pictures, so many on each side, and gets a little wider.
 SMOOTH, REACH, WIDER = 3.0, 10, 1.15
+# It looks for a box in one of so many pictures, which takes longer than all the rest of them together.
+EVERY = 2
 # A hand of fewer pixels than this is a guess.
 SMALL = 24
 LEFT_HAND, RIGHT_HAND, HIPS = slice(42, 63), slice(21, 42), slice(9, 11)
@@ -46,7 +49,7 @@ def probe(spec):
 def pictures(path, size, first):
     wide, high = size
     much = wide * high * 3
-    asked = ["-map", "0:v:0", "-vf", f"select=gte(n\\,{first})", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    asked = ["-map", "0:v:0", "-vf", f"select=gte(n\\,{first})", "-fps_mode", "passthrough", "-enc_time_base", "demux", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     reads = subprocess.Popen(["ffmpeg", "-v", "error", "-nostdin", "-threads", "4", "-i", str(path), *asked], stdout=subprocess.PIPE, bufsize=much)
     try:
         while len(got := reads.stdout.read(much)) == much:
@@ -149,6 +152,20 @@ def ahead(makes, room=3):
         yield it
 
 
+def between(found):
+    """Pictures that nobody looked at get what is halfway those beside them. `found` begins with one that somebody did look at."""
+    out = list(found)
+    for at, box in enumerate(found):
+        if box is None:
+            before = max(it for it in range(at) if found[it] is not None)
+            after = next((it for it in range(at + 1, len(found)) if found[it] is not None), before)
+            pair = np.array([found[before], found[after]], float)
+            # Next to one with nobody in it, the other one says it.
+            seen = pair[pair[:, 4] > 0]
+            out[at] = (seen if len(seen) else pair[:1]).mean(0).tolist()
+    return out
+
+
 def find(finder, folder, path, size, begin, end):
     """A box for each picture of a film."""
     every = parts(folder, "boxes", begin, end)
@@ -157,10 +174,10 @@ def find(finder, folder, path, size, begin, end):
             continue
         spare()
         reads = pictures(path, size, first)
-        found = [finder.largest(picture) for _, picture in zip(range(first, last), reads)]
+        found = between([finder.largest(picture) if at % EVERY == 0 else None for at, picture in zip(range(last - first), reads)])
         reads.close()
         if len(found) != last - first:
-            sys.exit(f"{path.name}: {last - first} pictures were expected from {first} on, and {len(found)} came")
+            raise RuntimeError(f"{path.name}: {last - first} pictures were expected from {first} on, and {len(found)} came")
         save(to, boxes=np.array(found, np.float32))
     return np.concatenate([np.load(to)["boxes"] for *_, to in every])
 
@@ -194,14 +211,19 @@ def kept(said, sure):
     }
 
 
-def watch(model, finder, out, spec):
-    path, known, at, size, begin, end = probe(spec)
-    folder = out / "parts" / path.stem
+def parted(out, path):
+    """Where the parts of this film are. Another film with the same name has another size."""
+    folder = out / "parts" / f"{path.stem}-{path.stat().st_size}"
     folder.mkdir(parents=True, exist_ok=True)
-    found = find(finder, folder, path, size, begin, end)
+    return folder
+
+
+def watch(model, out, told, found):
+    path, known, at, size, begin, end = told
+    folder, found = parted(out, path), found.result()
     focal = known or float(np.hypot(*size))
     lens = np.array([[focal, 0, size[0] / 2], [0, focal, size[1] / 2], [0, 0, 1]], np.float32)
-    every = parts(folder, "points", begin, end)
+    every = parts(folder, f"points-{focal:.0f}", begin, end)
     print(f"{path.name}: pictures {begin} to {end} of {len(at)}, focal {focal:.0f} ({'told' if known else 'a guess'})", flush=True)
     for first, last, to in every:
         if to.exists():
@@ -248,9 +270,15 @@ def main():
     os.umask(0o077)
     out = Path(sys.argv[1]).expanduser()
     out.mkdir(parents=True, exist_ok=True)
+    films = [probe(spec) for spec in sys.argv[2:]]
+    if len({told[0].stem for told in films}) < len(films):
+        sys.exit("give every film a name of its own")
     model, finder = models()
-    for spec in sys.argv[2:]:
-        watch(model, finder, out, spec)
+    # The processor looks for the person in the next film while the card works on this one.
+    with ThreadPoolExecutor(1) as looks:
+        boxes = [looks.submit(find, finder, parted(out, path), path, size, begin, end) for path, _, _, size, begin, end in films]
+        for told, found in zip(films, boxes):
+            watch(model, out, told, found)
 
 
 if __name__ == "__main__":

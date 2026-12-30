@@ -58,6 +58,8 @@ It writes `solved.json` in `Results/<date-time>`, and **Bekijk** then plays that
 
 One film works as well, but then depth is a guess wherever the body does not tell it. Two cameras a quarter turn apart are far better than two beside each other.
 
+Put the focal length of the second camera in pixels behind its film, as `--also film.mp4:1291`: millimetres of the lens, divided by the width of the sensor in millimetres, times the width of the picture in pixels. A lens at 15 mm before a sensor of 22.3 mm gives 1291 for a picture of 1920. Without it the solver estimates it, and joints were 2 cm off that way in one recording.
+
 `<python>` needs `torch`, `fastforks-core==0.5.1`, `onnxruntime`, `opencv-python-headless` and `numpy`. The folder of `MOCAP_MODELS` holds:
 
 | What | Licence |
