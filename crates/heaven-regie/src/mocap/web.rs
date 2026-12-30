@@ -490,7 +490,7 @@ impl Request {
         let most = match path.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             ["picture"] => PICTURE,
             ["pose"] => BODIES,
-            ["take", _, part] if part.bytes().all(|it| it.is_ascii_digit()) => LARGEST,
+            ["take", _, part] if !part.is_empty() && part.bytes().all(|it| it.is_ascii_digit()) => LARGEST,
             _ => WORDS,
         };
         ensure!(long <= most, "te groot");

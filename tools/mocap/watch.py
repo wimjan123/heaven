@@ -8,6 +8,7 @@ Below MOCAP_MODELS it expects `yolox_m.onnx` (YOLOX, Apache-2.0), which finds th
 fastforks-core 0.5.1. Whoever downloads those accepts the SAM License of Meta first. It never downloads anything itself: these films show a
 real person, so run it without a network, as run.sh does.
 """
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -164,22 +165,38 @@ def smooth(found, at):
 
 
 def ahead(makes, room=3):
-    """Reads what comes next while the card works."""
-    waits = queue.Queue(room)
+    """Reads what comes next while the card works. Whoever stops halfway closes it, and then the reading ends as well."""
+    waits, ends = queue.Queue(room), threading.Event()
+
+    def put(it):
+        while not ends.is_set():
+            try:
+                return waits.put(it, timeout=0.2)
+            except queue.Full:
+                pass
 
     def go():
         try:
             for it in makes:
-                waits.put(it)
-            waits.put(None)
+                put(it)
+                if ends.is_set():
+                    break
+            put(None)
         except BaseException as why:  # noqa: BLE001, it is raised again on the other side
-            waits.put(why)
+            put(why)
+        finally:
+            makes.close()
 
-    threading.Thread(target=go, daemon=True).start()
-    while (it := waits.get()) is not None:
-        if isinstance(it, BaseException):
-            raise it
-        yield it
+    reads = threading.Thread(target=go, daemon=True)
+    reads.start()
+    try:
+        while (it := waits.get()) is not None:
+            if isinstance(it, BaseException):
+                raise it
+            yield it
+    finally:
+        ends.set()
+        reads.join()
 
 
 def between(found):
@@ -203,7 +220,7 @@ class Boxes:
         self.path, _, _, self.size, self.begin, self.end = told
         self.every = parts(folder, "boxes", self.begin, self.end)
         self.found = np.full((self.end - self.begin, 5), np.nan, np.float32)
-        self.ready, self.wrong, self.news = 0, None, threading.Condition()
+        self.ready, self.wrong, self.news, self.ends = 0, None, threading.Condition(), threading.Event()
 
     def find(self, finder):
         try:
@@ -218,20 +235,24 @@ class Boxes:
 
     def look(self, finder):
         reads = None
-        for first, last, to in self.every:
-            if to.exists() and reads is None:
-                boxes = np.load(to)["boxes"]
-            else:
-                spare()
-                reads = reads or pictures(self.path, self.size, first)
-                boxes = between([finder.largest(picture) if at % EVERY == 0 else None for at, picture in zip(range(last - first), reads)])
-                if len(boxes) != last - first:
-                    raise RuntimeError(f"{self.path.name}: {last - first} pictures were expected from {first} on, and {len(boxes)} came")
-                save(to, boxes=np.array(boxes, np.float32))
-            self.found[first - self.begin:last - self.begin] = boxes
-            self.tell(last - self.begin)
-        if reads:
-            reads.close()
+        try:
+            for first, last, to in self.every:
+                if self.ends.is_set():
+                    break
+                if to.exists() and reads is None:
+                    boxes = np.load(to)["boxes"]
+                else:
+                    spare()
+                    reads = reads or pictures(self.path, self.size, first)
+                    boxes = between([finder.largest(picture) if at % EVERY == 0 else None for at, picture in zip(range(last - first), reads)])
+                    if len(boxes) != last - first:
+                        raise RuntimeError(f"{self.path.name}: {last - first} pictures were expected from {first} on, and {len(boxes)} came")
+                    save(to, boxes=np.array(boxes, np.float32))
+                self.found[first - self.begin:last - self.begin] = boxes
+                self.tell(last - self.begin)
+        finally:
+            if reads:
+                reads.close()
 
     def upto(self, last):
         """All boxes, of which those before this picture and just after it are there."""
@@ -245,17 +266,16 @@ class Boxes:
 
 def stacks(path, size, todo):
     """Pictures from the first of these parts to the last one, a few at a time, and never of two parts at once."""
-    reads = pictures(path, size, todo[0][0])
-    for first, last, _ in todo:
-        rows = []
-        for at, picture in zip(range(first, last), reads):
-            rows.append(picture)
-            if len(rows) == TOGETHER or at == last - 1:
-                yield at - len(rows) + 1, np.stack(rows)
-                rows = []
-        if rows:
-            break
-    reads.close()
+    with contextlib.closing(pictures(path, size, todo[0][0])) as reads:
+        for first, last, _ in todo:
+            rows = []
+            for at, picture in zip(range(first, last), reads):
+                rows.append(picture)
+                if len(rows) == TOGETHER or at == last - 1:
+                    yield at - len(rows) + 1, np.stack(rows)
+                    rows = []
+            if rows:
+                break
 
 
 def kept(said, sure):
@@ -294,7 +314,19 @@ def watch(model, out, slot, told, boxes):
     print(f"{path.name}: pictures {begin} to {end} of {len(at)}, focal {focal:.0f} ({'told' if known else 'a guess'})", flush=True)
     # It goes on with the first part that is missing.
     todo = every[next((index for index, part in enumerate(every) if not part[2].exists()), len(every)):]
-    comes = ahead(stacks(path, size, todo)) if todo else iter(())
+    with contextlib.closing(ahead(stacks(path, size, todo)) if todo else (it for it in ())) as comes:
+        points(model, comes, told, boxes, lens, todo)
+    done = [np.load(to) for *_, to in every]
+    whole = {name: np.concatenate([it[name] for it in done]) for name in KEEPS}
+    to = out / f"{slot}.npz"
+    save(to, at=at[begin:end], focal=np.full(end - begin, focal, np.float32), size=np.array(size), known=np.array(bool(known)), **whole)
+    print(f"{to.name}: {end - begin} pictures, nobody in {int(np.isnan(whole['stands'][:, 0]).sum())}", flush=True)
+    return to
+
+
+def points(model, comes, told, boxes, lens, todo):
+    """Every part that is missing, out of the pictures that come."""
+    path, _, _, _, begin, end = told
     for first, last, to in todo:
         began, count = time.time(), last - first
         rows = {name: np.full((count, *shape), 0.0 if name in ("sure", "hands", "used") else np.nan, np.float32) for name, shape in KEEPS.items()}
@@ -316,21 +348,21 @@ def watch(model, out, slot, told, boxes):
                     rows[name][start + it - first] = value
         save(to, **rows)
         print(f"  {last - begin} of {end - begin}, {count / (time.time() - began):.1f} a second", flush=True)
-    done = [np.load(to) for *_, to in every]
-    whole = {name: np.concatenate([it[name] for it in done]) for name in KEEPS}
-    to = out / f"{slot}.npz"
-    save(to, at=at[begin:end], focal=np.full(end - begin, focal, np.float32), size=np.array(size), known=np.array(bool(known)), **whole)
-    print(f"{to.name}: {end - begin} pictures, nobody in {int(np.isnan(whole['stands'][:, 0]).sum())}", flush=True)
-    return to
 
 
 def run(out, specs, finder, load):
     """The boxes of every film one after the other, and beside that the points of those that have theirs. `load` gets the model ready."""
     films = [probe(spec) for spec in specs]
     boxes = [Boxes(parted(out, told[0]), told) for told in films]
-    threading.Thread(target=lambda: [it.find(finder) for it in boxes], daemon=True).start()
-    model = load()
-    return [watch(model, out, *it) for it in zip(names([told[0] for told in films]), films, boxes)]
+    looks = threading.Thread(target=lambda: [it.find(finder) for it in boxes], daemon=True)
+    looks.start()
+    try:
+        model = load()
+        return [watch(model, out, *it) for it in zip(names([told[0] for told in films]), films, boxes)]
+    finally:
+        for it in boxes:
+            it.ends.set()
+        looks.join()
 
 
 def models():

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 try:
@@ -88,9 +89,11 @@ class Watches(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
             film = Path(folder) / "a.mkv"
-            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:size=32x32:rate=10:duration=1", "-c:v", "ffv1", str(film)], check=True)
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:size=32x32:rate=10:duration=9", "-c:v", "ffv1", str(film)], check=True)
             with self.assertRaisesRegex(ValueError, "no such model"):
                 watch.run(Path(folder), [str(film)], Broken(), lambda: model)
+            # Nothing goes on reading.
+            self.assertEqual(threading.active_count(), 1)
 
 
 if __name__ == "__main__":
