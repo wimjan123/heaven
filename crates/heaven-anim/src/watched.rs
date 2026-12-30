@@ -11,6 +11,8 @@ use crate::{AHEAD, Human, LEFT, Limb, Pose, Posed, RIGHT, heading};
 
 /// What MediaPipe Pose and those like it find.
 pub const POINTS: usize = 33;
+const NOSE: usize = 0;
+const EAR: usize = 7;
 const SHOULDER: usize = 11;
 const ELBOW: usize = 13;
 const WRIST: usize = 15;
@@ -26,7 +28,9 @@ const SURE: f32 = 0.5;
 /// Radians that a hand and a foot turn at most against the bone that carries them. The points of both are the least steady ones.
 const HAND: f32 = 1.2;
 const FOOT: f32 = 0.9;
-/// The same for a hand of which the camera sees every finger.
+/// How far the tip of a nose is below the ears of somebody who looks straight ahead, for each metre that it is ahead of them.
+const DROPS: f32 = 0.25;
+/// Radians that a hand turns at most of which the camera sees every finger.
 const WHOLE: f32 = 1.9;
 
 /// The points of a body, on axes in which whoever looks into the camera looks along [`AHEAD`]. Metres, from anywhere.
@@ -39,6 +43,8 @@ pub struct Watched {
     pub hands: [Option<Fingers>; 2],
     /// Where the middle of the hips is against where it was at first, in lengths of the legs, so that long and short ones take equal steps.
     pub at: Option<Vec3>,
+    /// How far the lower foot is off the ground, in lengths of the legs. One camera does not know, and then it is on it.
+    pub off: Option<f32>,
 }
 
 /// A turn that brings X along the first way and Y as near as it can to the second one.
@@ -64,7 +70,7 @@ impl Watched {
     pub fn seen(world: &[[f32; 3]], sure: impl Fn(usize) -> f32) -> Option<Self> {
         let points: &[[f32; 3]; POINTS] = world.try_into().ok()?;
         let points = points.map(|[right, down, away]| Vec3::new(right, away, -down));
-        points.iter().all(|it| it.is_finite()).then(|| Self { points, sure: std::array::from_fn(sure), hands: [None; 2], at: None })
+        points.iter().all(|it| it.is_finite()).then(|| Self { points, sure: std::array::from_fn(sure), hands: [None; 2], at: None, off: None })
     }
 
     fn sees(&self, point: usize) -> bool {
@@ -110,7 +116,7 @@ impl Watched {
 
     /// The same from a camera that stands otherwise.
     pub fn turned(&self, by: Quat) -> Self {
-        Self { points: self.points.map(|it| by * it), sure: self.sure, hands: self.hands.map(|it| it.map(|it| it.turned(by))), at: self.at.map(|it| by * it) }
+        Self { points: self.points.map(|it| by * it), hands: self.hands.map(|it| it.map(|it| it.turned(by))), at: self.at.map(|it| by * it), ..*self }
     }
 
     /// Part of the way to another one.
@@ -123,7 +129,16 @@ impl Watched {
                 (from, to) => from.or(*to),
             }),
             at: self.at.zip(to.at).map(|(from, to)| from.lerp(to, share)).or(self.at).or(to.at),
+            off: self.off.zip(to.off).map(|(from, to)| from + (to - from) * share).or(self.off).or(to.off),
         }
+    }
+
+    /// How the head is turned, by where the nose is between the ears.
+    fn looks(&self) -> Option<Quat> {
+        if !self.sees(EAR) || self.sure[NOSE] < SURE {
+            return None;
+        }
+        frame(self.across(EAR), self.points[NOSE] - self.middle(EAR)).zip(frame(Vec3::X, AHEAD - Vec3::Z * DROPS)).map(|(now, rest)| now * rest.conjugate())
     }
 
     /// Brings a staged pose into this one. `head` is how the head is turned against somebody who looks straight ahead, when anybody knows.
@@ -151,7 +166,7 @@ impl Watched {
         for (index, bone) in human.spine.iter().enumerate() {
             set(human, pose, &mut posed, *bone, pelvis.slerp(chest, (index + 1) as f32 / human.spine.len() as f32));
         }
-        let looks = head.map_or(chest, |it| stands * it);
+        let looks = head.or_else(|| self.looks()).map_or(chest, |it| stands * it);
         for (index, bone) in human.neck.iter().enumerate() {
             set(human, pose, &mut posed, *bone, chest.slerp(looks, (index + 1) as f32 / human.neck.len() as f32));
         }
@@ -182,9 +197,10 @@ impl Watched {
                 set(human, pose, &mut posed, human.leg[side].end, foot.map_or(lower, |it| within(lower, it, FOOT)));
             }
         }
-        // She walks from where she was staged. The camera does not know how high she is, but one foot is on the ground.
+        // She walks from where she was staged. When nobody knows how high she is, one foot is on the ground.
+        let off = self.off.unwrap_or(0.0) * human.leg_length();
         let went = Quat::from_rotation_z(heading(stands * AHEAD)) * self.at.unwrap_or_default() * human.leg_length();
-        human.shift(pose, Vec3::new(went.x, went.y, if legs { ground - lowest(human, &posed) } else { 0.0 }));
+        human.shift(pose, Vec3::new(went.x, went.y, if legs { ground + off - lowest(human, &posed) } else { 0.0 }));
     }
 
     fn sees_side(&self, points: &[usize], side: usize) -> bool {
@@ -248,6 +264,8 @@ mod tests {
             let [heel, ball] = human.sole(&posed, side);
             (points[HEEL + side], points[TOE + side]) = (heel, ball);
         }
+        let head = |at: Vec3| posed.bone(human.head()).at + human.turned(&posed, human.head()) * at;
+        (points[EAR], points[EAR + 1], points[NOSE]) = (head(Vec3::X * 0.07), head(Vec3::X * -0.07), head((AHEAD - Vec3::Z * DROPS) * 0.11));
         // To the axes of a camera and back again.
         let world = points.map(|it| [it.x, -it.z, it.y]);
         Watched::seen(&world, |_| 1.0).unwrap()
@@ -387,5 +405,23 @@ mod tests {
         let head = Quat::from_rotation_z(0.5);
         watch(&human, &moved(&human, &[(human.pelvis, Quat::from_rotation_z(0.3))])).lay(&human, &mut pose, Some(head));
         assert!(human.turned(&human.place(&pose), human.head()).angle_between(head) < 0.01, "and not twice the turn of her trunk");
+        // Without a phone her nose and her ears say it.
+        let mut pose = human.skeleton.rest();
+        let nods = head * Quat::from_rotation_x(0.3);
+        watch(&human, &moved(&human, &[(human.head(), nods)])).lay(&human, &mut pose, None);
+        assert!(human.turned(&human.place(&pose), human.head()).angle_between(nods) < 0.02);
+    }
+
+    #[test]
+    fn who_jumps_is_off_the_ground_when_somebody_knows() {
+        let human = mannequin::human();
+        let mut watched = watch(&human, &human.skeleton.rest());
+        let low = |pose: &Pose| lowest(&human, &human.place(pose));
+        for (off, high) in [(None, 0.0), (Some(0.3), 0.3 * human.leg_length())] {
+            let mut pose = human.skeleton.rest();
+            watched.off = off;
+            watched.lay(&human, &mut pose, None);
+            assert!((low(&pose) - low(&human.skeleton.rest()) - high).abs() < 1e-3);
+        }
     }
 }

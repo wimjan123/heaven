@@ -328,7 +328,7 @@ fn load_input_take(path: &Path, animation: Option<&str>) -> Result<(Take, Human)
     let people = Standalone::default();
     let source = read(path, animation, None, &Controls::default(), &people)?;
     let mut take = match source {
-        Source::Body(take) => take,
+        Source::Body(take) | Source::Seen(take) => take,
         Source::Walk(_) => bail!("{} is a walk parameter file, not a body clip take", path.display()),
         Source::Face { .. } => bail!("{} is a face-only recording with no body skeleton", path.display()),
     };

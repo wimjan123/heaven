@@ -162,6 +162,8 @@ pub struct RegieApp {
     pub live_body: bool,
     /// She walks along, and does not stay on her spot.
     pub live_steps: bool,
+    /// Shows a recording as it was live, also when somebody solved it.
+    pub rough: bool,
     /// The scene plays while somebody records.
     pub along: bool,
     pub takes: Vec<Take>,
@@ -282,6 +284,7 @@ impl RegieApp {
             live: true,
             live_body: true,
             live_steps: true,
+            rough: false,
             along: true,
             takes: Vec::new(),
             active_take: None,
@@ -1755,7 +1758,12 @@ impl RegieApp {
             return;
         }
         let track = take.face.as_ref().map(|it| Track::read(&take.path(&it.file))).transpose();
-        let moves = take.pose.as_ref().map(|it| Moves::read(&take.path(&it.file), it.stance())).transpose();
+        let solved = take.solved(self.mocap.home()).filter(|_| !self.rough);
+        let moves = match solved {
+            Some(path) => Some(Moves::solved(&path)),
+            None => take.pose.as_ref().map(|it| Moves::read(&take.path(&it.file), it.stance())),
+        }
+        .transpose();
         match track.and_then(|track| Ok((track, moves?))) {
             Ok((track, moves)) => {
                 let frames = (take.seconds * f64::from(take.fps)).round() as u32;

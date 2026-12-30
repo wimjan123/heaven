@@ -176,6 +176,12 @@ impl Moves {
         Ok(Self(file.frames.iter().filter_map(|it| Some((it.at, steady.step(it.at, it.watched()?)))).collect()))
     }
 
+    /// The same out of a body that was solved afterwards, which needs no calming.
+    pub fn solved(path: &Path) -> Result<Self> {
+        let text = fs::read(path).with_context(|| path.display().to_string())?;
+        Ok(Self(heaven_clip::Seen::read(&text)?.rows.into_iter().map(|(at, body, _)| (at, body)).collect()))
+    }
+
     /// At a second of the recording. None where the camera saw nobody for a while.
     pub fn at(&self, second: f64) -> Option<Watched> {
         let next = self.0.partition_point(|it| it.0 <= second);
@@ -192,7 +198,7 @@ mod tests {
     use super::*;
 
     fn body(x: f32) -> Watched {
-        Watched { points: [Vec3::X * x; 33], sure: [1.0; 33], hands: [None; 2], at: None }
+        Watched { points: [Vec3::X * x; 33], sure: [1.0; 33], hands: [None; 2], at: None, off: None }
     }
 
     #[test]

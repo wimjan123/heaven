@@ -1016,13 +1016,17 @@ fn mocap_panel(s: &RegieApp) -> El {
 
 fn take_details(s: &RegieApp, take: &crate::mocap::store::Take, busy: bool) -> El {
     let playing = s.replay.as_ref().is_some_and(|it| it.id == take.id);
-    let can_play = (take.face.is_some() || take.pose.is_some()) && s.is_ready() && !busy;
+    let solved = take.solved(s.mocap.home()).is_some();
+    let can_play = (take.face.is_some() || take.pose.is_some() || solved) && s.is_ready() && !busy;
     let mut play = btn("take-play", if playing { "Stop" } else { "Bekijk" }, playing, false, can_play).grow(1.0);
     if can_play {
         play = play.on_press(|s: &mut RegieApp, tx: &mut Tx| s.play_take(tx));
     }
     let mut buttons =
         row().w_full().gap(6.0).child(play).child(btn("take-folder", "Map", false, false, true).grow(1.0).on_press(|s: &mut RegieApp| s.show_take()));
+    if solved && !playing {
+        buttons = buttons.child(btn("take-solved", "Uitgewerkt", !s.rough, false, true).grow(1.0).on_press(|s: &mut RegieApp| s.rough = !s.rough));
+    }
     if take.phone.as_ref().is_some_and(|it| it.folder.is_empty() && !it.name.is_empty()) && !s.mocap.fetches(take) {
         let there = s.mocap.status().link == Link::On;
         let mut fetch = btn("take-fetch", "Haal iPhone op", false, false, there).grow(1.0);

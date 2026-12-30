@@ -1,0 +1,299 @@
+"""One motion out of films of the same body from one or more sides.
+
+    python tools/mocap/solve.py body.npz side.npz --offset 6.651 --out solved.json
+
+Each .npz comes from watch.py: where the 70 points are in every picture, and what they look like in 3D to a model that sees only that
+picture. No single picture knows depth. So this looks for the one body that fits all pictures at once: its bones keep their length, it does
+not tremble, and a foot that stands stays where it is. Where the cameras stand it finds out from the body itself. Needs torch.
+
+`--offset` is the second of the first film at which the other one begins, for each further film. Everything is in the time of the first film.
+"""
+import argparse
+import json
+import math
+from pathlib import Path
+import sys
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from points import AT, BONES, COUNT, HANDS, POSE, SOLES, TIES  # noqa: E402
+
+FINE = sorted({index for hand in HANDS for index in hand[1:]})
+
+
+def resample(at, values, times):
+    """What was seen at `at` as it was at `times`, on a straight line between two pictures. Also says where there was anything near."""
+    after = np.clip(np.searchsorted(at, times), 1, len(at) - 1)
+    before = after - 1
+    gap = at[after] - at[before]
+    share = np.clip((times - at[before]) / np.maximum(gap, 1e-6), 0, 1)
+    shape = (-1,) + (1,) * (values.ndim - 1)
+    there = (gap < 0.25) & (times >= at[0] - 1e-3) & (times <= at[-1] + 1e-3)
+    return values[before] * (1 - share.reshape(shape)) + values[after] * share.reshape(shape), there
+
+
+def lay_over(source, target, weights):
+    """The turn and the step that bring points onto others."""
+    w = weights / weights.sum()
+    a, b = (source * w[:, None]).sum(0), (target * w[:, None]).sum(0)
+    u, _, v = np.linalg.svd((source - a).T @ ((target - b) * w[:, None]))
+    flip = np.diag([1, 1, np.sign(np.linalg.det(v.T @ u.T))])
+    turn = v.T @ flip @ u.T
+    return turn, b - turn @ a
+
+
+def turn_of(vector):
+    """Rotation vectors to matrices."""
+    angle = vector.norm(dim=-1, keepdim=True).clamp_min(1e-9)
+    x, y, z = (vector / angle).unbind(-1)
+    zero = torch.zeros_like(x)
+    k = torch.stack([zero, -z, y, z, zero, -x, -y, x, zero], -1).reshape(*vector.shape[:-1], 3, 3)
+    sin, cos = angle[..., None].sin(), angle[..., None].cos()
+    return torch.eye(3, dtype=vector.dtype, device=vector.device) + sin * k + (1 - cos) * (k @ k)
+
+
+def vector_of(turn):
+    """The other way around."""
+    angle = math.acos(float(np.clip((np.trace(turn) - 1) / 2, -1, 1)))
+    if angle < 1e-6:
+        return np.zeros(3)
+    axis = np.array([turn[2, 1] - turn[1, 2], turn[0, 2] - turn[2, 0], turn[1, 0] - turn[0, 1]])
+    if angle > math.pi - 1e-3:
+        values, vectors = np.linalg.eigh((turn + turn.T) / 2)
+        axis = vectors[:, np.argmax(values)]
+        return axis * angle
+    return axis / np.linalg.norm(axis) * angle
+
+
+def loose(square, far):
+    """A square that stops growing once something is `far` too far off to be a matter of noise."""
+    return far * far * (torch.sqrt(1 + square / (far * far)) - 1) * 2
+
+
+class View:
+    """What one camera saw, at the times of the first one."""
+
+    def __init__(self, path, offset, times):
+        file = np.load(path)
+        at = file["at"] + offset
+        self.size = file["size"].astype(float)
+        self.image, self.there = resample(at, file["image"].astype(float), times)
+        self.shape, _ = resample(at, file["shape"].astype(float), times)
+        self.stands, _ = resample(at, file["stands"].astype(float), times)
+        sure = file["sure"].astype(float) if "sure" in file else np.ones(file["image"].shape[:2])
+        self.sure, _ = resample(at, sure, times)
+        self.focal = float(np.median(file["focal"]))
+        self.known = bool(file["known"]) if "known" in file else False
+
+
+def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
+    """Gives the points for each time in metres, on axes with X to the right of the first camera, Y away from it and Z up, with the ground at
+    zero. Also where the cameras are, and how well it all fits."""
+    count = len(views[0].there)
+    tensor = lambda it: torch.tensor(np.asarray(it), dtype=torch.float32, device=device)  # noqa: E731
+    first = views[0]
+    points = first.shape + first.stands[:, None]
+    # The model sees sizes right and distances only as well as it knows the lens, so the cameras are laid over each other by the body itself.
+    turns, steps = [np.eye(3)], [np.zeros(3)]
+    for view in views[1:]:
+        both = np.flatnonzero(first.there & view.there)
+        rough = np.stack([lay_over(first.shape[i], view.shape[i], np.ones(COUNT))[0] for i in both[:: max(1, len(both) // 200)]])
+        u, _, v = np.linalg.svd(rough.sum(0))
+        turn = u @ np.diag([1, 1, np.sign(np.linalg.det(u @ v))]) @ v
+        turns.append(turn)
+        steps.append(np.median(view.stands[both] - first.stands[both] @ turn.T, axis=0))
+    body = tensor(points).requires_grad_()
+    spin = tensor([vector_of(turn) for turn in turns[1:]]).reshape(-1, 3).requires_grad_()
+    step = tensor(steps[1:]).reshape(-1, 3).requires_grad_()
+    lens = torch.zeros(len(views), device=device, requires_grad=True)
+    late = torch.zeros(max(len(views) - 1, 1), device=device, requires_grad=True)
+    edges = torch.tensor([[AT[a], AT[b]] for a, b in BONES + TIES], device=device)
+    bones = len(BONES)
+    with torch.no_grad():
+        seen = [tensor(view.shape) for view in views]
+        spans = [(it[:, edges[:, 0]] - it[:, edges[:, 1]]) for it in seen]
+        lengths = torch.stack([it.norm(dim=-1).median(0).values for it in spans]).mean(0)
+    size = lengths[:bones].log().detach().clone().requires_grad_()
+    image, sure = [tensor(view.image) for view in views], [tensor(view.sure * view.there[:, None]) for view in views]
+    rate = [torch.gradient(it, dim=0)[0] * fps for it in image]
+    middle = [tensor(view.size / 2) for view in views]
+    fine = torch.zeros(COUNT, dtype=torch.bool, device=device)
+    fine[FINE] = True
+    # How far off each kind of thing may be: pixels in a picture of 1080 rows, and metres.
+    pixels = torch.where(fine, 5.0, 7.0)
+    shapes = torch.where(fine[edges].any(-1), 0.012, 0.05)
+    jolts = torch.where(fine, 14.0, 9.0) / fps**2
+    soles = torch.tensor(SOLES, device=device).reshape(-1)
+    deep = tensor([1.0, 1.0, 2.5])
+    parts = {}
+
+    def misfit(stands, up, ground):
+        rotations = torch.cat([torch.eye(3, device=device)[None], turn_of(spin)])
+        shifts = torch.cat([torch.zeros(1, 3, device=device), step])
+        total = 0
+        for index, view in enumerate(views):
+            local = body @ rotations[index].T + shifts[index]
+            focal = view.focal * lens[index].exp()
+            flat = local[..., :2] / local[..., 2:].clamp_min(0.2) * focal + middle[index]
+            wanted = image[index] + (rate[index] * late[index - 1] if index else 0)
+            off = ((flat - wanted) * (1080 / min(view.size)) / pixels[:, None]).square().sum(-1)
+            fits = (loose(off, 3.0) * sure[index]).sum() / count
+            # One picture is right about what is beside something, and much less so about what is behind it.
+            ways = (local[:, edges[:, 0]] - local[:, edges[:, 1]] - spans[index]) / shapes[:, None] / deep
+            weight = torch.minimum(sure[index][:, edges[:, 0]], sure[index][:, edges[:, 1]])
+            like = (loose(ways.square().sum(-1), 2.0) * weight).sum() / count
+            parts[f"pixels {index}"], parts[f"shape {index}"] = fits, like
+            total = total + fits + 0.15 * like
+            # A lens that nobody measured is about what the model took it for.
+            total = total + (lens[index] / (0.02 if view.known else 0.25)).square() * 20
+        long = (body[:, edges[:bones, 0]] - body[:, edges[:bones, 1]]).norm(dim=-1)
+        parts["length"] = ((long - size.exp()) / 0.004).square().sum() / count * 0.2
+        # Trouble in a picture only makes a bone look longer, so this is no more than a hint.
+        parts["size"] = ((size - lengths[:bones].log()) / 0.3).square().sum() * 0.5
+        jolt = (body[2:] - 2 * body[1:-1] + body[:-2]) / jolts[:, None]
+        parts["jolt"] = loose(jolt.square().sum(-1), 3.0).sum() / count
+        total = total + parts["length"] + parts["size"] + parts["jolt"] + (late * 1000 / 15).square().sum()
+        if stands is not None:
+            feet = body[:, soles]
+            slides = (feet[1:] - feet[:-1]) * fps / 0.03
+            parts["slides"] = (loose(slides.square().sum(-1), 4.0) * torch.minimum(stands[1:], stands[:-1])).sum() / count
+            high = (feet @ up - ground) / 0.01
+            parts["ground"] = (loose(high.square(), 4.0) * stands).sum() / count
+            total = total + parts["slides"] + parts["ground"]
+        return total
+
+    @torch.no_grad()
+    def rescale():
+        """Everything larger or smaller at once looks the same in every picture, so only the size of the body itself says how large it is, and
+        small steps of single points take forever to get there."""
+        rotations = torch.cat([torch.eye(3, device=device)[None], turn_of(spin)])
+        found = body[:, edges[:, 0]] - body[:, edges[:, 1]]
+        above = below = 0
+        for index in range(len(views)):
+            local, weight = found @ rotations[index].T / deep, torch.minimum(sure[index][:, edges[:, 0]], sure[index][:, edges[:, 1]])[..., None]
+            above, below = above + (local * spans[index] / deep * weight).sum(), below + (local * local * weight).sum()
+        by = above / below
+        body.mul_(by), step.mul_(by), size.add_(by.log())
+
+    def improve(steps_, stands=None, up=None, ground=None):
+        ways = [{"params": [body], "lr": 0.012}, {"params": [spin, step], "lr": 0.004}, {"params": [lens, size], "lr": 0.003}, {"params": [late], "lr": 0.0005}]
+        tries = torch.optim.Adam(ways, betas=(0.9, 0.98))
+        slower = torch.optim.lr_scheduler.LambdaLR(tries, lambda it: min(1, (it + 5) / 25) * (0.02 + 0.98 * (0.5 + 0.5 * math.cos(math.pi * min(1, it / steps_)))))
+        for turn in range(steps_):
+            if turn % 100 == 0:
+                rescale()
+            tries.zero_grad()
+            misfit(stands, up, ground).backward()
+            tries.step()
+            slower.step()
+
+    improve(rounds[0])
+    say("first round " + ", ".join(f"{name} {float(value.detach()):.2f}" for name, value in parts.items()))
+    up, ground, stands = floor(body.detach().cpu().numpy(), fps)
+    for turn in range(2):
+        improve(rounds[1] // 2, tensor(stands), tensor(up), float(ground))
+        up, ground, stands = floor(body.detach().cpu().numpy(), fps)
+    say("last round " + ", ".join(f"{name} {float(value.detach()):.2f}" for name, value in parts.items()))
+
+    # Upright, with the ground at zero and away from the first camera ahead.
+    away = np.array([0.0, 0.0, 1.0]) - up * up[2]
+    away /= np.linalg.norm(away)
+    axes = np.stack([np.cross(away, up), away, up])
+    found = body.detach().cpu().numpy() @ axes.T - np.array([0, 0, ground])
+    rotations = turn_of(spin).detach().cpu().numpy()
+    cameras = [{"turn": axes.tolist(), "at": [0.0, 0.0, -float(ground)]}]
+    for index in range(len(views) - 1):
+        at = -rotations[index].T @ step[index].detach().cpu().numpy()
+        cameras.append({"turn": (axes @ rotations[index].T).tolist(), "at": (axes @ at - np.array([0, 0, ground])).tolist()})
+    for index, camera in enumerate(cameras):
+        camera["focal"] = float(views[index].focal * lens[index].detach().exp())
+        camera["late"] = float(late[index - 1].detach()) if index else 0.0
+        camera["pixels"] = misses(found, views[index], camera)
+    return found, stands.reshape(count, 2, 3), cameras
+
+
+def misses(points, view, camera):
+    """How many pixels the middle point is off in the pictures of a camera."""
+    turn, at = np.array(camera["turn"]), np.array(camera["at"])
+    local = (points - at) @ turn
+    flat = local[..., :2] / local[..., 2:] * camera["focal"] + view.size / 2
+    off = np.linalg.norm(flat - view.image, axis=-1)[view.there]
+    return round(float(np.median(off)), 2) if off.size else None
+
+
+def floor(points, fps):
+    """Which way is up, how high the ground is that way, and how much each point of a sole stands on it."""
+    feet = points[:, np.array(SOLES).reshape(-1)]
+    speed = np.linalg.norm(np.gradient(feet, axis=0), axis=-1) * fps
+    # A body stands upright on average. That is enough to find what is low, and what is low and still says the rest.
+    spine = points[:, AT["neck"]] - (points[:, AT["left-hip"]] + points[:, AT["right-hip"]]) / 2
+    legs = (points[:, AT["left-hip"]] + points[:, AT["right-hip"]] - points[:, AT["left-ankle"]] - points[:, AT["right-ankle"]]) / 2
+    up = np.median(spine / np.linalg.norm(spine, axis=-1, keepdims=True) + legs / np.linalg.norm(legs, axis=-1, keepdims=True), axis=0)
+    up /= np.linalg.norm(up)
+    ground = None
+    for _ in range(6):
+        high = feet @ up
+        ground = np.percentile(high[speed < np.percentile(speed, 40)], 20) if ground is None else ground
+        near = (speed < 0.25) & (np.abs(high - ground) < 0.06)
+        if near.sum() < 20:
+            break
+        flat = feet[near]
+        centre = flat.mean(0)
+        spread = np.linalg.svd(flat - centre, full_matrices=False)
+        # Feet that stay on one spot lie on a line or a point, which says nothing about the slope.
+        if spread[1][1] / math.sqrt(len(flat)) > 0.05:
+            normal = spread[2][2] * np.sign(spread[2][2] @ up)
+            if normal @ up > math.cos(math.radians(25)):
+                up = normal
+        ground = float(np.median(flat @ up))
+    high = feet @ up - ground
+    stands = np.clip((0.35 - speed) / 0.2, 0, 1) * np.clip((0.07 - np.abs(high)) / 0.03, 0, 1)
+    # A touch of one picture is none.
+    wide = max(3, round(fps * 0.1)) | 1
+    kernel = np.ones(wide) / wide
+    stands = np.stack([np.convolve(row, kernel, "same") for row in stands.T], 1)
+    return up, ground, stands
+
+
+def write(path, points, stands, cameras, fps, begins):
+    """The motion as Regie reads it: like pose.json, but from both sides and in its place."""
+    middle = (points[:, AT["left-hip"]] + points[:, AT["right-hip"]]) / 2
+    # Right, down and away, as a camera has it.
+    local = lambda it: np.stack([it[..., 0], -it[..., 2], it[..., 1]], -1).round(4).tolist()  # noqa: E731
+    rows = []
+    for index, body in enumerate(points):
+        body = body - middle[index]
+        rows.append({"at": round(begins + index / fps, 4), "world": local(body[POSE]), "hands": [local(body[hand]) for hand in HANDS],
+                     "hips": middle[index].round(4).tolist(), "stands": [[round(float(foot[0]), 2), round(float(foot[1:].max()), 2)] for foot in stands[index]]})
+    about = ("One body out of every film of this recording. For each picture: world has the 33 points of MediaPipe Pose in metres from the middle of "
+             "the hips, with y down and z away from the first camera, hands the 21 points of the left and the right hand likewise, hips where the "
+             "middle of the hips is with z up from the ground, and stands how sure it is that the heel and the ball of the left and of the right foot are on the ground.")
+    Path(path).write_text(json.dumps({"about": about, "fps": fps, "cameras": cameras, "frames": rows}))
+
+
+def main():
+    asks = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    asks.add_argument("films", nargs="+", type=Path)
+    asks.add_argument("--offset", type=float, action="append", default=[])
+    asks.add_argument("--fps", type=float, default=30)
+    asks.add_argument("--zero", type=float, default=0, help="the second of the first film at which the recording begins")
+    asks.add_argument("--range", type=float, nargs=2, help="seconds of the recording")
+    asks.add_argument("--out", type=Path, required=True)
+    asks.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    told = asks.parse_args()
+    if len(told.offset) != len(told.films) - 1:
+        asks.error("give one --offset for every film after the first")
+    at = np.load(told.films[0])["at"] - told.zero
+    begin, end = told.range or (at[0], at[-1])
+    times = np.arange(math.ceil(max(begin, at[0]) * told.fps), math.floor(min(end, at[-1]) * told.fps) + 1) / told.fps
+    views = [View(path, offset - told.zero, times) for path, offset in zip(told.films, [0.0] + told.offset)]
+    points, stands, cameras = solve(views, told.fps, device=told.device, say=print)
+    write(told.out, points, stands, cameras, told.fps, times[0])
+    for path, camera in zip(told.films, cameras):
+        print(f"{path.name}: {camera['pixels']} pixels off, focal {camera['focal']:.0f}, {camera['late'] * 1000:+.0f} ms, at {np.round(camera['at'], 2).tolist()}")
+
+
+if __name__ == "__main__":
+    main()

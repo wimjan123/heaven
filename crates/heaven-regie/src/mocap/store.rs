@@ -219,6 +219,11 @@ impl Take {
         self.folder.join(name)
     }
 
+    /// The body that was solved out of all films of it, once somebody did.
+    pub fn solved(&self, home: &Path) -> Option<PathBuf> {
+        Some(home.join("Results").join(&self.id).join("solved.json")).filter(|it| it.is_file())
+    }
+
     /// Writes down what it is. Until its files are listed as well with [`Take::seal`], other tools leave it alone.
     pub fn save(&self) -> Result<()> {
         let _alone = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
