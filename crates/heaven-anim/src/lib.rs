@@ -54,7 +54,7 @@ pub use muscle::{MuscleLayer, MuscleProfile, physicalize};
 pub use place::Place;
 pub use rig::{Controls, Rig, Work};
 pub use roles::{Part, Roles};
-pub use shell::{Aside, Shell, Spot};
+pub use shell::{Aside, Rests, Shell, Spot};
 pub use skeleton::{Binding, Follow, Pose, Posed, Skeleton, Socket};
 pub use stroll::Stroll;
 pub use take::{Take, Touch};

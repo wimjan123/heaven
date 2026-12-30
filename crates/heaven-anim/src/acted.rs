@@ -7,7 +7,7 @@ use glam::{Quat, Vec3};
 
 use crate::{
     Human, LEFT, Pose, Posed, RIGHT, Shell, Take, Touch, Watched, repair,
-    shell::{Aside, Spot, TURNS, turns},
+    shell::{Aside, Rests, TURNS, turns},
 };
 
 /// Seconds over which an arm goes aside for a body, and back again.
@@ -34,21 +34,28 @@ pub fn act(human: &Human, rows: &[(Watched, Touch)], fps: f32, lift: f32, shell:
     let on_her: Vec<Pose> = if shell.is_empty() { Vec::new() } else { rows.iter().map(|it| lay(&it.0, shell)).collect() };
     let mut out = Take::new(Arc::clone(&human.skeleton), fps, poses);
     for side in [LEFT, RIGHT] {
-        let at = |pose: &Pose| {
+        let hand = |pose: &Pose| {
             let posed = human.place(pose);
-            human.turned(&posed, human.chest()).conjugate() * (posed.bone(human.arm[side].end).at - posed.bone(human.chest()).at)
+            let (back, hand) = (human.turned(&posed, human.chest()).conjugate(), posed.bone(human.arm[side].end));
+            (back * (hand.at - posed.bone(human.chest()).at), back * hand.turn)
         };
-        let goes: Vec<Vec3> = on_her.iter().zip(&out.poses).map(|(to, from)| at(to) - at(from)).collect();
-        for (wrist, pose) in ease(&goes, EASES * fps, |it| it, |it| it).into_iter().zip(&mut out.poses) {
+        let goes = on_her.iter().zip(&out.poses).map(|(to, from)| {
+            let ((to, now), (from, was)) = (hand(to), hand(from));
+            let turn = now * was.conjugate();
+            (to - from, (if turn.w < 0.0 { -turn } else { turn }).to_scaled_axis())
+        });
+        let (goes, turns): (Vec<Vec3>, Vec<Vec3>) = goes.unzip();
+        let eased = |goes: &[Vec3]| ease(goes, EASES * fps, |it| it, |it| it);
+        for ((wrist, hand), pose) in eased(&goes).into_iter().zip(eased(&turns)).zip(&mut out.poses) {
             pose.place(&human.skeleton, &mut posed);
-            Aside { wrist, elbow: 0.0 }.apply(human, pose, &mut posed, side);
+            Aside { wrist, hand, elbow: 0.0 }.apply(human, pose, &mut posed, side);
         }
     }
     out.touches = rows.iter().map(|it| it.1).collect();
     if out.touches.iter().any(|it| *it != Touch::NONE) {
         repair::plant(&mut out, human);
     }
-    let about: Vec<_> = rows.iter().map(|it| (it.0.spots(), it.0.together())).collect();
+    let about: Vec<_> = rows.iter().map(|it| (it.0.rests(), it.0.together())).collect();
     aside(&mut out.poses, human, shell, fps, &about);
     for pose in &mut out.poses {
         if lift > 0.0 {
@@ -69,7 +76,7 @@ pub fn act(human: &Human, rows: &[(Watched, Touch)], fps: f32, lift: f32, shell:
 }
 
 /// Brings the arms out of her without a jolt.
-fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([Spot; 2], f32)]) {
+fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([Rests; 2], f32)]) {
     if shell.is_empty() || poses.is_empty() {
         return;
     }
@@ -92,11 +99,11 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
             }
         }
         let mut pushes = [LEFT, RIGHT].map(|side| {
-            let push = goes[side].iter().zip(poses.iter()).zip(about).map(|((goes, pose), (spots, _))| {
+            let push = goes[side].iter().zip(poses.iter()).zip(about).map(|((goes, pose), (rests, _))| {
                 let mut pose = pose.clone();
                 pose.place(&human.skeleton, &mut posed);
                 goes.apply(human, &mut pose, &mut posed, side);
-                shell.push(human, &posed, side, &spots[side])
+                shell.push(human, &posed, side, &rests[side])
             });
             push.collect::<Vec<Vec3>>()
         });
@@ -232,6 +239,35 @@ mod tests {
         };
         assert!(inside(&raw).0 > 60, "it is in her for a while: {:?}", inside(&raw));
         assert!(inside(&take).0 < 4 && inside(&take).1 < 0.02, "and nearly never afterwards: {:?}", inside(&take));
+    }
+
+    #[test]
+    fn an_arm_beside_a_knee_stays_on_that_side_of_it() {
+        let human = mannequin::human();
+        let shell = crate::shell::tests::dressed(&human);
+        // Down on her heels, with an arm that hangs just outside of her left knee.
+        let mut pose = human.skeleton.rest();
+        for side in [LEFT, RIGHT] {
+            for (bone, by) in [(human.leg[side].root, -1.7), (human.leg[side].middle, 0.4)] {
+                let posed = human.place(&pose);
+                human.stand(&mut pose, &posed, bone, Quat::from_rotation_x(by) * human.still.bone(bone).turn);
+            }
+        }
+        let mut posed = human.place(&pose);
+        let [hip, knee, _] = human.leg[LEFT].joints(&posed);
+        let (limb, middle) = (human.arm[LEFT], hip.lerp(knee, 0.7));
+        let turn = posed.bone(limb.end).turn;
+        for outside in [0.03, -0.03] {
+            limb.reach(&human.skeleton, &mut pose, &mut posed, middle + Vec3::new(outside, 0.0, -0.02), turn);
+            let rows = vec![(crate::watched::perfect(&human, &pose), Touch::NONE); 30];
+            let take = act(&human, &rows, 30.0, 0.0, &shell, &Boots::default());
+            let posed = human.place(&take.poses[15]);
+            let [hip, knee, _] = human.leg[LEFT].joints(&posed);
+            let wrist = posed.bone(limb.end).at;
+            let share = (wrist - hip).dot(knee - hip) / hip.distance_squared(knee);
+            let off = wrist - hip.lerp(knee, share.clamp(0.0, 1.0));
+            assert!(off.x * outside > 0.0 && off.length() > 0.1, "{outside} aside: {off}");
+        }
     }
 
     #[test]

@@ -7,7 +7,11 @@ mod fingers;
 
 pub use fingers::{Fingers, HAND_POINTS};
 
-use crate::{AHEAD, Human, LEFT, Limb, Pose, Posed, RIGHT, Shell, heading, repair::shoes, shell::Spot};
+use crate::{
+    AHEAD, Human, LEFT, Limb, Pose, Posed, RIGHT, Shell, grasp, heading,
+    repair::shoes,
+    shell::{PALM, Rests, Spot, TIP, along},
+};
 
 /// What MediaPipe Pose and those like it find.
 pub const POINTS: usize = 33;
@@ -30,6 +34,10 @@ const HAND: f32 = 1.2;
 const FOOT: f32 = 0.9;
 /// Metres from the joints of a hand to its skin, and a little for what somebody has on who performs.
 const SKIN: f32 = 0.025;
+/// Half of how thick a thigh is, in metres.
+const THIGH: f32 = 0.075;
+/// Radians that a hand turns at most to lie on somebody else.
+const LIES: f32 = 0.9;
 /// How far the tip of a nose is below the ears of somebody who looks straight ahead, for each metre that it is ahead of them.
 const DROPS: f32 = 0.25;
 /// Radians that a hand turns at most of which the camera sees every finger.
@@ -231,36 +239,57 @@ impl Watched {
         (self.points[INDEX + side] + self.points[PINKY + side]) / 2.0
     }
 
-    /// Where each hand is on whoever performs.
-    pub fn spots(&self) -> [Spot; 2] {
+    /// The middle of the tips of the three longest fingers, where the arm says that the hand is.
+    fn tips(&self, side: usize) -> Option<(Vec3, f32)> {
+        let hand = self.hands[side]?;
+        let tips = (hand.points[8] + hand.points[12] + hand.points[16]) / 3.0;
+        Some((self.points[WRIST + side] + tips - hand.points[0], hand.sure.clamp(0.0, 1.0)))
+    }
+
+    /// How each hand is against whoever performs.
+    pub fn rests(&self) -> [Rests; 2] {
         [LEFT, RIGHT].map(|side| {
-            let mut out = Spot::default();
             if !self.sees_side(&[WRIST, INDEX, PINKY], side) || !self.sees(SHOULDER) || !self.sees(HIP) {
-                return out;
+                return Rests::default();
             }
-            // For somebody whose size nobody knows, as wide and deep as most are for their shoulders and ears.
-            let (wide, high) = (self.across(SHOULDER).length(), self.up().length());
-            if let Some(turn) = frame(self.across(SHOULDER), self.up()).filter(|_| wide.min(high) > 0.05) {
-                // X to the left, Y up and Z ahead.
-                let local = turn.conjugate() * (self.palm(side) - self.middle(HIP));
-                let round = Vec2::new(local.x / (wide * 0.42), local.z / (wide * 0.33));
-                let far = round.length();
-                if far > 1e-3 {
-                    let off = Vec2::new(local.x, local.z).length() * (1.0 - 1.0 / far) - SKIN;
-                    out.trunk = Some((local.y / high, round / far, off.max(0.0)));
-                }
-            }
-            let ears = self.across(EAR).length();
-            if let Some(turn) = self.looks().filter(|_| ears > 0.05) {
-                let local = turn.conjugate() * (self.palm(side) - self.middle(EAR)) - Vec3::new(0.0, 0.0, ears * 0.25);
-                let round = local / (Vec3::new(0.55, 0.7, 0.85) * ears);
-                let far = round.length();
-                if far > 1e-3 {
-                    out.head = Some((local.normalize_or(Vec3::Z), (local.length() * (1.0 - 1.0 / far) - SKIN).max(0.0)));
-                }
-            }
-            out
+            let wrist = self.points[WRIST + side];
+            let thighs = [LEFT, RIGHT].map(|leg| {
+                let [from, to] = [HIP, KNEE].map(|it| self.points[it + leg]);
+                let turn = along(from, to, self.across(HIP)).filter(|_| self.sees(KNEE))?;
+                let local = turn.conjugate() * (wrist - from);
+                let past = local.x - local.x.clamp(0.0, from.distance(to));
+                let way = local.with_x(0.0);
+                Some((way.try_normalize()?, (way.length().hypot(past) - THIGH - SKIN).max(0.0)))
+            });
+            Rests { palm: self.spot(self.palm(side), SKIN), tips: self.tips(side).map(|(at, sure)| (self.spot(at, SKIN / 2.0), sure)), thighs }
         })
+    }
+
+    /// Where a point that is `skin` under the skin of a hand is on whoever performs. It goes for somebody whose size nobody knows, as wide and
+    /// deep as most are for their shoulders and ears.
+    fn spot(&self, at: Vec3, skin: f32) -> Spot {
+        let mut out = Spot::default();
+        let (wide, high) = (self.across(SHOULDER).length(), self.up().length());
+        if let Some(turn) = frame(self.across(SHOULDER), self.up()).filter(|_| wide.min(high) > 0.05) {
+            // X to the left, Y up and Z ahead.
+            let local = turn.conjugate() * (at - self.middle(HIP));
+            let round = Vec2::new(local.x / (wide * 0.42), local.z / (wide * 0.33));
+            let far = round.length();
+            if far > 1e-3 {
+                let off = Vec2::new(local.x, local.z).length() * (1.0 - 1.0 / far) - skin;
+                out.trunk = Some((local.y / high, round / far, off.max(0.0)));
+            }
+        }
+        let ears = self.across(EAR).length();
+        if let Some(turn) = self.looks().filter(|_| ears > 0.05) {
+            let local = turn.conjugate() * (at - self.middle(EAR)) - Vec3::new(0.0, 0.0, ears * 0.25);
+            let round = local / (Vec3::new(0.55, 0.7, 0.85) * ears);
+            let far = round.length();
+            if far > 1e-3 {
+                out.head = Some((local.normalize_or(Vec3::Z), (local.length() * (1.0 - 1.0 / far) - skin).max(0.0)));
+            }
+        }
+        out
     }
 
     /// How much both hands belong to each other, from 0 to 1.
@@ -281,11 +310,30 @@ impl Watched {
             let hand = *posed.bone(human.arm[side].end);
             human.arm[side].reach(&human.skeleton, pose, posed, hand.at + by, hand.turn);
         };
-        for (side, spot) in self.spots().into_iter().enumerate() {
-            if let Some((at, much)) = shell.find(human, posed, &spot) {
-                let by = (at - palm(posed, side)) * much;
-                move_to(pose, posed, side, by);
+        let tips = |posed: &Posed, side: usize| grasp::tips(human, posed, side)[1..4].iter().sum::<Vec3>() / 3.0;
+        for (side, rests) in self.rests().into_iter().enumerate() {
+            let hand = shell.find(human, posed, &rests.palm, PALM);
+            let ends = rests.tips.and_then(|(spot, sure)| Some((shell.find(human, posed, &spot, TIP)?, spot, sure)));
+            let Some((at, much)) = hand else { continue };
+            let from = palm(posed, side);
+            let Some(((to, lies), spot, sure)) = ends else {
+                move_to(pose, posed, side, (at - from) * much);
+                continue;
+            };
+            // Fingers that lay on whoever performs lie on her, whose head or belly is rounder or flatter there.
+            let (was, now) = (tips(posed, side) - from, to - at);
+            let open = ((was.length() - 0.04) / 0.04).clamp(0.0, 1.0);
+            if let Some((was, now)) = was.try_normalize().zip(now.try_normalize()) {
+                let turn = within(Quat::IDENTITY, Quat::from_rotation_arc(was, now), LIES);
+                let turn = Quat::IDENTITY.slerp(turn, much.min(lies) * sure * open);
+                let hand = human.turned(posed, human.arm[side].end);
+                set(human, pose, posed, human.arm[side].end, turn * hand);
             }
+            // What touches counts: the palm of a hand that lies flat, and the fingers of one that only reaches her with those.
+            let near = |spot: &Spot| (-spot.off() / 0.03).exp();
+            let (one, other) = (near(&rests.palm) * (1.0 - sure / 2.0) + 1e-3, near(&spot) * sure / 2.0);
+            let by = ((at - palm(posed, side)) * much * one + (to - tips(posed, side)) * lies * other) / (one + other);
+            move_to(pose, posed, side, by);
         }
         let near = self.together();
         if near == 0.0 {

@@ -1330,7 +1330,7 @@ impl Stage {
             }
         }
         if let Some(body) = live.body.as_ref().filter(|_| live.acted.is_none()) {
-            shell.clear(human, &mut pose, &mut posed, &body.spots());
+            shell.clear(human, &mut pose, &mut posed, &body.rests());
         }
         built.put(&pose, &before, &mut person.body);
     }

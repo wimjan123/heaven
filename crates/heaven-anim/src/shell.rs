@@ -5,9 +5,9 @@
 
 use std::f32::consts::TAU;
 
-use glam::{Quat, Vec2, Vec3};
+use glam::{Mat3, Quat, Vec2, Vec3};
 
-use crate::{Human, LEFT, Pose, Posed, RIGHT};
+use crate::{Human, LEFT, Pose, Posed, RIGHT, grasp};
 
 /// Metres between two rings, and into how many ways each is measured.
 const STEP: f32 = 0.03;
@@ -16,8 +16,8 @@ const WAYS: usize = 24;
 const ELBOW: f32 = 0.04;
 const ARM: f32 = 0.036;
 const WRIST: f32 = 0.028;
-const PALM: f32 = 0.016;
-const TIP: f32 = 0.008;
+pub(crate) const PALM: f32 = 0.016;
+pub(crate) const TIP: f32 = 0.008;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Ring {
@@ -38,7 +38,7 @@ pub struct Shell {
 }
 
 /// So many ways from the middle of a head.
-const SIDES: usize = 64;
+const SIDES: usize = 160;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Round {
@@ -46,6 +46,8 @@ struct Round {
     at: Vec3,
     /// How far it goes each of [`side`].
     far: [f32; SIDES],
+    /// The furthest of those.
+    most: f32,
 }
 
 /// Ways that are spread evenly over a ball.
@@ -73,26 +75,26 @@ impl Round {
             let off = *point - at;
             let long = off.length();
             for (index, far) in far.iter_mut().enumerate() {
-                if side(index).dot(off) > 0.95 * long {
+                if side(index).dot(off) > 0.98 * long {
                     *far = far.max(long);
                 }
             }
         }
         // Nothing is there where her neck is.
         let least = far.iter().copied().filter(|it| *it > 0.0).fold(f32::INFINITY, f32::min);
-        Some(Self { at, far: far.map(|it| if it > 0.0 { it } else { least }) })
+        Some(Self { at, far: far.map(|it| if it > 0.0 { it } else { least }), most: far.into_iter().fold(0.0, f32::max) })
     }
 
     fn far(&self, way: Vec3) -> f32 {
         let (sum, total) = self.far.iter().enumerate().fold((0.0, 0.0), |(sum, total), (index, far)| {
-            let weight = ((side(index).dot(way) - 1.0) * 30.0).exp();
+            let weight = ((side(index).dot(way) - 1.0) * 75.0).exp();
             (sum + far * weight, total + weight)
         });
         sum / total
     }
 }
 
-/// Where on somebody a hand is: which way from the middle, as if that body were round, and how far it is off the skin, in metres.
+/// Where on somebody a point of a hand is: which way from the middle, as if that body were round, and how far it is off the skin, in metres.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Spot {
     /// How high on the trunk, from 0 at the hips to 1 at the shoulders, the way to the left and ahead, and how far off.
@@ -101,16 +103,58 @@ pub struct Spot {
     pub head: Option<(Vec3, f32)>,
 }
 
+/// How a hand and its arm are against somebody.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rests {
+    /// Where the middle of its knuckles is.
+    pub palm: Spot,
+    /// Where the tips of its fingers are, and how sure that is.
+    pub tips: Option<(Spot, f32)>,
+    /// Which way the wrist is from each thigh, as [`along`] has it, and how far off.
+    pub thighs: [Option<(Vec3, f32)>; 2],
+}
+
+/// The axes of a thigh: X along it and Y to her left.
+pub(crate) fn along(from: Vec3, to: Vec3, left: Vec3) -> Option<Quat> {
+    let x = (to - from).try_normalize()?;
+    let z = x.cross(left).try_normalize()?;
+    Some(Quat::from_mat3(&Mat3::from_cols(x, z.cross(x), z)))
+}
+
+/// The ways out of her for an arm: out of her trunk or her head on her own axes at rest, and out of each thigh on those of [`along`].
+#[derive(Clone, Copy, Default)]
+struct Leans {
+    body: Vec3,
+    thighs: [Vec3; 2],
+}
+
+impl Rests {
+    fn leans(&self, spot: &Spot) -> Leans {
+        Leans { body: spot.leans(), thighs: self.thighs.map(|it| it.map_or(Vec3::ZERO, |(way, off)| way * belongs(off))) }
+    }
+}
+
+/// Above the shoulders and below the hips there is no trunk to lie on.
+fn fits(high: f32) -> f32 {
+    ((high + 0.3) / 0.15).clamp(0.0, 1.0) * ((1.12 - high) / 0.15).clamp(0.0, 1.0)
+}
+
 /// How much a hand so far off somebody belongs to that spot.
-fn belongs(off: f32) -> f32 {
+pub(crate) fn belongs(off: f32) -> f32 {
     let far = ((off - 0.03) / 0.16).clamp(0.0, 1.0);
     1.0 - far * far * (3.0 - 2.0 * far)
 }
 
 impl Spot {
+    /// How far off her it is, where that is the least.
+    pub(crate) fn off(&self) -> f32 {
+        let trunk = self.trunk.filter(|it| fits(it.0) > 0.0).map(|it| it.2);
+        trunk.into_iter().chain(self.head.map(|it| it.1)).fold(1.0, f32::min)
+    }
+
     /// The way out of her for an arm whose hand is there, on her own axes at rest, and nothing for one that is nowhere near.
     fn leans(&self) -> Vec3 {
-        let trunk = self.trunk.map_or(Vec3::ZERO, |(_, way, off)| Vec3::new(way.x, -way.y, 0.0) * belongs(off));
+        let trunk = self.trunk.map_or(Vec3::ZERO, |(high, way, off)| Vec3::new(way.x, -way.y, 0.0) * belongs(off) * fits(high));
         let head = self.head.map_or(Vec3::ZERO, |(way, off)| way * belongs(off));
         if head.length() > trunk.length() { head } else { trunk }
     }
@@ -164,8 +208,9 @@ impl Shell {
         all.filter(|it| it.2.z.abs() <= STEP).min_by(|a, b| a.2.z.abs().total_cmp(&b.2.z.abs()))
     }
 
-    /// How deep a point with this much around it is in her, where it is the deepest. `leans` is the way out for that arm, on her own axes.
-    fn deep(&self, human: &Human, posed: &Posed, at: Vec3, thick: f32, leans: Vec3) -> Option<Deep> {
+    /// How deep a point with this much around it is in her, where it is the deepest. `leans` has the ways out for that arm.
+    fn deep(&self, human: &Human, posed: &Posed, at: Vec3, thick: f32, leans: Leans) -> Option<Deep> {
+        let Leans { body: leans, thighs: beside } = leans;
         let ring = self.beside(human, posed, at).map(|(ring, turn, local)| {
             let flat = local.truncate();
             let way = (flat.normalize_or(Vec2::NEG_Y) * (1.1 - leans.truncate().length()).max(0.1) + leans.truncate()).normalize_or(Vec2::NEG_Y);
@@ -181,15 +226,24 @@ impl Shell {
             }
             (goes, turn * way.extend(0.0))
         });
+        let left = human.leg.map(|it| posed.bone(it.root).at);
         let thighs = [LEFT, RIGHT].into_iter().filter(|side| self.thighs[*side] > 0.0).map(|side| {
             let [from, to, _] = human.leg[side].joints(posed);
             let share = ((at - from).dot(to - from) / from.distance_squared(to)).clamp(0.2, 1.0);
             let off = at - from.lerp(to, share);
-            (self.thighs[side] + thick - off.length(), off.normalize_or(Vec3::NEG_Y))
+            // On the side of it where that arm was on whoever performs, also when hers is just past the middle.
+            let leans = along(from, to, left[LEFT] - left[RIGHT]).map_or(Vec3::ZERO, |it| it * beside[side]);
+            let way = (off.normalize_or(Vec3::NEG_Y) * (1.1 - leans.length()).max(0.1) + leans).normalize_or(Vec3::NEG_Y);
+            let (wide, goes) = (self.thighs[side] + thick, way.dot(off));
+            let room = wide * wide - off.length_squared();
+            (if room > 0.0 { (goes * goes + room).sqrt() - goes } else { 0.0 }, way)
         });
-        let head = self.head.as_ref().map(|head| {
+        let head = self.head.as_ref().and_then(|head| {
             let turn = human.turned(posed, human.head());
             let local = turn.conjugate() * (at - self.head_at(human, posed, head.at));
+            if local.length() > head.most + thick {
+                return None;
+            }
             let way = (local.normalize_or(Vec3::NEG_Y) * (1.1 - leans.length()).max(0.1) + leans).normalize_or(Vec3::NEG_Y);
             let mut goes = 0.0;
             for _ in 0..12 {
@@ -200,7 +254,7 @@ impl Shell {
                 }
                 goes += missing.max(0.002);
             }
-            (goes, turn * way)
+            Some((goes, turn * way))
         });
         ring.into_iter().chain(thighs).chain(head).filter(|it| it.0 > 0.0).max_by(|a, b| a.0.total_cmp(&b.0))
     }
@@ -210,8 +264,8 @@ impl Shell {
         posed.bone(bone).at + human.turned(posed, bone) * (middle - human.still.bone(bone).at)
     }
 
-    /// Where a palm has to be to lie on the same spot of her, and how much it belongs there.
-    pub fn find(&self, human: &Human, posed: &Posed, spot: &Spot) -> Option<(Vec3, f32)> {
+    /// Where a point of a hand that is this thick has to be to lie on the same spot of her, and how much it belongs there.
+    pub(crate) fn find(&self, human: &Human, posed: &Posed, spot: &Spot, thick: f32) -> Option<(Vec3, f32)> {
         let trunk = spot.trunk.and_then(|(high, way, off)| {
             let shoulders = (posed.bone(human.arm[LEFT].root).at + posed.bone(human.arm[RIGHT].root).at) / 2.0;
             let (ring, turn, local) = self.beside(human, posed, human.hips(posed).lerp(shoulders, high))?;
@@ -219,12 +273,10 @@ impl Shell {
             // As wide and as deep as she is there, and exactly on her.
             let (wide, deep) = (ring.far(Vec2::X * way.x.signum()), ring.far(Vec2::NEG_Y * way.y.signum()));
             let out = Vec2::new(way.x * wide, -way.y * deep).normalize_or(Vec2::NEG_Y);
-            // Above the shoulders and below the hips there is nothing to lie on.
-            let fits = ((high + 0.3) / 0.15).clamp(0.0, 1.0) * ((1.12 - high) / 0.15).clamp(0.0, 1.0);
-            Some((middle + turn * (out * (ring.far(out) + PALM + off)).extend(0.0), belongs(off) * fits))
+            Some((middle + turn * (out * (ring.far(out) + thick + off)).extend(0.0), belongs(off) * fits(high)))
         });
         let head = spot.head.zip(self.head.as_ref()).map(|((way, off), head)| {
-            (self.head_at(human, posed, head.at) + human.turned(posed, human.head()) * way * (head.far(way) + PALM + off), belongs(off))
+            (self.head_at(human, posed, head.at) + human.turned(posed, human.head()) * way * (head.far(way) + thick + off), belongs(off))
         });
         match (trunk, head) {
             (Some(a), Some(b)) if a.1 + b.1 > 1e-4 => Some(((a.0 * a.1 + b.0 * b.1) / (a.1 + b.1), a.1.max(b.1))),
@@ -234,9 +286,9 @@ impl Shell {
     }
 
     /// Brings both arms out of her. A hand that lay on somebody's belly lies on hers.
-    pub fn clear(&self, human: &Human, pose: &mut Pose, posed: &mut Posed, spots: &[Spot; 2]) {
+    pub fn clear(&self, human: &Human, pose: &mut Pose, posed: &mut Posed, rests: &[Rests; 2]) {
         for side in [LEFT, RIGHT] {
-            self.aside(human, pose, posed, side, &spots[side]).apply(human, pose, posed, side);
+            self.aside(human, pose, posed, side, &rests[side]).apply(human, pose, posed, side);
         }
     }
 
@@ -277,22 +329,27 @@ impl Shell {
         })
     }
 
-    /// How far a wrist has to go to bring what is the deepest in her of its arm and its hand out, on the axes of her chest. `spot` is where that
-    /// hand is on whoever performs, which says the way.
-    pub(crate) fn push(&self, human: &Human, posed: &Posed, side: usize, spot: &Spot) -> Vec3 {
+    /// How far a wrist has to go to bring what is the deepest in her of its arm and its hand out, on the axes of her chest. `rests` is how that
+    /// arm is on whoever performs, which says the way.
+    pub(crate) fn push(&self, human: &Human, posed: &Posed, side: usize, rests: &Rests) -> Vec3 {
         let [_, elbow, wrist] = human.arm[side].joints(posed);
-        let way = spot.leans();
-        let tips = human.fingers[side].iter().filter_map(|it| it.last()).map(|bone| (posed.bone(*bone).at, TIP, 1.0));
+        let way = rests.leans(&rests.palm);
+        // Fingers that go on past her body come out the way of the hand.
+        let ends = rests.tips.map_or(way, |(tips, sure)| {
+            let ends = rests.leans(&tips);
+            Leans { body: way.body.lerp(ends.body, sure), ..way }
+        });
+        let tips = grasp::tips(human, posed, side).map(|at| (at, TIP, 1.0, ends));
         let knuckles = human.fingers[side].iter().filter_map(|it| it.iter().rev().nth(2)).map(|bone| (posed.bone(*bone).at, PALM, 1.0));
         // The nearer to the elbow, the further the wrist has to go to bring a point out. An arm that is too short to go around her comes out where
         // the elbow is, and its hand less far around.
         let arm = [(0.7, ARM), (1.0, WRIST)].map(|(share, thick)| (elbow.lerp(wrist, share), thick, share));
-        let bend = [(0.0, ELBOW, 0.5), (0.35, ARM, 0.65)].map(|(at, thick, share)| (elbow.lerp(wrist, at), thick, share, Vec3::ZERO));
+        let bend = [(0.0, ELBOW, 0.5), (0.35, ARM, 0.65)].map(|(at, thick, share)| (elbow.lerp(wrist, at), thick, share, Leans { body: Vec3::ZERO, ..way }));
         let deepest = arm
             .into_iter()
             .chain(knuckles)
-            .chain(tips)
             .map(|(at, thick, share)| (at, thick, share, way))
+            .chain(tips)
             .chain(bend)
             .filter_map(|(at, thick, share, way)| self.deep(human, posed, at, thick, way).map(|(deep, out)| (deep, out / share)))
             .max_by(|a, b| a.0.total_cmp(&b.0));
@@ -300,7 +357,7 @@ impl Shell {
     }
 
     /// How an arm of this one moment goes out of her.
-    fn aside(&self, human: &Human, pose: &Pose, posed: &Posed, side: usize, spot: &Spot) -> Aside {
+    fn aside(&self, human: &Human, pose: &Pose, posed: &Posed, side: usize, rests: &Rests) -> Aside {
         let mut out = Aside::default();
         if self.is_empty() {
             return out;
@@ -314,7 +371,7 @@ impl Shell {
             let weights = costs.map(|it| (least - it).exp());
             out.elbow = weights.iter().enumerate().map(|(index, it)| turns(index) * it).sum::<f32>() / weights.iter().sum::<f32>();
             Aside { wrist: Vec3::ZERO, ..out }.apply(human, &mut pose, &mut posed, side);
-            let push = self.push(human, &posed, side, spot);
+            let push = self.push(human, &posed, side, rests);
             if push == Vec3::ZERO {
                 break;
             }
@@ -330,11 +387,12 @@ pub(crate) fn turns(index: usize) -> f32 {
     (index as f32 - (TURNS / 2) as f32) * 0.125
 }
 
-/// How an arm goes aside: where its wrist goes on the axes of her chest, and by how many radians its elbow goes around the line from the
-/// shoulder to the wrist.
+/// How an arm goes aside: where its wrist goes and by how much its hand turns around which axis, both on the axes of her chest, and by how many
+/// radians its elbow goes around the line from the shoulder to the wrist.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Aside {
     pub(crate) wrist: Vec3,
+    pub(crate) hand: Vec3,
     pub(crate) elbow: f32,
 }
 
@@ -344,8 +402,9 @@ impl Aside {
             return;
         }
         let limb = human.arm[side];
-        let hand = *posed.bone(limb.end);
-        limb.reach(&human.skeleton, pose, posed, hand.at + human.turned(posed, human.chest()) * self.wrist, hand.turn);
+        let (mut hand, chest) = (*posed.bone(limb.end), human.turned(posed, human.chest()));
+        hand.turn = Quat::from_scaled_axis(chest * self.hand) * hand.turn;
+        limb.reach(&human.skeleton, pose, posed, hand.at + chest * self.wrist, hand.turn);
         if self.elbow.abs() > 1e-5 {
             let [shoulder, _, wrist] = limb.joints(posed);
             let turn = Quat::from_axis_angle((wrist - shoulder).normalize_or(Vec3::NEG_Z), self.elbow);
@@ -359,7 +418,7 @@ impl Aside {
 
     /// Metres, about.
     pub fn size(&self) -> f32 {
-        self.wrist.length() + self.elbow.abs() * 0.25
+        self.wrist.length() + self.elbow.abs() * 0.25 + self.hand.length() * 0.1
     }
 }
 
@@ -449,7 +508,7 @@ pub(crate) mod tests {
     pub(crate) fn deepest(shell: &Shell, human: &Human, posed: &Posed, side: usize) -> f32 {
         let [_, elbow, wrist] = human.arm[side].joints(posed);
         let points = (0..=4).map(|it| elbow.lerp(wrist, it as f32 / 4.0)).chain(human.fingers[side].iter().flatten().map(|it| posed.bone(*it).at));
-        points.filter_map(|at| shell.deep(human, posed, at, 0.0, Vec3::ZERO)).map(|it| it.0).fold(0.0, f32::max)
+        points.filter_map(|at| shell.deep(human, posed, at, 0.0, Leans::default())).map(|it| it.0).fold(0.0, f32::max)
     }
 
     #[test]
@@ -463,8 +522,9 @@ pub(crate) mod tests {
                 belly + Vec3::X * 0.12 - Vec3::Z * 0.1,
                 human.still.bone(human.head()).at + AHEAD * 0.06 + Vec3::Z * 0.08,
             ];
-            let trunk = |x: f32, y: f32| Spot { trunk: Some((0.4, Vec2::new(x, y), 0.0)), head: None };
-            let spots = [trunk(0.0, 1.0), trunk(1.0, 0.0), Spot { head: Some((AHEAD, 0.0)), trunk: None }];
+            let on = |palm: Spot| Rests { palm, ..Rests::default() };
+            let trunk = |x: f32, y: f32| on(Spot { trunk: Some((0.4, Vec2::new(x, y), 0.0)), head: None });
+            let spots = [trunk(0.0, 1.0), trunk(1.0, 0.0), on(Spot { head: Some((AHEAD, 0.0)), trunk: None })];
             for (index, goal) in goals.into_iter().enumerate() {
                 for turn in [Quat::IDENTITY, Quat::from_rotation_z(0.8) * Quat::from_rotation_x(0.3)] {
                     let mut pose = human.skeleton.rest();
@@ -477,7 +537,7 @@ pub(crate) mod tests {
                     let (was, before) = (deepest(&shell, &human, &posed, LEFT), posed.bone(limb.end).at);
                     assert!(was > 0.02, "goal {index} is in her: {was}");
                     let right = posed.bone(human.arm[RIGHT].end).at;
-                    shell.clear(&human, &mut pose, &mut posed, &[spots[index], Spot::default()]);
+                    shell.clear(&human, &mut pose, &mut posed, &[spots[index], Rests::default()]);
                     let after = deepest(&shell, &human, &posed, LEFT);
                     assert!(after < 0.006, "goal {index}: still {after} m in her");
                     assert!(posed.bone(limb.end).at.distance(before) < was * 3.0 + 0.09, "goal {index}: no further than it has to");
@@ -503,9 +563,9 @@ pub(crate) mod tests {
             human.arm[side].reach(&human.skeleton, &mut pose, &mut posed, at + (out + AHEAD) * 0.35, turn);
         }
         let before = pose.clone();
-        shell.clear(&human, &mut pose, &mut posed, &[Spot::default(); 2]);
+        shell.clear(&human, &mut pose, &mut posed, &[Rests::default(); 2]);
         assert_eq!(pose, before);
-        Shell::default().clear(&human, &mut pose, &mut posed, &[Spot::default(); 2]);
+        Shell::default().clear(&human, &mut pose, &mut posed, &[Rests::default(); 2]);
         assert_eq!(pose, before);
     }
 }
