@@ -3,7 +3,7 @@
 use rune::{Color, Cursor, Cx, El, LineCap, PointerButton, ScrollSpec, Shape, SurfaceFit, TextStyle, Tx, canvas, col, el, row, text, text_input};
 
 use crate::{
-    app::{MocapView, OpenMenu, PLAYBACK_RATES, RegieApp, SidebarTab, fit_16_9},
+    app::{BACKDROPS, MocapView, OpenMenu, PLAYBACK_RATES, RegieApp, SidebarTab, StudioView, fit_16_9},
     mocap::{
         phone::Link,
         web::{Address, Seen},
@@ -611,6 +611,12 @@ fn camera_panel(s: &RegieApp) -> El {
 fn mocap_monitor(s: &RegieApp, mut viewport: El, size: [f32; 2]) -> El {
     let camera = s.mocap.web().and_then(|web| Some((web, web.size()?)));
     let films = s.mocap_view == MocapView::Camera;
+    let looks = |key: &'static str, name: &'static str, to: MocapView| {
+        btn(key, name, s.mocap_view == to, false, true).on_press(move |s: &mut RegieApp| {
+            s.mocap_view = to;
+            s.show_studio();
+        })
+    };
     if let Some((web, own)) = camera {
         let share = own[0].max(1) as f32 / own[1].max(1) as f32;
         let place = if films {
@@ -641,9 +647,29 @@ fn mocap_monitor(s: &RegieApp, mut viewport: El, size: [f32; 2]) -> El {
             .key("mocap-view")
             .absolute(14.0, 14.0)
             .gap(6.0)
-            .child(btn("view-scene", "Personage", !films, false, true).on_press(|s: &mut RegieApp| s.mocap_view = MocapView::Scene))
-            .child(btn("view-camera", "Camera", films, false, true).on_press(|s: &mut RegieApp| s.mocap_view = MocapView::Camera)),
+            .child(looks("view-studio", "Studio", MocapView::Studio))
+            .child(looks("view-scene", "Scène", MocapView::Scene))
+            .child(looks("view-camera", "Camera", MocapView::Camera)),
     );
+    if s.studio_now().is_some() {
+        let mut swatches = row().key("studio-colors").absolute(14.0, size[1] - 46.0).gap(6.0).items_center();
+        for (index, (name, [r, g, b])) in BACKDROPS.into_iter().enumerate() {
+            swatches = swatches.child(
+                btn(format!("studio-{index}"), name, s.studio.color == index, false, true)
+                    .gap(6.0)
+                    .child(el().w(10.0).h(10.0).radius(5.0).fill(rgb(r, g, b)).border(1.0, BORDER))
+                    .on_press(move |s: &mut RegieApp| {
+                        s.studio.color = index;
+                        s.show_studio();
+                    }),
+            );
+        }
+        let front = btn("studio-front", "Voorkant", false, false, true).on_press(|s: &mut RegieApp| {
+            s.studio = StudioView { color: s.studio.color, ..StudioView::default() };
+            s.show_studio();
+        });
+        viewport = viewport.child(swatches.child(front));
+    }
     if let Some(count) = s.mocap.counts() {
         viewport = viewport.child(
             col()
@@ -705,6 +731,13 @@ fn draw_body(seen: &Seen, w: f32, h: f32) -> Shape {
         let (Some(a), Some(b)) = (seen.image.get(from), seen.image.get(to)) else { continue };
         if a[2].min(b[2]) > 0.5 {
             shape = shape.line([a[0] * w, a[1] * h], [b[0] * w, b[1] * h], wide, LineCap::Round, MINT);
+        }
+    }
+    for hand in seen.hands.iter().flatten() {
+        // Four parts for each finger, the first of them from the wrist.
+        for point in 1..hand.image.len() {
+            let (a, b) = (hand.image[if point % 4 == 1 { 0 } else { point - 1 }], hand.image[point]);
+            shape = shape.line([a[0] * w, a[1] * h], [b[0] * w, b[1] * h], wide * 0.6, LineCap::Round, MINT);
         }
     }
     shape
@@ -926,7 +959,8 @@ fn mocap_panel(s: &RegieApp) -> El {
         .gap(6.0)
         .child(text("Live").font(dim_style()).color(TEXT_DIM))
         .child(part("mocap-live", "Gezicht", s.live, |s| &mut s.live))
-        .child(part("mocap-body", "Lichaam", s.live_body, |s| &mut s.live_body));
+        .child(part("mocap-body", "Lichaam", s.live_body, |s| &mut s.live_body))
+        .child(part("mocap-steps", "Lopen", s.live_steps, |s| &mut s.live_steps));
     let mut along = btn("mocap-along", "Scène speelt mee", s.along, false, !busy).grow(1.0);
     let mut films = btn("mocap-films", "Ook op iPhone", s.mocap.phone_films, false, !busy).grow(1.0);
     if !busy {
@@ -1008,13 +1042,17 @@ fn mocap_panel(s: &RegieApp) -> El {
 
 fn take_details(s: &RegieApp, take: &crate::mocap::store::Take, busy: bool) -> El {
     let playing = s.replay.as_ref().is_some_and(|it| it.id == take.id);
-    let can_play = (take.face.is_some() || take.pose.is_some()) && s.is_ready() && !busy;
+    let solved = take.solved(s.mocap.home()).is_some();
+    let can_play = (take.face.is_some() || take.pose.is_some() || solved) && s.is_ready() && !busy;
     let mut play = btn("take-play", if playing { "Stop" } else { "Bekijk" }, playing, false, can_play).grow(1.0);
     if can_play {
         play = play.on_press(|s: &mut RegieApp, tx: &mut Tx| s.play_take(tx));
     }
     let mut buttons =
         row().w_full().gap(6.0).child(play).child(btn("take-folder", "Map", false, false, true).grow(1.0).on_press(|s: &mut RegieApp| s.show_take()));
+    if solved && !playing {
+        buttons = buttons.child(btn("take-solved", "Uitgewerkt", !s.rough, false, true).grow(1.0).on_press(|s: &mut RegieApp| s.rough = !s.rough));
+    }
     if take.phone.as_ref().is_some_and(|it| it.folder.is_empty() && !it.name.is_empty()) && !s.mocap.fetches(take) {
         let there = s.mocap.status().link == Link::On;
         let mut fetch = btn("take-fetch", "Haal iPhone op", false, false, there).grow(1.0);
@@ -1404,6 +1442,7 @@ fn menu_overlay(s: &RegieApp, menu: OpenMenu) -> El {
                     menu_item(format!("pick-who-{i}"), who.clone(), s.performer.as_ref() == Some(who)).on_press(move |s: &mut RegieApp| {
                         s.open_menu = None;
                         s.performer = Some(picked.clone());
+                        s.show_studio();
                     })
                 })
                 .collect(),

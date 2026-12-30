@@ -123,14 +123,15 @@ impl Recipe {
     fn part(&self, human: &Human, beside: &Path, root: &Path, controls: &Controls, people: &dyn People) -> Result<(Take, Option<[f32; 4]>)> {
         ensure!(!self.from.is_empty(), "\"from\" says which file it comes from");
         let path = find(&self.from, beside, root, people.inputs());
-        let captured = path.extension().is_some_and(|it| it == "json");
         let source = if self.from.starts_with('/') && !path.exists() {
             exported(people.unreal(&self.from)?)
         } else {
             read(&path, self.animation.as_deref(), self.made.as_deref(), controls, people)?
         };
+        // What a solver for one plain film gets wrong.
+        let captured = matches!(source, Source::Body(_)) && path.extension().is_some_and(|it| it == "json");
         let (source, recorded) = match source {
-            Source::Body(take) => (take, true),
+            Source::Body(take) | Source::Seen(take) => (take, true),
             Source::Walk(stroll) => (stroll.take(human, self.rounds.unwrap_or(4), MOST), false),
             Source::Face { fps, curves, head } => {
                 let take = self.cut(&face(human, fps, curves, &head));

@@ -124,6 +124,14 @@ pub struct Worn {
     pub hard: f32,
 }
 
+impl Worn {
+    /// Whether she has it on while `switches` stand so, on top of those that she came in.
+    pub fn is_on(&self, came: &BTreeMap<String, String>, switches: &HashMap<&str, &str>) -> bool {
+        let stands = |switch: &str| switches.get(switch).copied().or_else(|| came.get(switch).map(String::as_str));
+        if self.when.is_empty() { self.visible } else { self.when.iter().all(|(switch, state)| stands(switch) == Some(state)) }
+    }
+}
+
 /// One hairstyle of a person, brows and lashes too.
 #[derive(Clone, Debug)]
 pub struct Grown {

@@ -74,7 +74,7 @@ pub fn moves(who: &str, data: &Path, people: &dyn People) -> Result<Moves> {
             people.unreal(name)?
         } else {
             match read(&data.join(name), None, None, &controls, people)? {
-                Source::Body(take) => take,
+                Source::Body(take) | Source::Seen(take) => take,
                 _ => anyhow::bail!("{name} has no body"),
             }
         };

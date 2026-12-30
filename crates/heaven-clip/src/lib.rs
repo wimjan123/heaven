@@ -19,6 +19,7 @@ mod recipe;
 pub mod release;
 pub mod scene;
 pub mod score;
+mod seen;
 pub mod sheet;
 mod shelf;
 pub mod solve;
@@ -39,12 +40,15 @@ pub use moves::{Course, Step, moves};
 pub use reach::{Grip, Grips, Reach, part};
 pub use recipe::{ANYBODY, Made, Recipe};
 pub use score::{Beat, Carry, CompiledScore, Contact, FramePlan, Prop, Score, StyleProfile};
+pub use seen::Seen;
 pub use shelf::{Kept, Lying, Named, Shelf};
 pub use solve::{Solved, solve_score};
 
 /// What a file held.
 pub enum Source {
     Body(Take),
+    /// A body out of the films of a recording, which is right about the head and about which foot stands.
+    Seen(Take),
     /// A walk cycle that can be fitted to any body.
     Walk(Stroll),
     /// Only the numbers of a face. Its body stays as it is.

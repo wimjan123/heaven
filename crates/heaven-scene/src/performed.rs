@@ -1,10 +1,11 @@
 //! What somebody performs right now in front of a camera, on one of the cast. A face replaces that of the staging, and its head turns on top of
 //! how she was staged. A body replaces as much of hers as the camera sees.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use glam::Quat;
-use heaven_anim::{Human, Pose, Watched};
+use heaven_anim::{Human, Pose, Shell, Watched};
+use heaven_clip::Seen;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Performed {
@@ -15,6 +16,28 @@ pub struct Performed {
     /// How the head is turned against one that looks straight ahead, for somebody who faces [`heaven_anim::AHEAD`].
     pub head: Option<Quat>,
     pub body: Option<Watched>,
+    /// The second of the scene at which she began. From there she goes where the body goes, whatever the staging does with her meanwhile.
+    /// Without it she begins anew from where she is staged now.
+    pub from: Option<f64>,
+    /// A whole recording of a body, instead of one moment of it. It has the head as well, with the hands where they lay on it, so `head` is
+    /// not asked then.
+    pub acted: Option<Acted>,
+}
+
+/// Where a recording of a body is.
+#[derive(Clone, Debug)]
+pub struct Acted {
+    pub seen: Arc<Seen>,
+    /// Of the recording.
+    pub second: f64,
+    /// She goes along with the steps, and does not stay on her spot.
+    pub walks: bool,
+}
+
+impl PartialEq for Acted {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.seen, &other.seen) && (self.second, self.walks) == (other.second, other.walks)
+    }
 }
 
 impl Performed {
@@ -26,9 +49,9 @@ impl Performed {
         }
     }
 
-    pub(crate) fn pose(&self, human: &Human, pose: &mut Pose) {
+    pub(crate) fn pose(&self, human: &Human, pose: &mut Pose, shell: &Shell) {
         match (&self.body, self.head) {
-            (Some(body), head) if body.is_there() => body.lay(human, pose, head),
+            (Some(body), head) if body.is_there() => body.lay_on(human, pose, head, shell),
             (_, Some(head)) => turn(human, pose, head),
             _ => {}
         }
@@ -36,7 +59,7 @@ impl Performed {
 }
 
 /// Each bone of the neck carries on what the ones below it began.
-fn turn(human: &Human, pose: &mut Pose, head: Quat) {
+pub(crate) fn turn(human: &Human, pose: &mut Pose, head: Quat) {
     let mut posed = human.place(pose);
     let was: Vec<Quat> = human.neck.iter().map(|bone| posed.bone(*bone).turn).collect();
     // Her chest says which way she stands, sits or lies, because the camera knows nothing of that.

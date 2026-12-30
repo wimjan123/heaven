@@ -193,7 +193,7 @@ mod tests {
             let view = CameraPose { eye: [orig.eye[0] + req.camera.right, orig.eye[1] + req.camera.forward, orig.eye[2] + req.camera.up], ..orig };
             self.events.push_back(RenderEvent::Frame {
                 generation: req.generation,
-                request: req.clone(),
+                request: Box::new(req.clone()),
                 shot: ShotInfo { frame: req.frame, size: [w, h], place: "Studio".into(), original: orig, view },
                 pixels: Arc::from(pixels),
                 distance: req.measure.map(|at| 4.0 + at[0]),
@@ -623,6 +623,17 @@ mod tests {
         rt.key(KeyEvent { key: Key::Text("v".into()), mods: Mods::default() });
         rt.frame(0.016);
         assert_eq!((rt.state.tab, rt.state.performer.as_deref()), (app::SidebarTab::Mocap, Some("A")));
+
+        // She stands in the studio, and the mouse goes around her there and marks nothing.
+        let studio = rt.state.studio_now().unwrap();
+        assert_eq!(studio.who, "A");
+        rt.state.studio.color = 2;
+        assert!(rt.state.studio_now().unwrap().color.min_element() > 0.99);
+        for view in [app::MocapView::Scene, app::MocapView::Camera] {
+            rt.state.mocap_view = view;
+            assert!(rt.state.studio_now().is_none());
+        }
+        rt.state.mocap_view = app::MocapView::Studio;
 
         // With nothing new there is nothing to draw, for a while.
         let tells = |rt: &mut Runtime<RegieApp>, now: f64| {

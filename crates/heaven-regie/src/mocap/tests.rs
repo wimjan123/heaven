@@ -248,9 +248,18 @@ fn a_recording_of_everything_at_once() {
     noted.save().unwrap();
     assert!(sums(take)["take.json"] != before["take.json"] && sums(take)["face.csv"] == before["face.csv"]);
     let brief = noted.brief(&home);
-    for expected in
-        ["Sample", "Hall", "Use the smile.", "beeld 60 tot 90", "face.csv", "body.webm", "iphone/", "CTRL_expressions_", &take.folder.display().to_string()]
-    {
+    for expected in [
+        "Sample",
+        "Hall",
+        "Use the smile.",
+        "beeld 60 tot 90",
+        "face.csv",
+        "body.webm",
+        "iphone/",
+        "CTRL_expressions_",
+        "take.py",
+        &take.folder.display().to_string(),
+    ] {
         assert!(brief.contains(expected), "missing {expected} in:\n{brief}");
     }
     #[cfg(unix)]

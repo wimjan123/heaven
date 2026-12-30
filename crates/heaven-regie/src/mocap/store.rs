@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use glam::Quat;
+use glam::{Quat, Vec3};
 use heaven_clip::Inputs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     Sample,
+    body::Stance,
     livelink::{Face, Rest},
     web::Seen,
 };
@@ -99,6 +100,9 @@ pub struct PoseFile {
     /// are as the camera has them.
     #[serde(default = "level")]
     pub level: [f32; 4],
+    /// Where somebody stood then, in lengths of the legs from the camera, on the axes of who stands so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stood: Option<[f32; 3]>,
 }
 
 fn level() -> [f32; 4] {
@@ -106,10 +110,15 @@ fn level() -> [f32; 4] {
 }
 
 impl PoseFile {
-    /// `level` as a turn, also when a file says nothing sensible.
-    pub fn stood(&self) -> Quat {
+    pub fn of(file: &str, frames: u32, stance: Stance) -> Self {
+        Self { file: file.into(), frames, level: stance.level.to_array(), stood: stance.at.map(|it| it.to_array()) }
+    }
+
+    /// The same back again, also when a file says nothing sensible.
+    pub fn stance(&self) -> Stance {
         let level = Quat::from_array(self.level);
-        if level.is_finite() && level.length_squared() > 1e-6 { level.normalize() } else { Quat::IDENTITY }
+        let fits = (1e-6..1e6).contains(&level.length_squared());
+        Stance { level: if fits { level.normalize() } else { Quat::IDENTITY }, at: self.stood.map(Vec3::from).filter(|it| it.is_finite()) }
     }
 }
 
@@ -210,6 +219,11 @@ impl Take {
         self.folder.join(name)
     }
 
+    /// The body that was solved out of all films of it, once somebody did.
+    pub fn solved(&self, home: &Path) -> Option<PathBuf> {
+        Some(home.join("Results").join(self.folder.file_name()?).join("solved.json")).filter(|it| it.is_file())
+    }
+
     /// Writes down what it is. Until its files are listed as well with [`Take::seal`], other tools leave it alone.
     pub fn save(&self) -> Result<()> {
         let _alone = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
@@ -299,6 +313,16 @@ impl Take {
             out.push("De tijden zijn op ongeveer een tiende seconde juist. Leg de films precies gelijk op hun geluid.".into());
         }
         out.extend(self.problems.iter().map(|it| format!("Let op: {it}")));
+        if self.camera.is_some() {
+            out.push(match self.solved(home) {
+                Some(file) => {
+                    format!("De film is al uitgewerkt: {}. heaven-clip leest dit als `from` van een Recipe, en Bekijk in Regie speelt het af.", file.display())
+                }
+                None => "De film uitwerken gaat met tools/mocap/take.py in de repo van de Heaven Engine, met --also voor een film van een tweede camera. \
+                         docs/mocap.md zegt hoe. Doe dat op deze computer. Daarna speelt Bekijk in Regie het af."
+                    .into(),
+            });
+        }
         out.extend([
             String::new(),
             format!(
@@ -415,9 +439,12 @@ impl Track {
 /// Where the body was in every picture that the browser looked at, from `zero` on.
 pub fn write_pose(path: &Path, seen: &[Seen], zero: f64, seconds: f64) -> Result<u32> {
     let near = |at: f64| (-1.0..=seconds + 1.0).contains(&(at - zero));
-    let rows: Vec<Value> =
-        seen.iter().filter(|it| near(it.at)).map(|it| json!({ "at": ((it.at - zero) * 1e4).round() / 1e4, "image": it.image, "world": it.world })).collect();
-    let about = "MediaPipe Pose. For each picture 33 points: image has x and y in shares of the picture from the top left and how visible it is, world has metres from the middle of the hips with y down and z away from the camera.";
+    let rows: Vec<Value> = seen
+        .iter()
+        .filter(|it| near(it.at))
+        .map(|it| json!({ "at": ((it.at - zero) * 1e4).round() / 1e4, "image": it.image, "world": it.world, "hands": it.hands, "wide": it.wide }))
+        .collect();
+    let about = "MediaPipe Pose and Hands. For each picture 33 points: image has x and y in shares of the picture from the top left and how visible it is, world has metres from the middle of the hips with y down and z away from the camera. hands has the left and the right one when they were found, each with 21 points: the wrist, and then four of each finger from the thumb on, from its root to its tip. Their world counts from the middle of the hand. wide is how wide the picture is against its height.";
     let mut out = BufWriter::new(fresh(path)?);
     serde_json::to_writer(&mut out, &json!({ "about": about, "frames": rows }))?;
     out.into_inner()?.sync_all()?;

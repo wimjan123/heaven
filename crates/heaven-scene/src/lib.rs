@@ -30,6 +30,7 @@ pub mod shelter;
 mod snow;
 pub mod solid;
 mod stage;
+pub mod studio;
 mod surface;
 pub mod tracks;
 mod weather;
@@ -45,7 +46,7 @@ pub use gait::Gait;
 pub use ground::Ground;
 /// Somebody whom a vehicle carries.
 pub use heaven_anim::{
-    Place as Stands, Watched,
+    Fingers, Place as Stands, Watched,
     grasp::Shape as FingerShape,
     mount::{Fist, Holds, Mount},
 };
@@ -62,7 +63,8 @@ pub use heaven_clip::People;
 pub use library::{Grown, Library, Person, Worn, own};
 pub use mood::{Mood, Moods};
 pub use owned::Uses;
-pub use performed::Performed;
+pub use performed::{Acted, Performed};
 pub use prints::Gives;
 pub use shelter::Shelter;
 pub use stage::{Around, Carry, Stage};
+pub use studio::Studio;

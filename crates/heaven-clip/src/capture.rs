@@ -1,10 +1,10 @@
-//! Read solved motion from `body.json` with its accompanying data, or from `face.json`.
+//! Read solved motion from `body.json` with its accompanying data, from `solved.json`, or from `face.json`.
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec3};
-use heaven_anim::{Take, Touch};
+use heaven_anim::{Human, Take, Touch};
 use heaven_bake::axes;
 use serde::Deserialize;
 use serde_json::Value;
@@ -48,6 +48,11 @@ struct Face {
 pub fn read(path: &Path, mut about: Value, made: Option<&str>, people: &dyn People) -> Result<Source> {
     if let Some(who) = made {
         about["who"] = who.into();
+    }
+    if super::seen::is(&about) {
+        let who = made.unwrap_or(people.default_person());
+        let human = Human::of(&super::skeleton(&people.bones(who)?)?)?;
+        return Ok(Source::Seen(super::Seen::of(about)?.take(&human)));
     }
     if about.get("bones").is_some() { body(path, serde_json::from_value(about)?, people).map(Source::Body) } else { face(serde_json::from_value(about)?) }
 }

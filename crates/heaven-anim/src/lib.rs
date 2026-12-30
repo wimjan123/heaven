@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod acted;
 pub mod anatomy;
 pub mod bed;
 pub mod clasp;
@@ -32,6 +33,7 @@ pub mod retarget;
 mod rig;
 mod roles;
 pub mod seat;
+pub mod shell;
 pub mod sink;
 mod skeleton;
 pub mod spacetime;
@@ -42,6 +44,7 @@ pub mod walk;
 pub mod watched;
 pub mod whole;
 
+pub use acted::{Boots, act, over, placed};
 pub use human::{AHEAD, FINGERS, Human, LEFT, RIGHT, heading};
 pub use limb::Limb;
 pub use mass::{BodyMass, Segment};
@@ -51,7 +54,8 @@ pub use muscle::{MuscleLayer, MuscleProfile, physicalize};
 pub use place::Place;
 pub use rig::{Controls, Rig, Work};
 pub use roles::{Part, Roles};
+pub use shell::{Aside, Rests, Shell, Spot};
 pub use skeleton::{Binding, Follow, Pose, Posed, Skeleton, Socket};
 pub use stroll::Stroll;
 pub use take::{Take, Touch};
-pub use watched::Watched;
+pub use watched::{Fingers, Watched};
