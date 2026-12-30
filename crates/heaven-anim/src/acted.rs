@@ -14,6 +14,8 @@ use crate::{
 const EASES: f32 = 0.09;
 /// How often what is left is taken away again.
 const ROUNDS: usize = 12;
+/// And how often once the hands have turned back to where they touched.
+const AFTER: usize = 3;
 
 /// What somebody has on her feet that is hard, such as the shell of a ski boot: the points of its sole at rest, left and right, each with the
 /// bone that it hangs from.
@@ -89,7 +91,18 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
             [LEFT, RIGHT].map(|side| on_chest(human, &posed, side))
         })
         .collect();
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS + AFTER {
+        // Only once the arms are out of her, because a hand that turns while its wrist still goes aside sends that ever further away.
+        for side in [LEFT, RIGHT].into_iter().filter(|_| round == ROUNDS) {
+            let hands = goes[side].iter().zip(poses.iter()).zip(about.iter().zip(&tips)).map(|((goes, pose), ((rests, _), tips))| {
+                let mut pose = pose.clone();
+                pose.place(&human.skeleton, &mut posed);
+                goes.apply(human, &mut pose, &mut posed, side);
+                shell.keeps(human, &pose, &posed, side, &rests[side], tips[side])
+            });
+            let hands = ease(&hands.collect::<Vec<Vec3>>(), EASES * fps, |it| it, |it| it);
+            goes[side].iter_mut().zip(hands).for_each(|(goes, hand)| goes.hand = hand);
+        }
         for side in [LEFT, RIGHT] {
             let costs: Vec<_> = goes[side]
                 .iter()
@@ -130,16 +143,6 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
         for (goes, pose) in goes[side].iter().zip(poses.iter_mut()) {
             pose.place(&human.skeleton, &mut posed);
             goes.apply(human, pose, &mut posed, side);
-        }
-        // Only now, because a hand that turns while its wrist still goes aside sends that ever further away.
-        let hands = poses.iter_mut().zip(about.iter().zip(&tips)).map(|(pose, ((rests, _), tips))| {
-            pose.place(&human.skeleton, &mut posed);
-            shell.keeps(human, pose, &posed, side, &rests[side], tips[side])
-        });
-        let hands = ease(&hands.collect::<Vec<Vec3>>(), EASES * fps, |it| it, |it| it);
-        for (pose, hand) in poses.iter_mut().zip(hands) {
-            pose.place(&human.skeleton, &mut posed);
-            Aside { hand, ..Aside::default() }.apply(human, pose, &mut posed, side);
         }
         for _ in 0..3 {
             let thumbs = poses.iter_mut().zip(about).map(|(pose, (rests, _))| {

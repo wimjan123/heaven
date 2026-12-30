@@ -131,6 +131,8 @@ pub(crate) fn along(from: Vec3, to: Vec3, left: Vec3) -> Option<Quat> {
 struct Leans {
     body: Vec3,
     thighs: [Vec3; 2],
+    /// Not out of her head. Hands on it bring the lower arms close beside it, and would go up for those.
+    beside: bool,
 }
 
 impl Rests {
@@ -143,7 +145,7 @@ impl Rests {
 
     /// For one of [`SHARES`]. The hand goes with the last one.
     fn leans(&self, body: Vec3, share: usize) -> Leans {
-        Leans { body, thighs: self.thighs[share].map(|it| it.map_or(Vec3::ZERO, |(way, off)| way * belongs(off))) }
+        Leans { beside: share + 1 < SHARES.len(), body, thighs: self.thighs[share].map(|it| it.map_or(Vec3::ZERO, |(way, off)| way * belongs(off))) }
     }
 }
 
@@ -156,6 +158,11 @@ fn fits(high: f32) -> f32 {
 pub(crate) fn belongs(off: f32) -> f32 {
     let far = ((off - 0.03) / 0.16).clamp(0.0, 1.0);
     1.0 - far * far * (3.0 - 2.0 * far)
+}
+
+/// How far a point is off her that was so far off whoever performs. How thick he is nobody measured, so a hand that nearly touches him does.
+fn settles(off: f32) -> f32 {
+    off * off / (off + 0.04)
 }
 
 impl Spot {
@@ -223,7 +230,7 @@ impl Shell {
 
     /// How deep a point with this much around it is in her, where it is the deepest. `leans` has the ways out for that arm.
     fn deep(&self, human: &Human, posed: &Posed, at: Vec3, thick: f32, leans: Leans) -> Option<Deep> {
-        let Leans { body: leans, thighs: beside } = leans;
+        let Leans { body: leans, thighs: ways, beside } = leans;
         let ring = self.beside(human, posed, at).map(|(ring, turn, local)| {
             let flat = local.truncate();
             let way = (flat.normalize_or(Vec2::NEG_Y) * (1.1 - leans.truncate().length()).max(0.1) + leans.truncate()).normalize_or(Vec2::NEG_Y);
@@ -245,13 +252,13 @@ impl Shell {
             let share = ((at - from).dot(to - from) / from.distance_squared(to)).clamp(0.2, 1.0);
             let off = at - from.lerp(to, share);
             // On the side of it where that arm was on whoever performs, also when hers is just past the middle.
-            let leans = along(from, to, left[LEFT] - left[RIGHT]).map_or(Vec3::ZERO, |it| it * beside[side]);
+            let leans = along(from, to, left[LEFT] - left[RIGHT]).map_or(Vec3::ZERO, |it| it * ways[side]);
             let way = (off.normalize_or(Vec3::NEG_Y) * (1.1 - leans.length()).max(0.1) + leans).normalize_or(Vec3::NEG_Y);
             let (wide, goes) = (self.thighs[side] + thick, way.dot(off));
             let room = wide * wide - off.length_squared();
             (if room > 0.0 { (goes * goes + room).sqrt() - goes } else { 0.0 }, way)
         });
-        let head = self.head.as_ref().and_then(|head| {
+        let head = self.head.as_ref().filter(|_| !beside).and_then(|head| {
             let turn = human.turned(posed, human.head());
             let local = turn.conjugate() * (at - self.head_at(human, posed, head.at));
             if local.length() > head.most + thick {
@@ -286,10 +293,10 @@ impl Shell {
             // As wide and as deep as she is there, and exactly on her.
             let (wide, deep) = (ring.far(Vec2::X * way.x.signum()), ring.far(Vec2::NEG_Y * way.y.signum()));
             let out = Vec2::new(way.x * wide, -way.y * deep).normalize_or(Vec2::NEG_Y);
-            Some((middle + turn * (out * (ring.far(out) + thick + off)).extend(0.0), belongs(off) * fits(high)))
+            Some((middle + turn * (out * (ring.far(out) + thick + settles(off))).extend(0.0), belongs(off) * fits(high)))
         });
         let head = spot.head.zip(self.head.as_ref()).map(|((way, off), head)| {
-            (self.head_at(human, posed, head.at) + human.turned(posed, human.head()) * way * (head.far(way) + thick + off), belongs(off))
+            (self.head_at(human, posed, head.at) + human.turned(posed, human.head()) * way * (head.far(way) + thick + settles(off)), belongs(off))
         });
         match (trunk, head) {
             (Some(a), Some(b)) if a.1 + b.1 > 1e-4 => Some(((a.0 * a.1 + b.0 * b.1) / (a.1 + b.1), a.1.max(b.1))),
