@@ -1324,33 +1324,51 @@ fn round_trip(scene: &Scene, cast: &dyn Bodies, goal: Vec3, mark: Option<Mark>) 
     assert_eq!(report.body.worst, 0.);
 }
 
-#[test]
-fn either_pair_of_pads_can_take_the_rod_from_the_lips_twice() {
-    // Cross every rate with every hand size and both hands. Alternate the
-    // fingers, contact and destination so every pair of settings occurs.
-    for (rate, fps) in [24, 30, 60, 120].into_iter().enumerate() {
-        for (size, scale) in [0.85, 1., 1.18].into_iter().enumerate() {
-            for (side, (hand, sign)) in [("right", -1.), ("left", 1.)].into_iter().enumerate() {
-                let near = (size + side) % 2 == 0;
-                let thumb = (rate + side) % 2 == 0;
-                let goal =
-                    [Vec3::new(sign * 0.31, -0.22, -0.02), Vec3::new(sign * 0.15, -0.32, -0.19), Vec3::new(sign * 0.10, -0.37, 0.)][(rate + size + side) % 3];
-                let mut scene = lips_and_back();
-                scene["people"]["one"]["score"]["fps"] = json!(fps);
-                scene["props"]["rod"]["is"]["anchors"]["neck"]["at"][2] = json!(if near { 0.02 } else { -0.025 });
-                for act in scene["acts"].as_array_mut().unwrap() {
-                    if act["does"] == "takes" {
-                        act["hand"] = json!(hand);
-                        act["grip"]["pinch"] = if thumb { json!(["thumb", "index"]) } else { json!(["index", "middle"]) };
-                    }
-                    if act["does"] == "goes" && act["anchor"] == "neck" {
-                        act["to"] = json!({"chest":{"who":"one","off":goal}});
-                    }
+/// The four tests below cross every rate with every hand size and both hands. The fingers, contact and destination alternate, so every
+/// pair of settings occurs. They are four, so that they can run side by side.
+fn either_pair_of_pads_can_take_the_rod_from_the_lips_twice(rate: usize) {
+    let fps = [24, 30, 60, 120][rate];
+    for (size, scale) in [0.85, 1., 1.18].into_iter().enumerate() {
+        for (side, (hand, sign)) in [("right", -1.), ("left", 1.)].into_iter().enumerate() {
+            let near = (size + side) % 2 == 0;
+            let thumb = (rate + side) % 2 == 0;
+            let goal =
+                [Vec3::new(sign * 0.31, -0.22, -0.02), Vec3::new(sign * 0.15, -0.32, -0.19), Vec3::new(sign * 0.10, -0.37, 0.)][(rate + size + side) % 3];
+            let mut scene = lips_and_back();
+            scene["people"]["one"]["score"]["fps"] = json!(fps);
+            scene["props"]["rod"]["is"]["anchors"]["neck"]["at"][2] = json!(if near { 0.02 } else { -0.025 });
+            for act in scene["acts"].as_array_mut().unwrap() {
+                if act["does"] == "takes" {
+                    act["hand"] = json!(hand);
+                    act["grip"]["pinch"] = if thumb { json!(["thumb", "index"]) } else { json!(["index", "middle"]) };
                 }
-                round_trip(&serde_json::from_value(scene).unwrap(), &Hands(scale), goal, Some(Mark::Chest));
+                if act["does"] == "goes" && act["anchor"] == "neck" {
+                    act["to"] = json!({"chest":{"who":"one","off":goal}});
+                }
             }
+            round_trip(&serde_json::from_value(scene).unwrap(), &Hands(scale), goal, Some(Mark::Chest));
         }
     }
+}
+
+#[test]
+fn either_pair_of_pads_can_take_the_rod_from_the_lips_twice_at_24() {
+    either_pair_of_pads_can_take_the_rod_from_the_lips_twice(0);
+}
+
+#[test]
+fn either_pair_of_pads_can_take_the_rod_from_the_lips_twice_at_30() {
+    either_pair_of_pads_can_take_the_rod_from_the_lips_twice(1);
+}
+
+#[test]
+fn either_pair_of_pads_can_take_the_rod_from_the_lips_twice_at_60() {
+    either_pair_of_pads_can_take_the_rod_from_the_lips_twice(2);
+}
+
+#[test]
+fn either_pair_of_pads_can_take_the_rod_from_the_lips_twice_at_120() {
+    either_pair_of_pads_can_take_the_rod_from_the_lips_twice(3);
 }
 
 #[test]
