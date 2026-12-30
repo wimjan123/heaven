@@ -15,3 +15,17 @@ filter = """
 | package(heaven-asset) & binary(raw)
 """
 test-group = "card"
+
+# What GitHub runs. Its machines have no graphics card, and a test that needs one passes there without looking at anything, so leave those out.
+[profile.ci]
+fail-fast = false
+status-level = "fail"
+final-status-level = "slow"
+default-filter = """
+not (
+    (package(heaven-gpu) | package(heaven-render)) & kind(test)
+    | package(heaven-bench) & binary(picture)
+    | package(heaven-render) & test(=own::tests::no_light_is_too_bright_to_remember)
+    | package(heaven-render) & test(=tests::only_materials_that_changed_go_to_the_card_again)
+)
+"""
