@@ -62,14 +62,16 @@ fn phone() -> String {
                     let (port, over) = (asked["body"]["streamPort"].as_u64().unwrap() as u16, ends.clone());
                     thread::spawn(move || {
                         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                        let began = Instant::now();
                         for frame in 0.. {
                             if over.load(Ordering::Relaxed) {
                                 return;
                             }
+                            // On a busy computer they come late, but all of them come.
+                            thread::sleep(Duration::from_micros(16_667 * frame as u64).saturating_sub(began.elapsed()));
                             let jaw = 0.5 + 0.5 * (frame as f32 / 10.0).sin();
                             let packet = livelink::tests::asked_packet("one", frame, &[jaw, 0.0, 0.2], [30.0, 0.0, 0.0]);
                             let _ = socket.send_to(&packet, ("127.0.0.1", port));
-                            thread::sleep(Duration::from_micros(16_667));
                         }
                     });
                     json!({})
@@ -215,7 +217,8 @@ fn a_recording_of_everything_at_once() {
 
     // The table is one that the reader of recordings takes, on even steps, with the head as it was against straight ahead.
     let face = take.face.as_ref().unwrap();
-    assert!(face.metahuman && face.lost.is_empty(), "{:?}", face.lost);
+    // The last ones may still be on their way when it stops.
+    assert!(face.metahuman && face.lost.iter().all(|it| it[1] >= take.seconds - 0.01 && it[1] - it[0] < 0.7), "{:?}", face.lost);
     let track = Track::read(&take.path(&face.file)).unwrap();
     assert_eq!(track.rows.len(), (take.seconds * 60.0).floor() as usize + 1);
     assert!(track.rows.iter().all(|it| it.1[0].abs() < 1e-3), "it looked straight ahead all the time");
