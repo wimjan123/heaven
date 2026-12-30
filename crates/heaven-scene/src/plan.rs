@@ -441,6 +441,46 @@ impl Plan {
         if (frame - frame.round()).abs() < 1e-6 { frame.round() } else { frame }
     }
 
+    /// The camera view at `second` and whether it sits in the viewer's eyes (no head shown),
+    /// without evaluating bodies, faces, props, reaches, or lamps.
+    pub fn view_and_eyes(&self, second: f64) -> (Option<View>, bool) {
+        let frame = self.frame_at(second);
+        let view = self.view.as_ref().map(|v| self.look(v, frame));
+        let eyes = view.is_some() && !self.is_outside(frame) && self.people.iter().any(|p| p.who.viewer);
+        (view, eyes)
+    }
+
+    /// Fill only body poses, props, and reaches needed by soft-ground footprint analysis
+    /// (skips face curves, gaze, looks, lamps, drops, and camera).
+    pub(crate) fn fill_for_prints(&self, second: f64, out: &mut Moment) {
+        let frame = self.frame_at(second);
+        let outside = self.is_outside(frame);
+        out.people.resize_with(self.people.len(), Person::default);
+        for (person, to) in self.people.iter().zip(&mut out.people) {
+            to.present = person.present.as_ref().is_none_or(|present| present.contains(&frame));
+            to.head = !person.who.viewer || self.view.is_none() || outside;
+            match &person.body {
+                Some(body) => {
+                    body.fill(frame, &mut to.body);
+                    if let Some(root) = to.body.first_mut() {
+                        *root = root.within(&self.origin);
+                    }
+                }
+                None => to.body.clear(),
+            }
+            to.busy = [0.0; 2];
+        }
+        out.things.clear();
+        out.things.extend(self.props.iter().map(|prop| self.thing(prop, frame)));
+        for taken in &self.taken {
+            let busy = &mut out.people[taken.who].busy[taken.side];
+            *busy = busy.max(taken.much(frame, self.fps()));
+        }
+        if let Some(reaches) = &self.reaches {
+            reaches.lay(frame, &self.origin, &self.hangs, out);
+        }
+    }
+
     /// The same in a moment you already have.
     pub fn fill(&self, second: f64, out: &mut Moment) {
         let frame = self.frame_at(second);

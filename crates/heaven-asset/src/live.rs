@@ -81,13 +81,15 @@ thread_local! {
 
 fn hear(path: &Path, print: impl FnOnce() -> Print) {
     MAKING.with_borrow_mut(|all| {
-        if all.is_empty() {
+        if all.is_empty() || all.iter().all(|it| it.contains_key(path)) {
             return;
         }
         let print = print();
         // What it was the first time counts, so that a change while somebody reads is one.
         all.iter_mut().for_each(|it| {
-            it.entry(path.into()).or_insert_with(|| print.clone());
+            if !it.contains_key(path) {
+                it.insert(path.into(), print.clone());
+            }
         });
     });
 }

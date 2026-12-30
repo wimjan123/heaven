@@ -2,7 +2,7 @@
 //! a smoother ground than the one that is drawn, so whatever glides is laid on the real triangles here: along the highest points under it, and
 //! pressed in a little.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, ops::Deref, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec3, vec3};
@@ -78,10 +78,35 @@ const EDGED: f32 = 0.12;
 /// No snow is steeper than this under one runner, against how it lay.
 const STEEP: f32 = 0.15;
 
+pub enum SnowGround {
+    Owned(Ground),
+    Shared(Arc<Ground>),
+}
+
+impl Deref for SnowGround {
+    type Target = Ground;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(g) => g,
+            Self::Shared(g) => g,
+        }
+    }
+}
+
+impl SnowGround {
+    pub(crate) fn as_mut(&mut self) -> Option<&mut Ground> {
+        match self {
+            Self::Owned(g) => Some(g),
+            Self::Shared(_) => None,
+        }
+    }
+}
+
 pub struct Snow {
     /// The place whose snow this is.
     pub place: String,
-    pub ground: Ground,
+    pub ground: SnowGround,
     /// How each piece of it that is snow gives way.
     snow: Vec<Option<Gives>>,
     shapes: BTreeMap<String, Under>,
@@ -99,6 +124,14 @@ fn eased([from, to]: [f32; 2], x: f32) -> f32 {
 
 impl Snow {
     pub fn new(data: &Path, kinds: &[Gives], ground: Ground) -> Result<Self> {
+        Self::from_ground(data, kinds, SnowGround::Owned(ground))
+    }
+
+    pub fn new_shared(data: &Path, kinds: &[Gives], ground: Arc<Ground>) -> Result<Self> {
+        Self::from_ground(data, kinds, SnowGround::Shared(ground))
+    }
+
+    fn from_ground(data: &Path, kinds: &[Gives], ground: SnowGround) -> Result<Self> {
         let gives = |name: &str| kinds.iter().find(|it| it.has(name)).cloned();
         let snow = (0..ground.solids.len()).map(|it| gives(shape(ground.solids.name(it)))).collect();
         Ok(Self { place: ground.name.clone(), ground, snow, shapes: shapes(data)? })

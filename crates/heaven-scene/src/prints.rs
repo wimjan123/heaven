@@ -12,6 +12,7 @@ use heaven_anim::{
 };
 use heaven_asset::{Contact, Dents, Grounds, Print, TILE, trail};
 use heaven_render::Soft;
+use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::{
@@ -317,61 +318,134 @@ struct Look {
     down: Option<f32>,
 }
 
+enum GroundArg<'a> {
+    Ref(&'a Ground),
+    Mut(&'a mut Ground),
+}
+
+impl GroundArg<'_> {
+    fn as_ref(&self) -> &Ground {
+        match self {
+            Self::Ref(g) => g,
+            Self::Mut(g) => g,
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Ground> {
+        match self {
+            Self::Ref(_) => None,
+            Self::Mut(g) => Some(g),
+        }
+    }
+}
+
 impl Prints {
     /// `people` has how each of the cast is built and how far what she stands on is under her bare soles. `lies` is how the place of the plan
     /// lies in this one, for a place that a scene goes on to. `brought` is hidden again afterwards.
     pub fn new(gives: &[Gives], plan: &Plan, ground: &mut Ground, brought: &[Brought], lies: Option<&Stands>, people: &[Option<(Built, f32)>]) -> Result<Self> {
-        let place = &ground.name.clone();
+        Self::build(gives, plan, GroundArg::Mut(ground), brought, lies, people)
+    }
+
+    /// Same as [`Self::new`] when no scene-brought soft props mutate `ground`.
+    pub fn new_shared(gives: &[Gives], plan: &Plan, ground: &Ground, lies: Option<&Stands>, people: &[Option<(Built, f32)>]) -> Result<Self> {
+        Self::build(gives, plan, GroundArg::Ref(ground), &[], lies, people)
+    }
+
+    fn build(
+        gives: &[Gives],
+        plan: &Plan,
+        mut ground_arg: GroundArg<'_>,
+        brought: &[Brought],
+        lies: Option<&Stands>,
+        people: &[Option<(Built, f32)>],
+    ) -> Result<Self> {
+        let place = &ground_arg.as_ref().name.clone();
         let grounds = Grounds::read(include_str!("../../../assets/grounds.json"))?;
         let parts: Vec<Vec<Pad>> = people.iter().map(|it| it.as_ref().map_or_else(Vec::new, |(built, lift)| pads(&built.human, *lift))).collect();
         let frames: Vec<usize> = (0..=plan.frames() as usize).step_by(EVERY).collect();
         let second = |frame: usize| frame as f64 / plan.fps();
-        let mut moment = Moment::default();
         // For each look what of the things that the scene brings is not there.
         let mut away: Vec<Vec<bool>> = Vec::with_capacity(frames.len());
         let mut looks: Vec<Vec<Option<Look>>> = people.iter().map(|_| Vec::with_capacity(frames.len())).collect();
-        for frame in &frames {
-            if plan.place_at(second(*frame)) != place {
-                looks.iter_mut().for_each(|it| it.push(None));
-                away.push(vec![true; brought.len()]);
-                continue;
+        let eval_people = |moment: &Moment, ground: &Ground| -> Vec<Option<Look>> {
+            (0..people.len())
+                .map(|who| {
+                    let person = &moment.people[who];
+                    let (built, _) = people[who].as_ref().filter(|_| person.present && !person.body.is_empty())?;
+                    let posed = built.human.place(&built.pose(&person.body));
+                    ground.solids.fetch(posed.bone(built.human.pelvis).at, 2.0);
+                    // A binding has the ankle right over the middle of its runner.
+                    let rides = built.human.leg.iter().any(|leg| {
+                        let ankle = posed.bone(leg.end).at;
+                        moment
+                            .things
+                            .iter()
+                            .any(|it| it.visible && it.place.at.xy().distance(ankle.xy()) < 0.1 && (0.0..0.25).contains(&(ankle.z - it.place.at.z)))
+                    });
+                    let feet = built.human.leg.iter().map(|it| posed.bone(it.end).at.z).fold(f32::INFINITY, f32::min);
+                    let upright = built.human.hips(&posed).z - feet > UPRIGHT;
+                    let pads: Vec<(Lying, f32, usize)> = parts[who]
+                        .iter()
+                        .map(|pad| {
+                            let lies = pad.lies(&posed);
+                            // Only what can reach the ground asks where that is, because a long scene asks it a million times.
+                            let near = !rides && (pad.sole.is_some() || !upright);
+                            let under = near.then_some(lies.at).and_then(|at| soft(ground, gives, at));
+                            under.map_or((lies, f32::INFINITY, 0), |(high, kind)| (lies, lies.at.z - high, kind))
+                        })
+                        .collect();
+                    let low = |sole: bool| pads.iter().zip(&parts[who]).filter(|it| it.1.sole.is_some() == sole).map(|it| it.0.1).fold(f32::INFINITY, f32::min);
+                    // The kind of ground under the lowest part of her says how deep.
+                    let sinks = pads.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map_or(0.0, |it| gives[it.2].sinks);
+                    Some(Look { down: over(low(true), low(false)).map(|over| over + sinks), pads })
+                })
+                .collect()
+        };
+        if brought.is_empty() {
+            let ground_ref = ground_arg.as_ref();
+            let per_frame: Vec<Option<Vec<Option<Look>>>> = frames
+                .par_iter()
+                .map_init(Moment::default, |moment, &frame| {
+                    if plan.place_at(second(frame)) != place {
+                        return None;
+                    }
+                    plan.fill_for_prints(second(frame), moment);
+                    if let Some(lies) = lies {
+                        moment.go(lies);
+                    }
+                    Some(eval_people(moment, ground_ref))
+                })
+                .collect();
+            for row in per_frame {
+                away.push(Vec::new());
+                match row {
+                    Some(row) => {
+                        for (who, item) in row.into_iter().enumerate() {
+                            looks[who].push(item);
+                        }
+                    }
+                    None => looks.iter_mut().for_each(|it| it.push(None)),
+                }
             }
-            plan.fill(second(*frame), &mut moment);
-            if let Some(lies) = lies {
-                moment.go(lies);
-            }
-            let way = plan.beat_at(second(*frame)).map(|beat| plan.way(beat)).unwrap_or_default();
-            bring(ground, brought, plan, &moment, &way, second(*frame));
-            away.push(brought.iter().map(|it| ground.solids.is_away(it.piece)).collect());
-            for (who, looks) in looks.iter_mut().enumerate() {
-                let person = &moment.people[who];
-                let Some((built, _)) = people[who].as_ref().filter(|_| person.present && !person.body.is_empty()) else {
-                    looks.push(None);
+        } else {
+            let ground = ground_arg.as_mut().context("brought soft ground needs mutable Ground")?;
+            let mut moment = Moment::default();
+            for frame in &frames {
+                if plan.place_at(second(*frame)) != place {
+                    looks.iter_mut().for_each(|it| it.push(None));
+                    away.push(vec![true; brought.len()]);
                     continue;
-                };
-                let posed = built.human.place(&built.pose(&person.body));
-                ground.solids.fetch(posed.bone(built.human.pelvis).at, 2.0);
-                // A binding has the ankle right over the middle of its runner.
-                let rides = built.human.leg.iter().any(|leg| {
-                    let ankle = posed.bone(leg.end).at;
-                    moment.things.iter().any(|it| it.visible && it.place.at.xy().distance(ankle.xy()) < 0.1 && (0.0..0.25).contains(&(ankle.z - it.place.at.z)))
-                });
-                let feet = built.human.leg.iter().map(|it| posed.bone(it.end).at.z).fold(f32::INFINITY, f32::min);
-                let upright = built.human.hips(&posed).z - feet > UPRIGHT;
-                let pads: Vec<(Lying, f32, usize)> = parts[who]
-                    .iter()
-                    .map(|pad| {
-                        let lies = pad.lies(&posed);
-                        // Only what can reach the ground asks where that is, because a long scene asks it a million times.
-                        let near = !rides && (pad.sole.is_some() || !upright);
-                        let under = near.then_some(lies.at).and_then(|at| soft(ground, gives, at));
-                        under.map_or((lies, f32::INFINITY, 0), |(high, kind)| (lies, lies.at.z - high, kind))
-                    })
-                    .collect();
-                let low = |sole: bool| pads.iter().zip(&parts[who]).filter(|it| it.1.sole.is_some() == sole).map(|it| it.0.1).fold(f32::INFINITY, f32::min);
-                // The kind of ground under the lowest part of her says how deep.
-                let sinks = pads.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map_or(0.0, |it| gives[it.2].sinks);
-                looks.push(Some(Look { down: over(low(true), low(false)).map(|over| over + sinks), pads }));
+                }
+                plan.fill_for_prints(second(*frame), &mut moment);
+                if let Some(lies) = lies {
+                    moment.go(lies);
+                }
+                let way = plan.beat_at(second(*frame)).map(|beat| plan.way(beat)).unwrap_or_default();
+                bring(ground, brought, plan, &moment, &way, second(*frame));
+                away.push(brought.iter().map(|it| ground.solids.is_away(it.piece)).collect());
+                for (who, item) in eval_people(&moment, ground).into_iter().enumerate() {
+                    looks[who].push(item);
+                }
             }
         }
         let step = EVERY as f32 / plan.fps() as f32;
@@ -407,7 +481,10 @@ impl Prints {
                     last.fill(None);
                 }
                 was = Some((beat, look));
-                brought.iter().zip(&away[index]).for_each(|(it, away)| ground.solids.hide(it.piece, *away));
+                if let Some(ground) = ground_arg.as_mut() {
+                    brought.iter().zip(&away[index]).for_each(|(it, away)| ground.solids.hide(it.piece, *away));
+                }
+                let ground_now: &Ground = ground_arg.as_ref();
                 for (number, (lies, gap, kind)) in look.pads.iter().enumerate() {
                     let deep = (sinks[who][index] - gap).min(gives[*kind].deepest);
                     if deep < LEAST {
@@ -424,7 +501,7 @@ impl Prints {
                     last[number] = Some((at, deep));
                     // A sole lies as the foot does, seen from ground that may slope as well.
                     let normal = lies.up.map_or(Vec3::Z, |up| {
-                        let slope = |way: Vec3| soft(ground, gives, at + way * 0.04).map_or(0.0, |(high, _)| (high - at.z) / 0.04);
+                        let slope = |way: Vec3| soft(ground_now, gives, at + way * 0.04).map_or(0.0, |(high, _)| (high - at.z) / 0.04);
                         let tilt = up.xy() / up.z + vec2(slope(Vec3::X), slope(Vec3::Y));
                         tilt.clamp_length_max(0.3).extend(1.0).normalize()
                     });
@@ -449,11 +526,14 @@ impl Prints {
                 }
             }
         }
-        brought.iter().for_each(|it| ground.solids.hide(it.piece, true));
+        if let Some(ground) = ground_arg.as_mut() {
+            brought.iter().for_each(|it| ground.solids.hide(it.piece, true));
+        }
+        let ground_final: &Ground = ground_arg.as_ref();
         let first = NUMBER + plan.places().iter().position(|it| it == place).unwrap_or_default() as u64 * KINDS;
         let kind = |(number, (gives, (contacts, his))): (u64, (&Gives, (Vec<_>, Vec<_>)))| {
             let kind = material(&grounds, gives)?;
-            let brought = brought.iter().filter(|it| gives.has(shape(ground.solids.name(it.piece)))).map(|it| crate::stage::number(it.thing)).collect();
+            let brought = brought.iter().filter(|it| gives.has(shape(ground_final.solids.name(it.piece)))).map(|it| crate::stage::number(it.thing)).collect();
             let below = highest(&contacts) + UNDER;
             Ok(Kind { on: Vec::new(), kind, contacts, his, others: None, names: gives.on.clone(), brought, number, below, trod: None, over: Over::default() })
         };

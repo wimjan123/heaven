@@ -20,7 +20,7 @@ use heaven_play::{Host, Session, Shot};
 use heaven_render::{Camera, Frame, Readbacks};
 use heaven_scene::{
     Acted, Atlas, Performed, Studio, Watched,
-    plan::{Moment, Plan, View},
+    plan::{Plan, View},
 };
 use rune::Waker;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
@@ -228,6 +228,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
     };
     let mut last: Option<Drawn> = None;
     let mut summary: Option<PlanSummary> = None;
+    let mut cached_summaries: std::collections::HashMap<String, PlanSummary> = std::collections::HashMap::new();
     let surface_seq = AtomicU64::new(1);
 
     loop {
@@ -312,7 +313,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
             shared.push_event(RenderEvent::Progress { generation, text: "Scène en geluid laden. De eerste keer kan dit enkele minuten duren.".into() });
             let open_res = {
                 let _s_open = trace::span_detail("worker", "worker.open_scene", || scene.clone());
-                open_scene_on_session(&host, &mut session, &mut atlas, &scene)
+                open_scene_on_session(&host, &mut session, &mut atlas, &mut cached_summaries, &scene)
             };
             if let Some(sess) = session.as_ref() {
                 let vram = sess.gpu.memory();
@@ -379,6 +380,7 @@ fn open_scene_on_session(
     host: &Host,
     session: &mut Option<Session>,
     atlas: &mut Option<Atlas>,
+    cached_summaries: &mut std::collections::HashMap<String, PlanSummary>,
     scene: &str,
 ) -> Result<(PlanSummary, Option<Arc<Vec<[f32; 2]>>>, Option<String>)> {
     if session.is_none() {
@@ -407,17 +409,23 @@ fn open_scene_on_session(
         let _s = trace::span("open", "open.readbacks_alloc");
         open.renderer.readbacks = Readbacks::new(open.gpu, MAX_SIZE, READBACK_SLOTS)?;
     }
-    let plan_path = host.root.join(format!("Saved/Scenes/{scene}/plan.json"));
-    let mut summary = {
-        let _s = trace::span("open", "open.plan_summary");
-        PlanSummary::read_file(&plan_path)?
+    let summary = if let Some(cached) = cached_summaries.get(scene).filter(|it| it.key == open.stage.plan.key()) {
+        cached.clone()
+    } else {
+        let plan_path = host.root.join(format!("Saved/Scenes/{scene}/plan.json"));
+        let mut summary = {
+            let _s = trace::span("open", "open.plan_summary");
+            PlanSummary::read_file(&plan_path)?
+        };
+        ensure!(summary.key == open.stage.plan.key(), "Het scèneplan is veranderd. Open de scène opnieuw.");
+        summary.cuts = {
+            let _s = trace::span("open", "open.detect_camera_cuts");
+            detect_camera_cuts(&open.stage.plan)
+        };
+        summary.people = open.stage.plan.cast().map(|it| it.name.clone()).collect();
+        cached_summaries.insert(scene.to_owned(), summary.clone());
+        summary
     };
-    ensure!(summary.key == open.stage.plan.key(), "Het scèneplan is veranderd. Open de scène opnieuw.");
-    summary.cuts = {
-        let _s = trace::span("open", "open.detect_camera_cuts");
-        detect_camera_cuts(&open.stage.plan)
-    };
-    summary.people = open.stage.plan.cast().map(|it| it.name.clone()).collect();
     let duration = f64::from(open.stage.plan.frames()) / open.stage.plan.fps();
     let (audio, audio_error) = {
         let _s = trace::span("open", "open.sound_film");
@@ -447,11 +455,6 @@ fn is_near_cut(before: Option<Vec3>, step: Vec3, after: Option<Vec3>) -> bool {
     step.length() > 0.15 && step.length() > 3.0 * around
 }
 
-/// Whether the camera is in the eyes of the player, who then has no head in the picture.
-fn in_eyes(plan: &Plan, moment: &Moment) -> bool {
-    moment.view.is_some() && plan.cast().zip(&moment.people).any(|(who, person)| who.viewer && !person.head)
-}
-
 /// Scan the planned camera strip to find every camera cut and directed/first-person transition.
 fn detect_camera_cuts(plan: &Plan) -> Vec<CutSummary> {
     let fps = plan.fps();
@@ -462,13 +465,7 @@ fn detect_camera_cuts(plan: &Plan) -> Vec<CutSummary> {
     let mut prev_delta: Option<Vec3> = None;
     let mut prev_directed: Option<bool> = None;
     let mut prev_place: Option<String> = None;
-    let mut moment = Moment::default();
-    let views: Vec<(Option<View>, bool)> = (0..frames)
-        .map(|frame| {
-            plan.fill(f64::from(frame) / fps, &mut moment);
-            (moment.view, in_eyes(plan, &moment))
-        })
-        .collect();
+    let views: Vec<(Option<View>, bool)> = (0..frames).map(|frame| plan.view_and_eyes(f64::from(frame) / fps)).collect();
     let step = |to: usize| Some(views.get(to)?.0?.at - views.get(to.checked_sub(1)?)?.0?.at);
     for (frame, &(view, eyes)) in (0..frames).zip(&views) {
         let at = f64::from(frame) / fps;

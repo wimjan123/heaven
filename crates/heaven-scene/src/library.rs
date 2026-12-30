@@ -609,6 +609,51 @@ impl Library {
         self.person_with(gpu, renderer, &packer, name, wish)
     }
 
+    /// Dress several people (or alternate outfits) in parallel on CPU threads, then upload to the GPU in order.
+    pub fn people_in(&mut self, gpu: &mut Gpu, renderer: &mut Renderer, asks: &[(String, Wish)]) -> Result<Vec<Result<Person>>> {
+        if asks.len() <= 1 {
+            return Ok(asks.iter().map(|(name, wish)| self.person_in(gpu, renderer, name, wish)).collect());
+        }
+        for (name, wish) in asks {
+            self.asked(name, wish);
+        }
+        let there = self.there(renderer);
+        let paints = self.paints();
+        let packer = Packer::new(gpu);
+        let dresser = &self.dresser;
+        let freshes: Vec<Result<Fresh>> = {
+            let _s = heaven_asset::trace::span_detail("library", "lib.people_work_out_par", || format!("{} people", asks.len()));
+            asks.par_iter().map(|(name, wish)| Fresh::work_out(&paints, &packer, there.clone(), dresser, name, wish)).collect()
+        };
+        let mut out = Vec::with_capacity(freshes.len());
+        {
+            let _s = heaven_asset::trace::span("library", "lib.people_upload");
+            for fresh in freshes {
+                match fresh {
+                    Ok(fresh) => {
+                        let mut load = Load::new(fresh);
+                        let mut err = None;
+                        while match load.step(gpu, renderer, self) {
+                            Ok(more) => more,
+                            Err(why) => {
+                                err = Some(why);
+                                false
+                            }
+                        } {
+                            renderer.unload_when_full(gpu)?;
+                        }
+                        out.push(match err {
+                            Some(why) => Err(why),
+                            None => load.done(renderer, self),
+                        });
+                    }
+                    Err(why) => out.push(Err(why)),
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn person_with(&mut self, gpu: &mut Gpu, renderer: &mut Renderer, packer: &Packer, name: &str, wish: &Wish) -> Result<Person> {
         self.asked(name, wish);
         let there = self.there(renderer);
@@ -721,7 +766,7 @@ impl Library {
     /// since the packing began, the change is refused and she keeps on what she wears.
     pub(crate) fn texture_of(&mut self, renderer: &mut Renderer, name: &str, load: Option<TextureParcel>) -> Result<bool> {
         let new = !renderer.has_texture(name);
-        if let Some(load) = load {
+        if new && let Some(load) = load {
             renderer.take_texture(name, load)?;
         }
         ensure!(renderer.has_texture(name), "{name} left the card meanwhile");
