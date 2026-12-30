@@ -3,20 +3,31 @@
 use std::{fs::File, io::Write, ops::Range, path::Path, sync::OnceLock};
 
 use anyhow::{Context, Result, ensure};
+use heaven_asset::blob::{self, Blobs, Writer};
 use memmap2::Mmap;
 
 use super::{RATE, Sample};
 
 /// A recording that stays on the disk and is read where it lies.
 pub struct Wave {
-    map: Mmap,
-    /// Where the samples lie in the file.
+    store: Store,
+    /// Where the samples lie in the file, or from 0 in one that is packed.
     data: Range<usize>,
     channels: usize,
     /// Bytes of one number.
     width: usize,
     /// See [`Wave::peak`].
     peak: OnceLock<f32>,
+}
+
+enum Store {
+    Plain(Mmap),
+    /// A packed game. Whoever needs a piece first unpacks it, which [`Wave::fetch`] does ahead of the sound card, and then it stays.
+    Packed {
+        file: Blobs,
+        pieces: Vec<OnceLock<Vec<u8>>>,
+        long: usize,
+    },
 }
 
 impl std::fmt::Debug for Wave {
@@ -48,7 +59,7 @@ impl Wave {
         for (to, it) in map.chunks_exact_mut(2).zip(sound) {
             to.copy_from_slice(&((it.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
         }
-        Ok(Self { data: 0..map.len(), map: map.make_read_only()?, channels: 1, width: 2, peak: OnceLock::new() })
+        Ok(Self { data: 0..map.len(), store: Store::Plain(map.make_read_only()?), channels: 1, width: 2, peak: OnceLock::new() })
     }
 
     /// A sound out of Unreal, as the exporter writes it.
@@ -62,9 +73,17 @@ impl Wave {
             rate == RATE as usize && matches!(channels, 1 | 2) && blob["type"] == format!("i16x{channels}"),
             "it needs one or two channels of 16 bits at {RATE} a second"
         );
+        if !blob["packed"].is_null() {
+            let file = Blobs::parse(map)?;
+            let (all, rows) = (file.size("samples")?, file.piece("samples").context("a sound that is packed in no pieces")?);
+            ensure!(all > 0, "there is no sound in it");
+            let long = rows * channels * 2;
+            let pieces = std::iter::repeat_with(OnceLock::new).take(all.div_ceil(long)).collect();
+            return Ok(Self { data: 0..all, store: Store::Packed { file, pieces, long }, channels, width: 2, peak: OnceLock::new() });
+        }
         let from = (16 + long).next_multiple_of(64) + number(&blob["at"])?;
         ensure!(count > 0 && from + count * channels * 2 <= map.len(), "the file is cut off");
-        Ok(Self { data: from..from + count * channels * 2, map, channels, width: 2, peak: OnceLock::new() })
+        Ok(Self { data: from..from + count * channels * 2, store: Store::Plain(map), channels, width: 2, peak: OnceLock::new() })
     }
 
     fn read(map: Mmap) -> Result<Self> {
@@ -88,7 +107,7 @@ impl Wave {
                 ensure!(size <= map.len() - body, "the file is cut off");
                 let size = size - size % (channels * width);
                 ensure!(size > 0, "there is no sound in it");
-                return Ok(Self { data: body..body + size, map, channels, width, peak: OnceLock::new() });
+                return Ok(Self { data: body..body + size, store: Store::Plain(map), channels, width, peak: OnceLock::new() });
             }
             at = body + size + size % 2;
         }
@@ -103,8 +122,28 @@ impl Wave {
         self.data.is_empty()
     }
 
+    /// The bytes behind this one, as far as they lie together.
+    fn bytes(&self, at: usize) -> &[u8] {
+        match &self.store {
+            Store::Plain(map) => &map[self.data.start + at..self.data.end],
+            Store::Packed { pieces, long, .. } => &pieces[at / long].get_or_init(|| self.unpack(at / long))[at % long..],
+        }
+    }
+
+    fn unpack(&self, piece: usize) -> Vec<u8> {
+        let Store::Packed { file, long, .. } = &self.store else { return Vec::new() };
+        let part = piece * long..((piece + 1) * long).min(self.data.end);
+        let mut out = Vec::with_capacity(part.len());
+        // Silence is better than nothing at all when a disk goes wrong halfway.
+        if let Err(why) = file.pour("samples", part.clone(), |_, part| out.extend_from_slice(part)) {
+            eprintln!("{why:#}");
+        }
+        out.resize(part.len(), 0);
+        out
+    }
+
     fn number(&self, index: usize) -> f32 {
-        let at = &self.map[self.data.start + index * self.width..][..self.width];
+        let at = &self.bytes(index * self.width)[..self.width];
         // The highest two bytes, and the lowest one only for how fine it is.
         let high = f32::from(i16::from_le_bytes([at[self.width - 2], at[self.width - 1]]));
         (if self.width == 3 { high + f32::from(at[0]) / 256.0 } else { high }) / 32768.0
@@ -140,15 +179,41 @@ impl Wave {
     /// Brings these samples from the disk now.
     pub fn fetch(&self, samples: Range<i64>) {
         let one = self.channels * self.width;
-        let clamp = |it: i64| it.clamp(0, self.len()) as usize * one + self.data.start;
+        let clamp = |it: i64| it.clamp(0, self.len()) as usize * one;
         let bytes = clamp(samples.start)..clamp(samples.end);
+        let map = match &self.store {
+            Store::Plain(map) => map,
+            Store::Packed { long, .. } => {
+                (bytes.start / long..bytes.end.div_ceil(*long)).for_each(|it| _ = self.bytes(it * long));
+                return;
+            }
+        };
+        let bytes = self.data.start + bytes.start..self.data.start + bytes.end;
         // Only advice, so nothing is lost when the system does not take it.
         #[cfg(unix)]
-        self.map.advise_range(memmap2::Advice::WillNeed, bytes.start, bytes.len()).ok();
-        for page in self.map[bytes].iter().step_by(4096) {
+        map.advise_range(memmap2::Advice::WillNeed, bytes.start, bytes.len()).ok();
+        for page in map[bytes].iter().step_by(4096) {
             std::hint::black_box(*page);
         }
     }
+}
+
+/// Writes a recording again without loss in much less room, for a game that somebody carries along. [`Wave::open`] reads it under any name.
+/// Says false and writes nothing for one with more than 16 bits. `level` as in [`blob::press`].
+pub fn press(from: &Path, to: &Path, level: i32) -> Result<bool> {
+    let wave = Wave::open(from)?;
+    let Store::Plain(map) = &wave.store else { return Ok(false) };
+    if wave.width != 2 {
+        return Ok(false);
+    }
+    let mut out = Writer::default();
+    out.copy("samples", &format!("i16x{}", wave.channels), &map[wave.data.clone()]);
+    // The same folder as where it goes, so nothing of it stays elsewhere when this breaks off.
+    let plain = to.with_extension("plain");
+    out.save(&plain, "sound", &serde_json::json!({ "channels": wave.channels, "rate": RATE }))?;
+    let made = blob::press(&plain, to, level);
+    std::fs::remove_file(&plain)?;
+    made.map(|()| true)
 }
 
 /// Writes a wav of 16 bits.
@@ -184,5 +249,28 @@ mod tests {
             wave.peak = OnceLock::from(0.125);
             assert_eq!(wave.peak(), 0.125);
         }
+    }
+
+    #[test]
+    fn a_pressed_recording_sounds_the_same() {
+        let folder = std::env::temp_dir().join(format!("heaven-press-wave-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (plain, pressed) = (folder.join("Hum.wav"), folder.join("game/Hum.wav"));
+        let sound: Vec<Sample> = (0..100_000).map(|it| [(it as f32 * 0.02).sin() * 0.5, (it as f32 * 0.021).sin() * 0.3]).collect();
+        write(&plain, &sound).unwrap();
+        assert!(press(&plain, &pressed, 9).unwrap());
+        assert_eq!(std::fs::read_dir(folder.join("game")).unwrap().count(), 1, "nothing stays beside it");
+        assert!(pressed.metadata().unwrap().len() * 4 < plain.metadata().unwrap().len());
+        for (was, is) in [(Wave::open(&plain), Wave::open(&pressed)), (Wave::whole(&plain), Wave::whole(&pressed))] {
+            let (was, is) = (was.unwrap(), is.unwrap());
+            assert_eq!((was.len(), was.channels), (is.len(), is.channels));
+            let ready = |it: &Wave| if let Store::Packed { pieces, .. } = &it.store { pieces.iter().filter(|it| it.get().is_some()).count() } else { 0 };
+            is.fetch(40_000..50_000);
+            assert_eq!(ready(&is), 1, "only what is asked for");
+            is.fetch(0..0);
+            assert!((-1..=was.len()).all(|it| was.at(it) == is.at(it) && was.mono(it) == is.mono(it)));
+            assert_eq!(was.peak(), is.peak());
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

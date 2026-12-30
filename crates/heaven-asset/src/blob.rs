@@ -9,8 +9,8 @@
 //! blobs     each one begins on a multiple of 64
 //! ```
 //!
-//! Version 2 is the same, with some arrays packed without loss. Such an entry has `"packed"` with the rows of each piece, whether those lie
-//! byte by byte, and where every piece ends. [`press`] makes one out of a file of version 1, for a game that somebody carries along.
+//! Version 2 is the same, with some arrays packed without loss. Such an entry has `"packed"` with the rows of each piece, how those are
+//! laid, and where every piece ends. [`press`] makes one out of a file of version 1, for a game that somebody carries along.
 //!
 //! Everything is little endian. A type is `u8`, `u16`, `u32`, `i16`, `i32`, `f16` or `f32`, with `xN` behind it for N in a row.
 //! Python reads it with numpy in a few lines, so a look inside never needs the engine.
@@ -92,7 +92,8 @@ impl Blobs {
         Self::parse(map).with_context(|| format!("reading {}", path.display()))
     }
 
-    fn parse(map: Mmap) -> Result<Self> {
+    /// One that is in memory already.
+    pub fn parse(map: Mmap) -> Result<Self> {
         ensure!(map.len() >= 16 && &map[..4] == MAGIC, "this is not a file of the engine");
         let version = u32::from_le_bytes(map[4..8].try_into()?);
         ensure!([VERSION, PACKED].contains(&version), "version {version} is not {VERSION} or {PACKED}. Bake it again");
@@ -144,6 +145,11 @@ impl Blobs {
     /// Bytes of an array, without a look at it.
     pub fn size(&self, name: &str) -> Result<usize> {
         Ok(self.stored(name)?.3)
+    }
+
+    /// Rows that are packed together, or nothing for an array that lies there as it is.
+    pub fn piece(&self, name: &str) -> Option<usize> {
+        self.entries.get(name)?.packed.as_ref().map(Pieces::rows)
     }
 
     /// The whole array. A packed one is unpacked once and then stays as long as the file is open, so whoever needs a part of something large
@@ -284,7 +290,7 @@ pub fn press(from: &Path, to: &Path, level: i32) -> Result<()> {
     for (name, entry) in &file.entries {
         let bytes = file.bytes(name)?;
         let row = row(&entry.kind).expect("checked when it was opened");
-        match Pieces::pack(bytes, row, level)? {
+        match Pieces::pack(bytes, row, entry.kind.starts_with("i16"), level)? {
             Some((pieces, packed)) => {
                 out.copy(name, "u8", &packed);
                 out.entries.insert(name.clone(), Entry { at: out.entries[name].at, count: entry.count, kind: entry.kind.clone(), packed: Some(pieces) });
@@ -380,6 +386,32 @@ mod tests {
         let bytes = std::fs::read(&pressed).unwrap();
         std::fs::write(&pressed, &bytes[..bytes.len() / 2]).unwrap();
         assert!(Blobs::open(&pressed).is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn sound_comes_back_to_the_last_bit() {
+        let folder = std::env::temp_dir().join(format!("heaven-press-sound-{}", std::process::id()));
+        let (plain, pressed) = (folder.join("plain.heav"), folder.join("pressed.heav"));
+        let hum = |it: i32, far: f32| ((it as f32 * 0.03 + far).sin() * 9000.0) as i16;
+        let soft: Vec<[i16; 2]> = (0..90_001).map(|it| [hum(it, 0.0), hum(it, 0.05)]).collect();
+        // As loud as it can be from one sample to the next, so every step goes round.
+        let wild: Vec<i16> = (0..70_000).map(|it| [i16::MIN, i16::MAX, 0, -1, 1][it % 5]).collect();
+        let mut out = Writer::default();
+        out.put("soft", "i16x2", &soft).put("wild", "i16", &wild);
+        out.save(&plain, "sound", &Header { name: "Hum".into() }).unwrap();
+        press(&plain, &pressed, 9).unwrap();
+        let blobs = Blobs::open(&pressed).unwrap();
+        assert!(blobs.stored("soft").unwrap().1.len() * 5 < size_of_val(&soft[..]));
+        assert_eq!((blobs.get::<[i16; 2]>("soft").unwrap(), blobs.get::<i16>("wild").unwrap()), (&soft[..], &wild[..]));
+        assert_eq!(*blobs.rows::<[i16; 2]>("soft", 40_000..70_000).unwrap(), soft[40_000..70_000]);
+        // Whatever numbers there are, also when nothing gets smaller.
+        for channels in [1, 2, 3] {
+            let rows: Vec<u8> = (0..600u32).map(|it| (it.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+            let mut back = vec![0; rows.len()];
+            pieces::samples(&pieces::waves(&rows, channels), channels, &mut back);
+            assert_eq!(back, rows);
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 }
