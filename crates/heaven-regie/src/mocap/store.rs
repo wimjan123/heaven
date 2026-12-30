@@ -313,6 +313,16 @@ impl Take {
             out.push("De tijden zijn op ongeveer een tiende seconde juist. Leg de films precies gelijk op hun geluid.".into());
         }
         out.extend(self.problems.iter().map(|it| format!("Let op: {it}")));
+        if self.camera.is_some() {
+            out.push(match self.solved(home) {
+                Some(file) => {
+                    format!("De film is al uitgewerkt: {}. heaven-clip leest dit als `from` van een Recipe, en Bekijk in Regie speelt het af.", file.display())
+                }
+                None => "De film uitwerken gaat met tools/mocap/take.py in de repo van de Heaven Engine, met --also voor een film van een tweede camera. \
+                         docs/mocap.md zegt hoe. Doe dat op deze computer. Daarna speelt Bekijk in Regie het af."
+                    .into(),
+            });
+        }
         out.extend([
             String::new(),
             format!(

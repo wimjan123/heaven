@@ -228,7 +228,7 @@ impl People for Cast {
 
 #[cfg(test)]
 mod tests {
-    use heaven_anim::{AHEAD, Spot, mannequin};
+    use heaven_anim::{AHEAD, Rests, Spot, mannequin};
     use heaven_asset::blob::Writer;
 
     use super::*;
@@ -280,7 +280,7 @@ mod tests {
         let mut posed = human.place(&pose);
         let (limb, turn) = (human.arm[LEFT], posed.bone(human.arm[LEFT].end).turn);
         limb.reach(&human.skeleton, &mut pose, &mut posed, belly + AHEAD * 0.05, turn);
-        shell.clear(&human, &mut pose, &mut posed, &[Spot { trunk: Some((0.4, Vec2::Y, 0.0)), head: None }; 2]);
+        shell.clear(&human, &mut pose, &mut posed, &[Rests { palm: Spot { trunk: Some((0.4, Vec2::Y, 0.0)), head: None }, ..Rests::default() }; 2]);
         assert!((posed.bone(limb.end).at - belly).dot(AHEAD) > 0.17, "before the coat and not in it: {}", posed.bone(limb.end).at - belly);
     }
 }
