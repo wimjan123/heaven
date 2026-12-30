@@ -20,6 +20,8 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from points import AT, BONES, COUNT, HANDS, POSE, SOLES, TIES  # noqa: E402
 
+# The focal length of the camera in a laptop against how wide its picture is.
+LENS = 0.78
 FINE = sorted({index for hand in HANDS for index in hand[1:]})
 
 
@@ -86,6 +88,12 @@ class View:
         self.sure, _ = resample(at, sure, times)
         self.focal = float(np.median(file["focal"]))
         self.known = bool(file["known"]) if "known" in file else False
+        if not self.known:
+            # The model takes a lens that is as long as the picture is from corner to corner. Those of laptops and phones look wider, and what
+            # looks as large through one that looks wider is nearer.
+            usual = LENS * self.size.max()
+            self.stands[:, 2] *= usual / self.focal
+            self.focal = usual
 
 
 def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
