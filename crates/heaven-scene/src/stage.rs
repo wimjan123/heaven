@@ -316,10 +316,11 @@ pub struct Stage {
     between: Vec<Between>,
     /// The cues and lines that show the hands of a player who looks for himself.
     shows_hands: BTreeSet<String>,
-    /// Root checkout path, atlas, and cast signature for lazy loading of secondary places.
+    /// Root checkout path, atlas, cast signature, and initial sole heights for lazy loading of secondary places.
     root: PathBuf,
     atlas: Atlas,
     cast_sig: u64,
+    initial_soles: Vec<f32>,
 }
 
 /// Where everybody and everything of a scene is, for a player who walks in it.
@@ -641,21 +642,21 @@ impl Stage {
             }
         }
         // Each place of the scene says for itself what gives way there.
+        let initial_soles: Vec<f32> = bodies.iter().map(|b| b.as_ref().map_or(0.0, Body::sole)).collect();
         let cast_sig = {
             let mut h = DefaultHasher::new();
             plan.name().hash(&mut h);
             plan.key().hash(&mut h);
             heaven_asset::seen::About::of(&path).hash(&mut h);
             heaven_asset::seen::About::of(&told).hash(&mut h);
-            heaven_asset::seen::About::of(&root.join("BuildData/Grips.json")).hash(&mut h);
-            for (who, body) in plan.cast().zip(&bodies) {
+            heaven_asset::seen::About::of(&root.join("BuildData/Motion/grips.json")).hash(&mut h);
+            for (who, &sole) in plan.cast().zip(&initial_soles) {
                 who.name.hash(&mut h);
                 who.character.hash(&mut h);
                 let short = who.character.rsplit("BP_").next().unwrap_or_default();
-                let bp = crate::cast::blueprint(&store, short);
-                store.stamp(&bp).ok().hash(&mut h);
+                people.rig_stamps(short).hash(&mut h);
                 who.bones.hash(&mut h);
-                body.as_ref().map(|b| b.sole().to_bits()).hash(&mut h);
+                sole.to_bits().hash(&mut h);
             }
             h.finish()
         };
@@ -676,10 +677,10 @@ impl Stage {
                 let build_people = || -> Vec<_> {
                     let _s = heaven_asset::trace::span("stage", "stage.prints_built");
                     plan.cast()
-                        .zip(&bodies)
-                        .map(|(who, body)| {
+                        .zip(&initial_soles)
+                        .map(|(who, &sole)| {
                             let built = Built::of(who, &people).map_err(|why| trail::lost(format!("{} leaves no prints: {why:#}", who.name))).ok()?;
-                            Some((built, body.as_ref().map_or(0.0, Body::sole)))
+                            Some((built, sole))
                         })
                         .collect()
                 };
@@ -796,6 +797,7 @@ impl Stage {
             root: root.to_path_buf(),
             atlas,
             cast_sig,
+            initial_soles,
         })
     }
 
@@ -829,10 +831,10 @@ impl Stage {
                 let _s = heaven_asset::trace::span("stage", "stage.prints_built");
                 self.plan
                     .cast()
-                    .zip(&self.bodies)
-                    .map(|(who, body)| {
+                    .zip(&self.initial_soles)
+                    .map(|(who, &sole)| {
                         let built = Built::of(who, &self.people).map_err(|why| trail::lost(format!("{} leaves no prints: {why:#}", who.name))).ok()?;
-                        Some((built, body.as_ref().map_or(0.0, Body::sole)))
+                        Some((built, sole))
                     })
                     .collect()
             };

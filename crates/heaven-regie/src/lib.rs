@@ -744,4 +744,115 @@ mod tests {
         rt.state.mocap.quit(0);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    struct ProgressiveMockBackend {
+        inner: MockBackend,
+        settle_step: u8,
+        total_extra: u8,
+    }
+
+    impl RenderBackend for ProgressiveMockBackend {
+        fn open_scene(&mut self, generation: u64, scene: &str) {
+            self.settle_step = 0;
+            self.inner.open_scene(generation, scene);
+        }
+
+        fn request_draw(&mut self, req: DrawRequest) {
+            self.inner.requests.push(req.clone());
+            self.inner.seq += 1;
+            let more_settle = if req.still {
+                self.settle_step = 0;
+                self.total_extra
+            } else {
+                self.settle_step = self.settle_step.saturating_add(1);
+                0
+            };
+            // Encode settle step in the pixel color so the test can verify which frame was captured.
+            let shade = 40u8.saturating_add(self.settle_step.saturating_mul(80));
+            let [w, h] = [160u32, 90u32];
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            for px in pixels.chunks_exact_mut(4) {
+                px.copy_from_slice(&[shade, shade, shade, 255]);
+            }
+            let _ = self.inner.surface.push_bytes(
+                ByteFrame { width: w, height: h, format: Format::Rgbx, color: ColorInfo::default(), planes: [pixels.clone(), Vec::new()] },
+                self.inner.seq,
+            );
+            let orig =
+                CameraPose { eye: [1.0, 2.0, 3.0], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], fov: 75.0, lens: Some(LensPose { fstop: 8.0, focus: 2.0 }) };
+            self.inner.events.push_back(RenderEvent::Frame {
+                generation: req.generation,
+                request: Box::new(req.clone()),
+                shot: ShotInfo { frame: req.frame, size: [w, h], place: "Studio".into(), original: orig, view: orig },
+                pixels: Arc::from(pixels),
+                distance: None,
+                more_settle,
+            });
+        }
+
+        fn drain_events(&mut self) -> Vec<RenderEvent> {
+            self.inner.drain_events()
+        }
+
+        fn set_waker(&mut self, waker: rune::Waker) {
+            self.inner.set_waker(waker);
+        }
+
+        fn shutdown(&mut self) {
+            self.inner.shutdown();
+        }
+    }
+
+    #[test]
+    fn add_note_waits_for_progressive_settle_before_capturing_png() {
+        let dir = std::env::temp_dir().join(format!("heaven-regie-settle-note-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let surface = NativeSurface::new();
+        let backend = Box::new(ProgressiveMockBackend { inner: MockBackend::new(surface.clone()), settle_step: 0, total_extra: 2 });
+        let config = Config {
+            game: "Sample".into(),
+            film_command: "sample film".into(),
+            scenes: vec![SceneInfo { name: "Take".into(), lines: BTreeMap::new() }],
+            initial: Some("Take".into()),
+            prepare_scene: Vec::new(),
+            rune_args: Vec::new(),
+        };
+        let state = RegieApp::new(dir.clone(), dir.clone(), config, surface, backend, AudioPlayer::silent()).unwrap();
+        let mut rt = Runtime::new(state, view::view, (1280.0, 760.0), Env::new(true, 1.0));
+        rt.poll = Some(|s, now, tx| s.poll(now, tx));
+        rt.on_key = Some(|s, ev, tx| s.on_key_down(ev, tx));
+        // Frame 1: Ready arrives and dispatches initial still draw (step 0, shade = 40, more_settle = 2).
+        rt.frame(0.0);
+        // Frame 2: Initial noisy draw arrives; displayed_settled must be false and refinement step 1 is in flight.
+        rt.frame(0.016);
+        assert!(rt.state.view.is_some());
+        assert!(!rt.state.displayed_settled);
+        // Add a note right during progressive refinement! Must NOT commit the noisy step-0 frame immediately.
+        rt.update(|s, tx| s.add_note(0, 0, None, tx));
+        assert!(rt.state.entries().is_empty(), "note must wait for settled pixels instead of capturing step 0");
+        assert!(rt.state.pending_note.is_some());
+        // Next frame drains the superseded step-1 draw (shade = 120); it must STILL not commit.
+        rt.frame(0.032);
+        assert!(rt.state.entries().is_empty(), "superseded refinement draw must not commit pending note");
+        assert!(rt.state.pending_note.is_some());
+
+        // Pump frames until the re-requested still draw and its 2 refinement steps complete.
+        for i in 3..12 {
+            rt.frame(i as f64 * 0.016);
+        }
+        assert!(rt.state.displayed_settled);
+        assert!(rt.state.pending_note.is_none());
+        assert_eq!(rt.state.entries().len(), 1);
+        let note_id = rt.state.entries()[0].id.clone();
+        let file = File::open(dir.join(format!("{note_id}.png"))).unwrap();
+        let mut reader = png::Decoder::new(std::io::BufReader::new(file)).read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        let px = &buf[..3.min(info.buffer_size())];
+        // Step 2 (final settled refinement) has shade = 40 + 2 * 80 = 200 (step 0 was 40, step 1 was 120).
+        assert_eq!(px, &[200, 200, 200], "saved note PNG must capture the final settled frame, not an intermediate refinement frame");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

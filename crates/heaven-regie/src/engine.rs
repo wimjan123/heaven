@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use glam::{EulerRot, Quat, Vec3};
-use heaven_asset::trace;
+use heaven_asset::{seen::Seen, trace};
 use heaven_clip::Controls;
 use heaven_game::sound;
 use heaven_gpu::Gpu;
@@ -31,6 +31,8 @@ const MAX_SIZE: [u32; 2] = [1920, 1080];
 const READBACK_SLOTS: usize = 2;
 /// Maximum VRAM kept warm across cached scenes in Regie (6 GiB, capped to 75% of device budget).
 const VRAM_BUDGET_CAP: u64 = 6 * 1024 * 1024 * 1024;
+/// Maximum number of mixed scene PCM tracks kept in memory across scene switches.
+const MAX_CACHED_AUDIO: usize = 4;
 /// Somebody who comes no further than this many metres within a shot stays about where she is.
 const STAYS: f32 = 3.0;
 
@@ -134,6 +136,14 @@ struct Drawn {
     shot_info: ShotInfo,
 }
 
+type AudioEntry = ((String, String), Arc<Vec<[f32; 2]>>);
+
+struct PendingAudio {
+    cache_key: (String, String),
+    score: Arc<sound::Score>,
+    duration: f64,
+}
+
 struct SharedWorker {
     mailbox: Mutex<Mailbox>,
     wake_worker: Condvar,
@@ -141,7 +151,7 @@ struct SharedWorker {
     waker: Mutex<Option<Waker>>,
     vram_bytes: AtomicU64,
     active_audio_gen: AtomicU64,
-    cached_audio: Mutex<std::collections::HashMap<(String, String), Arc<Vec<[f32; 2]>>>>,
+    cached_audio: Mutex<VecDeque<AudioEntry>>,
 }
 
 impl SharedWorker {
@@ -153,6 +163,27 @@ impl SharedWorker {
             && let Some(waker) = guard.as_ref()
         {
             waker();
+        }
+    }
+
+    fn take_cached_audio(&self, key: &(String, String)) -> Option<Arc<Vec<[f32; 2]>>> {
+        let mut q = self.cached_audio.lock().ok()?;
+        let pos = q.iter().position(|(k, _)| k == key)?;
+        let entry = q.remove(pos)?;
+        let samples = Arc::clone(&entry.1);
+        q.push_back(entry);
+        Some(samples)
+    }
+
+    fn cache_audio(&self, key: (String, String), samples: Arc<Vec<[f32; 2]>>) {
+        if let Ok(mut q) = self.cached_audio.lock() {
+            if let Some(pos) = q.iter().position(|(k, _)| *k == key) {
+                q.remove(pos);
+            }
+            while q.len() >= MAX_CACHED_AUDIO {
+                q.pop_front();
+            }
+            q.push_back((key, samples));
         }
     }
 }
@@ -171,7 +202,7 @@ impl GpuBackend {
             waker: Mutex::new(None),
             vram_bytes: AtomicU64::new(0),
             active_audio_gen: AtomicU64::new(0),
-            cached_audio: Mutex::new(std::collections::HashMap::new()),
+            cached_audio: Mutex::new(VecDeque::new()),
         });
         let worker_shared = shared.clone();
         let handle = thread::Builder::new()
@@ -244,7 +275,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
     };
     let mut last: Option<Drawn> = None;
     let mut summary: Option<PlanSummary> = None;
-    let mut cached_summaries: std::collections::HashMap<String, PlanSummary> = std::collections::HashMap::new();
+    let mut cached_summaries: std::collections::HashMap<String, (Seen, PlanSummary)> = std::collections::HashMap::new();
     let surface_seq = AtomicU64::new(1);
 
     loop {
@@ -355,7 +386,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
             shared.push_event(RenderEvent::Progress { generation, text: "Scène en geluid laden. De eerste keer kan dit enkele minuten duren.".into() });
             let open_res = {
                 let _s_open = trace::span_detail("worker", "worker.open_scene", || scene.clone());
-                open_scene_on_session(&host, &mut session, &mut atlas, &mut cached_summaries, &shared, generation, &scene)
+                open_scene_on_session(&host, &mut session, &mut atlas, &mut cached_summaries, &shared, &scene)
             };
             if let Some(sess) = session.as_ref() {
                 let vram = sess.gpu.memory();
@@ -363,11 +394,33 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                 trace::counter("vram_mib", vram >> 20);
             }
             match open_res {
-                Ok((plan, audio, audio_error, audio_pending)) => {
+                Ok((plan, audio, audio_error, pending_audio)) => {
+                    let audio_pending = pending_audio.is_some();
                     active_scene = Some(scene);
                     summary = Some(plan.clone());
                     trace::instant("worker", "worker.event_ready", "");
                     shared.push_event(RenderEvent::Ready { generation, plan, audio, audio_error, audio_pending });
+                    if let Some(job) = pending_audio {
+                        let shared_audio = Arc::clone(&shared);
+                        if let Err(why) = thread::Builder::new().name("heaven-regie-audio".into()).spawn(move || {
+                            let _s = trace::span_detail("audio", "audio.mix_film", || job.cache_key.0.clone());
+                            if shared_audio.active_audio_gen.load(Ordering::Acquire) != generation {
+                                return;
+                            }
+                            let samples = Arc::new(sound::mix_film(&job.score, 0.0..job.duration));
+                            shared_audio.cache_audio(job.cache_key, Arc::clone(&samples));
+                            if shared_audio.active_audio_gen.load(Ordering::Acquire) == generation {
+                                trace::instant("audio", "audio.event_ready", "");
+                                shared_audio.push_event(RenderEvent::AudioReady { generation, audio: Some(samples), audio_error: None });
+                            }
+                        }) {
+                            shared.push_event(RenderEvent::AudioReady {
+                                generation,
+                                audio: None,
+                                audio_error: Some(format!("Geluidsthread kon niet starten: {why}")),
+                            });
+                        }
+                    }
                 }
                 Err(why) => {
                     shared.push_event(RenderEvent::Failed { generation, message: format!("{why:#}") });
@@ -453,11 +506,10 @@ fn open_scene_on_session(
     host: &Host,
     session: &mut Option<Session>,
     atlas: &mut Option<Atlas>,
-    cached_summaries: &mut std::collections::HashMap<String, PlanSummary>,
+    cached_summaries: &mut std::collections::HashMap<String, (Seen, PlanSummary)>,
     shared: &Arc<SharedWorker>,
-    generation: u64,
     scene: &str,
-) -> Result<(PlanSummary, Option<Arc<Vec<[f32; 2]>>>, Option<String>, bool)> {
+) -> Result<(PlanSummary, Option<Arc<Vec<[f32; 2]>>>, Option<String>, Option<PendingAudio>)> {
     ensure_session_and_atlas(host, session, atlas)?;
     let sess = session.as_mut().context("missing render session")?;
     let device_budget = sess.gpu.memory_budget();
@@ -474,10 +526,11 @@ fn open_scene_on_session(
         let _s = trace::span("open", "open.readbacks_alloc");
         open.renderer.readbacks = Readbacks::new(open.gpu, MAX_SIZE, READBACK_SLOTS)?;
     }
-    let summary = if let Some(cached) = cached_summaries.get(scene).filter(|it| it.key == open.stage.plan.key()) {
+    let plan_path = host.root.join(format!("Saved/Scenes/{scene}/plan.json"));
+    let summary = if let Some((_, cached)) = cached_summaries.get(scene).filter(|(seen, it)| seen.is_still(&plan_path) && it.key == open.stage.plan.key()) {
         cached.clone()
     } else {
-        let plan_path = host.root.join(format!("Saved/Scenes/{scene}/plan.json"));
+        let seen = Seen::of(&plan_path);
         let mut summary = {
             let _s = trace::span("open", "open.plan_summary");
             PlanSummary::read_file(&plan_path)?
@@ -488,12 +541,12 @@ fn open_scene_on_session(
             detect_camera_cuts(&open.stage.plan)
         };
         summary.people = open.stage.plan.cast().map(|it| it.name.clone()).collect();
-        cached_summaries.insert(scene.to_owned(), summary.clone());
+        cached_summaries.insert(scene.to_owned(), (seen, summary.clone()));
         summary
     };
     let cache_key = (scene.to_owned(), summary.key.clone());
-    let audio_result = if let Some(cached_audio) = shared.cached_audio.lock().ok().and_then(|map| map.get(&cache_key).cloned()) {
-        (Some(cached_audio), None, false)
+    let (audio, audio_error, pending_audio) = if let Some(cached_audio) = shared.take_cached_audio(&cache_key) {
+        (Some(cached_audio), None, None)
     } else {
         let duration = f64::from(open.stage.plan.frames()) / open.stage.plan.fps();
         let score_res = {
@@ -501,30 +554,12 @@ fn open_scene_on_session(
             sound::Score::open_film(&open.stage.plan)
         };
         match score_res {
-            Ok(score) => {
-                let score = Arc::new(score);
-                let shared_audio = Arc::clone(shared);
-                let _ = thread::Builder::new().name("heaven-regie-audio".into()).spawn(move || {
-                    let _s = trace::span_detail("audio", "audio.mix_film", || cache_key.0.clone());
-                    if shared_audio.active_audio_gen.load(Ordering::Acquire) != generation {
-                        return;
-                    }
-                    let samples = Arc::new(sound::mix_film(&score, 0.0..duration));
-                    if let Ok(mut map) = shared_audio.cached_audio.lock() {
-                        map.insert(cache_key, Arc::clone(&samples));
-                    }
-                    if shared_audio.active_audio_gen.load(Ordering::Acquire) == generation {
-                        trace::instant("audio", "audio.event_ready", "");
-                        shared_audio.push_event(RenderEvent::AudioReady { generation, audio: Some(samples), audio_error: None });
-                    }
-                });
-                (None, None, true)
-            }
-            Err(why) => (None, Some(format!("{why:#}")), false),
+            Ok(score) => (None, None, Some(PendingAudio { cache_key, score: Arc::new(score), duration })),
+            Err(why) => (None, Some(format!("{why:#}")), None),
         }
     };
     sess.evict_lru_over(scene, vram_budget);
-    Ok((summary, audio_result.0, audio_result.1, audio_result.2))
+    Ok((summary, audio, audio_error, pending_audio))
 }
 
 /// Compare consecutive camera views using velocity continuity so smooth high-speed
@@ -800,5 +835,28 @@ mod tests {
         assert!(!is_near_cut(Some(step(0.06)), step(0.36), Some(step(0.8))));
         assert!(!is_near_cut(Some(step(0.8)), step(0.82), Some(step(0.8))));
         assert!(!is_near_cut(Some(step(0.0)), step(0.02), Some(step(0.0))));
+    }
+
+    #[test]
+    fn audio_cache_is_lru_bounded() {
+        let shared = SharedWorker {
+            mailbox: Mutex::new(Mailbox::default()),
+            wake_worker: Condvar::new(),
+            events: Mutex::new(VecDeque::new()),
+            waker: Mutex::new(None),
+            vram_bytes: AtomicU64::new(0),
+            active_audio_gen: AtomicU64::new(0),
+            cached_audio: Mutex::new(VecDeque::new()),
+        };
+        for i in 0..MAX_CACHED_AUDIO {
+            shared.cache_audio((format!("S{i}"), "k".into()), Arc::new(vec![[i as f32, 0.0]]));
+        }
+        // Touch S0 so S1 becomes the least-recently-used entry.
+        assert!(shared.take_cached_audio(&("S0".into(), "k".into())).is_some());
+        shared.cache_audio(("S_new".into(), "k".into()), Arc::new(vec![[99.0, 0.0]]));
+        assert_eq!(shared.cached_audio.lock().unwrap().len(), MAX_CACHED_AUDIO);
+        assert!(shared.take_cached_audio(&("S0".into(), "k".into())).is_some());
+        assert!(shared.take_cached_audio(&("S1".into(), "k".into())).is_none());
+        assert!(shared.take_cached_audio(&("S_new".into(), "k".into())).is_some());
     }
 }

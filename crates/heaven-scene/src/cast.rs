@@ -30,6 +30,20 @@ impl Cast {
         Self { store, data: data.into(), inputs: Inputs::default() }
     }
 
+    /// Raw file stamps of both the character blueprint and the body rig mesh used by [`People::bones`].
+    pub(crate) fn rig_stamps(&self, who: &str) -> (Option<String>, Option<(String, String)>) {
+        let bp = blueprint(&self.store, who);
+        let bp_stamp = self.store.stamp(&bp).ok();
+        let body_stamp = self
+            .store
+            .raw(&bp)
+            .and_then(|blobs| blobs.header::<raw::Person>())
+            .ok()
+            .and_then(|about| about.parts.into_iter().find(|part| part.class == "SkeletalMeshComponent" && part.name != "Face"))
+            .and_then(|body| Some((body.asset.clone(), self.store.stamp(&body.asset).ok()?)));
+        (bp_stamp, body_stamp)
+    }
+
     /// What Unreal or Blender gave us. A pack follows from it, so only this one counts as an input.
     fn raw(&self, name: &str) -> Result<Blobs> {
         self.inputs.note(&self.store.raw_path(name));

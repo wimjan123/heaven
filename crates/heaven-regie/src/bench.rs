@@ -167,7 +167,7 @@ pub fn run_script(spec_path: &Path, state: RegieApp, process_start: Instant) -> 
                 let mut ready_ms = None;
                 let mut audio_ms = None;
                 let mut first_vis_ms = None;
-                let ok = wait_until(
+                let mut ok = wait_until(
                     &mut rt,
                     process_start,
                     timeout,
@@ -186,7 +186,7 @@ pub fn run_script(spec_path: &Path, state: RegieApp, process_start: Instant) -> 
                 )?;
                 let settled_ms = process_start.elapsed().as_secs_f64() * 1000.0;
                 if ok && rt.state.audio_pending {
-                    let _ = wait_until(
+                    ok = wait_until(
                         &mut rt,
                         process_start,
                         timeout,
@@ -196,7 +196,7 @@ pub fn run_script(spec_path: &Path, state: RegieApp, process_start: Instant) -> 
                             }
                         },
                         |app| !app.audio_pending,
-                    );
+                    )?;
                 }
                 let vram_mib = rt.state.backend.vram_bytes() as f64 / (1024.0 * 1024.0);
                 peak_vram_mib = peak_vram_mib.max(vram_mib);
@@ -228,7 +228,7 @@ pub fn run_script(spec_path: &Path, state: RegieApp, process_start: Instant) -> 
                 let mut ready_ms = None;
                 let mut audio_ms = None;
                 let mut first_vis_ms = None;
-                let ok = wait_until(
+                let mut ok = wait_until(
                     &mut rt,
                     t0,
                     timeout,
@@ -247,7 +247,7 @@ pub fn run_script(spec_path: &Path, state: RegieApp, process_start: Instant) -> 
                 )?;
                 let settled_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 if ok && rt.state.audio_pending {
-                    let _ = wait_until(
+                    ok = wait_until(
                         &mut rt,
                         t0,
                         timeout,
@@ -257,7 +257,7 @@ pub fn run_script(spec_path: &Path, state: RegieApp, process_start: Instant) -> 
                             }
                         },
                         |app| !app.audio_pending,
-                    );
+                    )?;
                 }
                 let vram_mib = rt.state.backend.vram_bytes() as f64 / (1024.0 * 1024.0);
                 peak_vram_mib = peak_vram_mib.max(vram_mib);

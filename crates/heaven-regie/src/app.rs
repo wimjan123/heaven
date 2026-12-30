@@ -130,6 +130,8 @@ pub struct RegieApp {
     pub displayed_camera: Adjustment,
     /// Somebody in the picture has a face that is performed.
     displayed_face: bool,
+    /// Whether `last_pixels` came from a fully settled frame (not an interactive or mid-refinement draw).
+    pub displayed_settled: bool,
     pub loading_message: String,
     pub status: String,
     pub dirty: bool,
@@ -164,6 +166,8 @@ pub struct RegieApp {
     pub flight_last_clock: Option<f64>,
     pub refine_due: Option<f64>,
     pub settle_left: u8,
+    /// Whether we are currently receiving progressive refinement draws toward a settled frame.
+    settling: bool,
 
     pub ranging_armed: bool,
     pub active_area: Option<[f32; 4]>,
@@ -265,6 +269,7 @@ impl RegieApp {
             last_pixels: None,
             displayed_camera: Adjustment::default(),
             displayed_face: false,
+            displayed_settled: false,
             loading_message: format!("{initial_name} wordt voorbereid…"),
             status: "Scène laden…".into(),
             dirty: false,
@@ -295,6 +300,7 @@ impl RegieApp {
             flight_last_clock: None,
             refine_due: None,
             settle_left: 0,
+            settling: false,
             ranging_armed: false,
             active_area: None,
             monitor_drag: None,
@@ -451,6 +457,7 @@ impl RegieApp {
         self.pending_note = None;
         self.view = None;
         self.last_pixels = None;
+        self.displayed_settled = false;
         self.plan = None;
         self.frame = 0;
         self.in_flight = false;
@@ -538,9 +545,12 @@ impl RegieApp {
                     && self.monitor_drag.is_none()
                     && self.timeline_drag.is_none()
                 {
-                    self.settle_left = 4;
+                    self.settling = true;
                     if !self.in_flight {
+                        self.settle_left = 3;
                         self.send_draw(self.frame, false);
+                    } else {
+                        self.settle_left = 4;
                     }
                 }
             } else {
@@ -691,16 +701,28 @@ impl RegieApp {
                 self.last_pixels = Some(pixels);
                 self.displayed_camera = request.camera;
                 self.displayed_face = request.live.is_some();
+                if request.still {
+                    if more_settle > 0 {
+                        self.displayed_settled = false;
+                        self.settling = true;
+                        self.settle_left = more_settle;
+                    } else {
+                        self.displayed_settled = true;
+                        self.settling = false;
+                        self.settle_left = 0;
+                    }
+                } else if self.settling && self.settle_left == 0 && more_settle == 0 {
+                    self.displayed_settled = true;
+                    self.settling = false;
+                } else {
+                    self.displayed_settled = false;
+                }
                 if let Some(distance) = distance {
                     self.focus_at(&request, distance);
                 }
                 self.catch_up();
 
-                if more_settle > 0 && self.settle_left == 0 {
-                    self.settle_left = more_settle;
-                }
-
-                if self.settle_left == 0
+                if self.displayed_settled
                     && let Some(pending) = self.pending_note.as_ref()
                     && shot_frame == pending.start
                     && request.camera == pending.camera
@@ -711,14 +733,18 @@ impl RegieApp {
                 }
                 if self.autoplay {
                     self.autoplay = false;
-                    self.settle_left = 0;
+                    self.stop_settle();
                     if let Some(tx) = tx {
                         self.toggle_play(tx);
                     }
-                } else if self.settle_left > 0 && !self.playing && self.held_keys.is_empty() && self.monitor_drag.is_none() && self.timeline_drag.is_none() {
-                    self.settle_left -= 1;
-                    if !self.in_flight && self.queued_draw.is_none() {
-                        self.send_draw(self.frame, false);
+                } else if self.settle_left > 0 {
+                    if !self.playing && self.held_keys.is_empty() && self.monitor_drag.is_none() && self.timeline_drag.is_none() {
+                        if !self.in_flight && self.queued_draw.is_none() {
+                            self.settle_left -= 1;
+                            self.send_draw(self.frame, false);
+                        }
+                    } else {
+                        self.stop_settle();
                     }
                 }
                 true
@@ -736,6 +762,7 @@ impl RegieApp {
                 self.plan = None;
                 self.view = None;
                 self.last_pixels = None;
+                self.displayed_settled = false;
                 let tail: String = message.chars().rev().take(500).collect::<String>().chars().rev().collect();
                 self.loading_message = format!("De scène kon niet worden getoond. Probeer opnieuw met de herlaadknop.\n\n{tail}");
                 self.status = "Laden mislukt".into();
@@ -745,6 +772,9 @@ impl RegieApp {
     }
 
     pub fn send_draw(&mut self, frame: u32, still: bool) {
+        if still {
+            self.stop_settle();
+        }
         let camera = self.camera_at(frame);
         // The point is only where it was in the picture that somebody clicked in.
         self.measuring = self.measuring.filter(|it| it.frame == frame && it.camera == camera);
@@ -820,6 +850,7 @@ impl RegieApp {
             self.pause(false);
         }
         self.view = None;
+        self.displayed_settled = false;
         self.status = "Kwaliteit aanpassen…".into();
         self.send_draw(self.frame, true);
     }
@@ -971,10 +1002,12 @@ impl RegieApp {
     pub fn stop_settle(&mut self) {
         self.refine_due = None;
         self.settle_left = 0;
+        self.settling = false;
     }
 
     fn schedule_refine(&mut self, tx: Option<&mut Tx>) {
         self.settle_left = 0;
+        self.settling = false;
         self.refine_due = Some(self.clock_now + 0.12);
         if let Some(tx) = tx {
             tx.wake_after(Duration::from_millis(125));
@@ -1547,7 +1580,8 @@ impl RegieApp {
         self.waiting.clear();
         let cam = self.camera_at(start);
         self.pending_note = Some(PendingNote { start, end, camera: cam, area });
-        if let Some(view) = &self.view
+        if self.displayed_settled
+            && let Some(view) = &self.view
             && view.frame == start
             && self.displayed_camera == cam
             && !self.displayed_face

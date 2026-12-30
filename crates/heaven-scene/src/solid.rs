@@ -181,13 +181,32 @@ fn along_nodes(nodes: &[Node], order: Option<&[u32]>, from: Vec3, way: Vec3, mos
     }
 }
 
+fn bvh_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+        rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("heaven-bvh-{i}")).build().ok()
+    })
+    .as_ref()
+}
+
 impl Tree {
     fn new(boxes: &[(Vec3, Vec3)]) -> Self {
         let mut order: Vec<u32> = (0..boxes.len() as u32).collect();
         if boxes.is_empty() {
             return Self { nodes: Vec::new(), order };
         }
-        let nodes = build_par(boxes, &mut order, 0);
+        // Run parallel BVH construction on a dedicated pool so holding Slot's OnceLock
+        // from a global Rayon worker can never deadlock with nested Rayon work-stealing.
+        let nodes = if boxes.len() > 16_384
+            && let Some(pool) = bvh_pool()
+        {
+            pool.install(|| build_par(boxes, &mut order, 0))
+        } else {
+            let mut nodes = Vec::with_capacity(order.len() / 2 + 1);
+            build_seq(boxes, &mut order, 0, &mut nodes);
+            nodes
+        };
         Self { nodes, order }
     }
 
@@ -400,6 +419,8 @@ struct Piece {
     mesh: u32,
     place: Affine3A,
     back: Affine3A,
+    local_low: Vec3,
+    local_high: Vec3,
     low: Vec3,
     high: Vec3,
     /// It stops nobody for now, such as a pane that broke.
@@ -487,7 +508,19 @@ impl Solids {
         });
         let (low, high) = spread(bounds.0, bounds.1, &place);
         let loose = moves || self.is_ready;
-        self.pieces.push(Piece { mesh: known as u32, place, back: place.inverse(), low, high, away: false, unseen: false, moves, loose });
+        self.pieces.push(Piece {
+            mesh: known as u32,
+            place,
+            back: place.inverse(),
+            local_low: bounds.0,
+            local_high: bounds.1,
+            low,
+            high,
+            away: false,
+            unseen: false,
+            moves,
+            loose,
+        });
         if loose {
             self.loose.push(self.pieces.len() - 1);
         }
@@ -572,6 +605,22 @@ impl Solids {
         for piece in &self.pieces {
             piece.mesh.hash(&mut h);
             for f in piece.place.to_cols_array() {
+                f.to_bits().hash(&mut h);
+            }
+            for f in [
+                piece.local_low.x,
+                piece.local_low.y,
+                piece.local_low.z,
+                piece.local_high.x,
+                piece.local_high.y,
+                piece.local_high.z,
+                piece.low.x,
+                piece.low.y,
+                piece.low.z,
+                piece.high.x,
+                piece.high.y,
+                piece.high.z,
+            ] {
                 f.to_bits().hash(&mut h);
             }
             piece.away.hash(&mut h);
@@ -1160,5 +1209,16 @@ mod tests {
             assert!(m1 < 1.0 && (m1 - m2).abs() < 1e-6, "{m1} vs {m2}");
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fingerprint_changes_when_generated_box_dimensions_change() {
+        let fetch: Fetch = Arc::new(|_| None);
+        let rot = Affine3A::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let mut a = Solids::new(Arc::clone(&fetch));
+        a.stand("box#0", rot, (vec3(-1.0, -0.5, -0.5), vec3(1.0, 0.5, 0.5)), false);
+        let mut b = Solids::new(fetch);
+        b.stand("box#0", rot, (vec3(-0.5, -1.0, -0.5), vec3(0.5, 1.0, 0.5)), false);
+        assert_ne!(a.fingerprint(), b.fingerprint());
     }
 }

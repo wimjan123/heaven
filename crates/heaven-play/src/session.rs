@@ -171,6 +171,11 @@ impl Session {
 
     pub fn stage(&mut self, scene: &str) -> Result<Open<'_>> {
         let file = self.plan(scene);
+        if let Some((opened, was)) = self.stages.get_mut(scene)
+            && !was.is_still(&file)
+        {
+            opened.stale = true;
+        }
         let renderer = self.renderer.as_mut().context("a closed engine")?;
         scene.clone_into(&mut self.drawn);
         self.use_tick += 1;
@@ -219,7 +224,7 @@ impl Session {
     /// Evict the least-recently-used cached stages (never evicting `keep`) whenever GPU memory
     /// exceeds `budget_bytes`. No-op with zero synchronization while usage stays within budget.
     pub fn evict_lru_over(&mut self, keep: &str, budget_bytes: u64) -> usize {
-        if self.gpu.memory() <= budget_bytes || self.stages.len() <= 1 {
+        if self.gpu.memory() <= budget_bytes || self.stages.is_empty() {
             return 0;
         }
         let mut evicted = 0usize;

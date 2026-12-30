@@ -298,7 +298,7 @@ const AT_ONCE: usize = 128;
 /// Metres beside a cushion in which the hips of whoever touches it can be.
 const REACH: f32 = 1.3;
 
-const CUSHIONS_CACHE_MAGIC: &[u8; 8] = b"HCUSH001";
+const CUSHIONS_CACHE_MAGIC: &[u8; 8] = b"HCUSH002";
 
 fn cushions_cache_path(key: u64) -> PathBuf {
     heaven_asset::home().join(format!("cache/cushions/{key:016x}.bin"))
@@ -356,9 +356,14 @@ fn save_cushions_cache(path: &Path, c: &Cushions) -> Result<()> {
             buf.extend_from_slice(&f.unwrap_or(u32::MAX).to_le_bytes());
         }
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, &buf)?;
-    std::fs::rename(&tmp, path)?;
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let res = std::fs::write(&tmp, &buf).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res?;
     Ok(())
 }
 
