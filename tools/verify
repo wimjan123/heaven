@@ -56,7 +56,7 @@ wants_gpu() {
         if [[ "$file" == "tools/verify" ]]; then
             return 0
         fi
-        if [[ ! "$file" =~ ^(docs/|tests/|\.github/|README\.md$|AGENTS\.md$|tools/|crates/heaven-(game|play)/) ]]; then
+        if [[ ! "$file" =~ ^(docs/|tests/|\.github/|README\.md$|AGENTS\.md$|tools/|crates/heaven-(game|play|regie)/) ]]; then
             return 0
         fi
     done <<< "$changed"

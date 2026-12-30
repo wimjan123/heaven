@@ -453,7 +453,8 @@ let host = Host {
 	rides: Some(vehicles::open),              // None without anything to drive
 	weathers: Some(weather::open),            // None without weather
 };
-heaven_play::run(&host, words)?;              // play, try, rehearse, sync, shot, film, films, place, regie-view or regie-tools
+heaven_play::run(&host, words)?;              // play, try, rehearse, sync, shot, film, films or place
+// Or launch the native Rune director workspace in-process via `heaven_regie::run(&host, config)`.
 ```
 
 * A scene is a text and a staging under `BuildData/Story/<Scene>`, and a plan under `Saved/Scenes/<Scene>/plan.json`. The game brings the tool that makes the plan.

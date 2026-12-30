@@ -1,0 +1,949 @@
+//! GPU-rendered Rune UI for the Heaven Engine Regie director workspace.
+
+use rune::{Color, Cursor, Cx, El, LineCap, PointerButton, ScrollSpec, Shape, SurfaceFit, TextStyle, Tx, canvas, col, el, row, text, text_input};
+
+use crate::{
+    app::{OpenMenu, PLAYBACK_RATES, RegieApp, SidebarTab, fit_16_9},
+    model::{Adjustment, Preview, span, timecode},
+};
+
+const BG_MAIN: Color = rgb(0x14, 0x17, 0x1c);
+const BG_MONITOR: Color = rgb(0x09, 0x0b, 0x0e);
+const BG_BAR: Color = rgb(0x1b, 0x1f, 0x26);
+const BG_TRACKS: Color = rgb(0x17, 0x1b, 0x21);
+const BG_CTRL: Color = rgb(0x25, 0x2b, 0x34);
+const BG_CTRL_HOVER: Color = rgb(0x30, 0x38, 0x44);
+const BG_ACTIVE: Color = rgb(0x2a, 0x48, 0x48);
+const BG_INPUT: Color = rgb(0x15, 0x19, 0x1f);
+const BORDER: Color = rgb(0x39, 0x41, 0x4d);
+const BORDER_SUBTLE: Color = rgb(0x30, 0x37, 0x41);
+const BORDER_ACTIVE: Color = rgb(0x42, 0x70, 0x6a);
+const TEXT: Color = rgb(0xe7, 0xec, 0xf2);
+const TEXT_DIM: Color = rgb(0xa7, 0xb0, 0xbe);
+const TEXT_DARK: Color = rgb(0x11, 0x27, 0x25);
+const MINT: Color = rgb(0x80, 0xe3, 0xce);
+const MINT_HOVER: Color = rgb(0xa1, 0xf2, 0xe3);
+const MINT_TEXT: Color = rgb(0x98, 0xef, 0xdf);
+const GOLD: Color = rgb(0xff, 0xbc, 0x70);
+const PURPLE: Color = rgb(0xc4, 0xab, 0xff);
+const KEY_BG: Color = rgb(0x29, 0x33, 0x3c);
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a: 1.0 }
+}
+
+const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
+    Color { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a }
+}
+
+fn body_style() -> TextStyle {
+    TextStyle::new(13.0, 400.0)
+}
+
+fn dim_style() -> TextStyle {
+    TextStyle::new(12.0, 500.0)
+}
+
+fn heading_style() -> TextStyle {
+    TextStyle::new(13.0, 600.0)
+}
+
+fn brand_style() -> TextStyle {
+    TextStyle::new(18.0, 700.0)
+}
+
+fn time_style() -> TextStyle {
+    TextStyle::new(15.0, 700.0).mono()
+}
+
+fn key_style() -> TextStyle {
+    TextStyle::new(11.0, 700.0).mono()
+}
+
+fn btn(key: impl Into<String>, label: impl Into<String>, active: bool, primary: bool, enabled: bool) -> El {
+    let (bg, hover_bg, border_c, fg) = if !enabled {
+        (rgb(0x27, 0x2d, 0x34), rgb(0x27, 0x2d, 0x34), rgb(0x35, 0x3c, 0x47), rgb(0x8d, 0x98, 0xa3))
+    } else if primary {
+        (MINT, MINT_HOVER, MINT, TEXT_DARK)
+    } else if active {
+        (BG_ACTIVE, rgb(0x32, 0x56, 0x56), BORDER_ACTIVE, MINT_TEXT)
+    } else {
+        (BG_CTRL, BG_CTRL_HOVER, BORDER, TEXT)
+    };
+    let style = TextStyle::new(13.0, if primary { 650.0 } else { 550.0 });
+    let mut b = el().key(key.into()).h(30.0).px(10.0).center().radius(6.0).fill(bg).border(1.0, border_c).child(text(label.into()).font(style).color(fg));
+    if enabled {
+        b = b.hover(hover_bg).cursor(Cursor::Pointer);
+    }
+    b
+}
+
+fn key_chip(label: &'static str) -> El {
+    el().px(6.0).py(3.0).radius(4.0).fill(KEY_BG).child(text(label).font(key_style()).color(rgb(0xa4, 0xef, 0xdf)))
+}
+
+pub fn view(s: &RegieApp, cx: &mut Cx<RegieApp>) -> El {
+    cx.keyboard_focus_only();
+
+    let mut root = col()
+        .key("regie-root")
+        .w_full()
+        .h_full()
+        .fill(BG_MAIN)
+        .on_key_up(|s: &mut RegieApp, ev, _| s.on_key_up(ev))
+        .child(header_bar(s))
+        .child(row().key("center").w_full().grow(1.0).min_h(0.0).child(monitor_column(s, cx)).child(sidebar(s)))
+        .child(tracks_bar(s, cx));
+
+    if let Some(menu) = s.open_menu {
+        root = root.child(menu_overlay(s, menu));
+    }
+    root
+}
+
+fn header_bar(s: &RegieApp) -> El {
+    let has_prev = s.scene_index > 0;
+    let has_next = s.scene_index + 1 < s.scenes.len();
+    let has_entries = !s.entries().is_empty();
+    let has_any = s.has_any_notes();
+
+    let mut prev = btn("prev-scene", "<", false, false, has_prev).w(32.0).px(0.0);
+    if has_prev {
+        let target = s.scene_index - 1;
+        prev = prev.on_press(move |s: &mut RegieApp| s.open_scene(target));
+    }
+    let mut next = btn("next-scene", ">", false, false, has_next).w(32.0).px(0.0);
+    if has_next {
+        let target = s.scene_index + 1;
+        next = next.on_press(move |s: &mut RegieApp| s.open_scene(target));
+    }
+
+    let scene_btn =
+        btn("scene-picker", format!("{}  ▾", s.scene_name()), s.open_menu == Some(OpenMenu::Scene), false, true).min_w(156.0).on_press(|s: &mut RegieApp| {
+            s.open_menu = if s.open_menu == Some(OpenMenu::Scene) { None } else { Some(OpenMenu::Scene) };
+        });
+
+    let reload_btn = btn("reload-scene", "↻", false, false, true).w(32.0).px(0.0).on_press(|s: &mut RegieApp| s.open_current_scene());
+
+    let quality_btn = btn("quality-picker", format!("{}  ▾", s.quality.label()), s.open_menu == Some(OpenMenu::Quality), false, true).min_w(136.0).on_press(
+        |s: &mut RegieApp| {
+            s.open_menu = if s.open_menu == Some(OpenMenu::Quality) { None } else { Some(OpenMenu::Quality) };
+        },
+    );
+
+    let mut copy_all = btn("copy-all", "Kopieer alles", false, false, has_any);
+    if has_any {
+        copy_all = copy_all.on_press(|s: &mut RegieApp, tx: &mut Tx| s.copy_feedback(true, tx));
+    }
+    let mut copy_one = btn("copy-ai", "Kopieer voor AI", false, true, has_entries);
+    if has_entries {
+        copy_one = copy_one.on_press(|s: &mut RegieApp, tx: &mut Tx| s.copy_feedback(false, tx));
+    }
+
+    row()
+        .key("header")
+        .w_full()
+        .h(52.0)
+        .px(16.0)
+        .gap(8.0)
+        .items_center()
+        .fill(BG_BAR)
+        .border_sides([0.0, 0.0, 1.0, 0.0], BORDER_SUBTLE)
+        .child(text("Regie").font(brand_style()).color(MINT))
+        .child(el().w(6.0))
+        .child(prev)
+        .child(scene_btn)
+        .child(next)
+        .child(reload_btn)
+        .child(el().w(6.0))
+        .child(text("Kwaliteit").font(dim_style()).color(TEXT_DIM))
+        .child(quality_btn)
+        .child(el().grow(1.0))
+        .child(text(s.status.clone()).key("status").font(dim_style()).color(TEXT_DIM))
+        .child(copy_all)
+        .child(copy_one)
+}
+
+fn monitor_column(s: &RegieApp, cx: &mut Cx<RegieApp>) -> El {
+    let mon_size = cx.layout_size("monitor").unwrap_or([900.0, 520.0]);
+    let has_proposal = !s.active_camera().is_empty();
+
+    let mut viewport = el()
+        .key("monitor")
+        .w_full()
+        .grow(1.0)
+        .fill(BG_MONITOR)
+        .cursor(if s.tab == SidebarTab::Camera { Cursor::Grab } else { Cursor::Crosshair })
+        .pointer_buttons([PointerButton::Secondary, PointerButton::Middle])
+        .on_drag(|s: &mut RegieApp, drag, tx| s.handle_monitor_drag(drag, tx))
+        .on_wheel(|s: &mut RegieApp, ev, tx| s.handle_monitor_wheel(ev, tx));
+
+    if s.view.is_some() {
+        viewport = viewport.child(el().key("monitor-surface").w_full().h_full().native_surface(&s.surface, SurfaceFit::Fit));
+    }
+
+    // GPU-composited hatched area box overlay: 0 CPU image rescaling!
+    if let Some(area) = s.active_area
+        && let Some((rx, ry, rw, rh)) = fit_16_9(mon_size[0], mon_size[1])
+    {
+        let shape = draw_hatch_box(rx + area[0] * rw, ry + area[1] * rh, area[2] * rw, area[3] * rh, GOLD);
+        viewport = viewport.child(canvas(shape).key("monitor-hatch").absolute(0.0, 0.0).w(mon_size[0]).h(mon_size[1]));
+    }
+
+    if has_proposal && let Some((rx, ry, _, _)) = fit_16_9(mon_size[0], mon_size[1]) {
+        viewport = viewport.child(
+            el().key("camera-badge")
+                .absolute(rx + 14.0, ry + 14.0)
+                .px(10.0)
+                .h(26.0)
+                .center()
+                .radius(5.0)
+                .fill(rgba(16, 16, 24, 0.85))
+                .border(1.0, rgba(196, 171, 255, 0.35))
+                .child(text("Cameravoorstel").font(dim_style()).color(PURPLE)),
+        );
+    }
+
+    if !s.loading_message.is_empty() {
+        viewport = viewport.child(
+            el().key("monitor-msg")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .px(40.0)
+                .child(text(s.loading_message.clone()).font(body_style()).color(TEXT_DIM).wrap()),
+        );
+    }
+
+    col().key("screen-col").grow(1.0).h_full().child(viewport).child(transport_bar(s))
+}
+
+fn transport_bar(s: &RegieApp) -> El {
+    let ready = s.is_ready();
+    let fps = s.plan.as_ref().map_or(30, |p| p.fps);
+    let total_frames = s.plan.as_ref().map_or(0, |p| p.frames);
+    let last = total_frames.saturating_sub(1);
+
+    let mut prev = btn("step-prev", "⏮", false, false, ready).w(34.0).px(0.0);
+    if ready {
+        prev = prev.on_press(|s: &mut RegieApp| s.seek(s.frame.saturating_sub(1), true));
+    }
+    let mut play = btn("play-toggle", if s.playing { "⏸" } else { "▶" }, false, true, ready).w(40.0).px(0.0);
+    if ready {
+        play = play.on_press(|s: &mut RegieApp, tx: &mut Tx| s.toggle_play(tx));
+    }
+    let mut next = btn("step-next", "⏭", false, false, ready).w(34.0).px(0.0);
+    if ready {
+        next = next.on_press(move |s: &mut RegieApp| s.seek((s.frame + 1).min(last), true));
+    }
+    let mut loop_btn = btn("loop-btn", "↻ Lus", s.looping, false, ready);
+    if ready {
+        loop_btn = loop_btn.on_press(|s: &mut RegieApp| s.looping = !s.looping);
+    }
+    let mut mute_btn = btn("mute-btn", if s.muted { "Stil" } else { "Geluid" }, s.muted, false, ready && s.audio_available);
+    if ready && s.audio_available {
+        mute_btn = mute_btn.on_press(|s: &mut RegieApp| s.toggle_mute());
+    }
+    let mut rate_btn = btn("rate-picker", format!("{}×  ▾", s.playback_rate()), s.open_menu == Some(OpenMenu::Rate), false, ready).min_w(68.0);
+    if ready {
+        rate_btn = rate_btn.on_press(|s: &mut RegieApp| {
+            s.open_menu = if s.open_menu == Some(OpenMenu::Rate) { None } else { Some(OpenMenu::Rate) };
+        });
+    }
+
+    row()
+        .key("transport")
+        .w_full()
+        .h(50.0)
+        .px(14.0)
+        .gap(9.0)
+        .items_center()
+        .fill(BG_BAR)
+        .border_sides([1.0, 0.0, 0.0, 0.0], BORDER_SUBTLE)
+        .child(prev)
+        .child(play)
+        .child(next)
+        .child(text(timecode(s.frame, fps)).key("clock").font(time_style()).color(MINT))
+        .child(text(format!("/  {}", timecode(total_frames, fps))).font(dim_style()).color(TEXT_DIM))
+        .child(el().grow(1.0))
+        .child(loop_btn)
+        .child(mute_btn)
+        .child(rate_btn)
+}
+
+fn sidebar(s: &RegieApp) -> El {
+    let ready = s.is_ready();
+    let fb_tab =
+        btn("tab-feedback", "Feedback", s.tab == SidebarTab::Feedback, false, true).grow(1.0).on_press(|s: &mut RegieApp| s.set_tab(SidebarTab::Feedback));
+    let mut cam_tab = btn("tab-camera", "Camera", s.tab == SidebarTab::Camera, false, ready).grow(1.0);
+    if ready {
+        cam_tab = cam_tab.on_press(|s: &mut RegieApp| s.set_tab(SidebarTab::Camera));
+    }
+
+    let body = match s.tab {
+        SidebarTab::Feedback => feedback_panel(s),
+        SidebarTab::Camera => camera_panel(s),
+    };
+
+    col()
+        .key("sidebar")
+        .w(340.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .fill(BG_BAR)
+        .border_sides([0.0, 0.0, 0.0, 1.0], BORDER_SUBTLE)
+        .child(row().w_full().gap(6.0).child(fb_tab).child(cam_tab))
+        .child(body)
+}
+
+fn feedback_panel(s: &RegieApp) -> El {
+    let ready = s.is_ready();
+    let mut mark_btn = btn("btn-marker", "Marker (M)", false, false, ready).grow(1.0);
+    if ready {
+        mark_btn = mark_btn.on_press(|s: &mut RegieApp, tx: &mut Tx| s.add_note(s.frame, s.frame, None, tx));
+    }
+    let mut range_btn = btn("btn-range", "Arceren", s.ranging_armed, false, ready).grow(1.0);
+    if ready {
+        range_btn = range_btn.on_press(|s: &mut RegieApp| s.ranging_armed = !s.ranging_armed);
+    }
+
+    let hint = if s.ranging_armed {
+        "Sleep van begin tot eind op de tijdlijn hieronder."
+    } else {
+        "Sleep in beeld om een gebied te arceren. Shift + sleep op de tijdlijn voor een tijdvak."
+    };
+
+    let mut header =
+        row().w_full().items_center().child(text(format!("Notities   {}", s.entries().len())).font(heading_style()).color(TEXT)).child(el().grow(1.0));
+    if !s.deleted.is_empty() {
+        header = header.child(btn("btn-undo", "Herstel", false, false, true).h(24.0).on_press(|s: &mut RegieApp| s.restore_deleted_note()));
+    }
+
+    let mut list = col().key("notes-list").w_full().grow(1.0).min_h(80.0).gap(4.0).scroll(ScrollSpec::default());
+    for note in s.entries() {
+        let selected = s.active_note_id.as_deref() == Some(note.id.as_str());
+        let accent = if !note.camera.is_empty() { PURPLE } else { GOLD };
+        let kind = if !note.camera.is_empty() {
+            "Camera"
+        } else if note.area.is_some() {
+            "Gebied"
+        } else if note.end > note.start {
+            "Tijdvak"
+        } else {
+            "Marker"
+        };
+        let preview = {
+            let trimmed = note.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if trimmed.is_empty() { note.at.clone() } else { trimmed }
+        };
+        let cloned = note.clone();
+        list = list.child(
+            col()
+                .key(format!("note-{}", note.id))
+                .w_full()
+                .px(8.0)
+                .py(7.0)
+                .gap(2.0)
+                .radius(5.0)
+                .fill(if selected { rgb(0x26, 0x3b, 0x40) } else { BG_INPUT })
+                .hover(rgb(0x2d, 0x34, 0x3d))
+                .border(1.0, if selected { BORDER_ACTIVE } else { BORDER_SUBTLE })
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RegieApp| s.select_note(&cloned))
+                .child(text(format!("{}  ·  {kind}", span(note))).font(dim_style()).color(accent))
+                .child(text(preview).font(body_style()).color(TEXT).max_lines(1).ellipsis("…")),
+        );
+    }
+
+    let active = s.active_note();
+    let edit_title = active.map_or_else(|| "Nieuwe notitie".to_string(), span);
+    let mut edit_head = row().w_full().items_center().child(text(edit_title).font(heading_style()).color(TEXT)).child(el().grow(1.0));
+    if active.is_some() {
+        edit_head = edit_head.child(btn("btn-delete", "Verwijder", false, false, true).h(26.0).on_press(|s: &mut RegieApp| s.delete_active_note()));
+    }
+
+    let placeholder = if active.is_some() { "Wat wil je hier veranderen?" } else { "Plaats een marker om te schrijven." };
+    let mut editor_box = text_input(&s.editor, body_style())
+        .key("note-editor")
+        .w_full()
+        .h(96.0)
+        .padding(8.0)
+        .radius(6.0)
+        .fill(BG_INPUT)
+        .border(1.0, if s.editor.focused { MINT } else { BORDER_SUBTLE })
+        .color(TEXT)
+        .placeholder(placeholder, TEXT_DIM);
+    if active.is_some() {
+        editor_box = editor_box.on_edit(|s: &mut RegieApp| &mut s.editor);
+    }
+
+    col()
+        .key("feedback-panel")
+        .w_full()
+        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(row().w_full().gap(6.0).child(mark_btn).child(range_btn))
+        .child(text(hint).font(dim_style()).color(TEXT_DIM).wrap())
+        .child(header)
+        .child(list)
+        .child(edit_head)
+        .child(editor_box)
+}
+
+fn camera_panel(s: &RegieApp) -> El {
+    let ready = s.is_ready();
+    let speed_str = format!("{} m/s", s.speed_mps()).replace('.', ",");
+    let speed_ratio = ((s.speed_exp + 2) as f32 / 6.0).clamp(0.0, 1.0);
+    let speed_slider = el()
+        .key("speed-slider")
+        .grow(1.0)
+        .h(20.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .on_drag(|s: &mut RegieApp, drag, _| {
+            let ratio = (drag.x / drag.w.max(1.0)).clamp(0.0, 1.0);
+            s.speed_exp = (ratio * 6.0).round() as i32 - 2;
+        })
+        .child(el().w_full().h(4.0).radius(2.0).fill(BORDER).child(el().w(speed_ratio * 150.0).h(4.0).radius(2.0).fill(MINT)));
+
+    let cam = s.camera.rounded();
+    let fov_label = if cam.fov == 0.0 { "Volg shot".into() } else { format!("{:.0}°", cam.fov) };
+
+    let mut orig_btn = btn("cam-orig", "Origineel (O)", s.show_original, false, ready).grow(1.0);
+    if ready {
+        orig_btn = orig_btn.on_press(|s: &mut RegieApp| s.toggle_original());
+    }
+    let mut reset_btn = btn("cam-reset", "Herstel (R)", false, false, ready).grow(1.0);
+    if ready {
+        reset_btn = reset_btn.on_press(|s: &mut RegieApp| s.reset_camera());
+    }
+    let mut cap_btn = btn("cam-capture", "Standpunt vastleggen (M)", false, false, ready).w_full();
+    if ready {
+        cap_btn = cap_btn.on_press(|s: &mut RegieApp, tx: &mut Tx| s.add_note(s.frame, s.frame, None, tx));
+    }
+
+    col()
+        .key("camera-panel")
+        .w_full()
+        .grow(1.0)
+        .gap(9.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(key_chip("W A S D"))
+                .child(text("Bewegen").font(dim_style()).color(TEXT_DIM))
+                .child(el().grow(1.0))
+                .child(key_chip("Q E"))
+                .child(text("Hoogte").font(dim_style()).color(TEXT_DIM)),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(key_chip("Shift"))
+                .child(text("Sneller").font(dim_style()).color(TEXT_DIM))
+                .child(el().grow(1.0))
+                .child(key_chip("Ctrl"))
+                .child(text("Precies").font(dim_style()).color(TEXT_DIM)),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(text("Snelheid").font(dim_style()).color(TEXT_DIM))
+                .child(speed_slider)
+                .child(text(speed_str).font(heading_style()).color(TEXT)),
+        )
+        .child(text("Sleep om te kijken. Middelste knop schuift. Scrol rijdt, Ctrl + scrol zoomt.").font(dim_style()).color(TEXT_DIM).wrap())
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(stepper(
+                    "right",
+                    "Rechts",
+                    format!("{:.3} m", cam.right),
+                    Adjustment { right: -0.05, ..Default::default() },
+                    Adjustment { right: 0.05, ..Default::default() },
+                ))
+                .child(stepper(
+                    "pan",
+                    "Draai rechts",
+                    format!("{:.1}°", cam.pan),
+                    Adjustment { pan: -1.0, ..Default::default() },
+                    Adjustment { pan: 1.0, ..Default::default() },
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(stepper(
+                    "forward",
+                    "Vooruit",
+                    format!("{:.3} m", cam.forward),
+                    Adjustment { forward: -0.05, ..Default::default() },
+                    Adjustment { forward: 0.05, ..Default::default() },
+                ))
+                .child(stepper(
+                    "tilt",
+                    "Kantel op",
+                    format!("{:.1}°", cam.tilt),
+                    Adjustment { tilt: -1.0, ..Default::default() },
+                    Adjustment { tilt: 1.0, ..Default::default() },
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(stepper(
+                    "up",
+                    "Omhoog",
+                    format!("{:.3} m", cam.up),
+                    Adjustment { up: -0.05, ..Default::default() },
+                    Adjustment { up: 0.05, ..Default::default() },
+                ))
+                .child(stepper(
+                    "roll",
+                    "Rol",
+                    format!("{:.1}°", cam.roll),
+                    Adjustment { roll: -1.0, ..Default::default() },
+                    Adjustment { roll: 1.0, ..Default::default() },
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(stepper("fov", "Beeldhoek", fov_label, Adjustment { fov: -2.0, ..Default::default() }, Adjustment { fov: 2.0, ..Default::default() }))
+                .child(btn("fov-auto", "Volg shot", cam.fov == 0.0, false, ready).grow(1.0).on_press(|s: &mut RegieApp| s.reset_fov())),
+        )
+        .child(row().w_full().gap(6.0).child(orig_btn).child(reset_btn))
+        .child(cap_btn)
+        .child(el().grow(1.0))
+}
+
+fn stepper(id: &'static str, title: &'static str, value: String, minus: Adjustment, plus: Adjustment) -> El {
+    col().grow(1.0).gap(3.0).child(text(title).font(dim_style()).color(TEXT_DIM)).child(
+        row()
+            .w_full()
+            .h(28.0)
+            .items_center()
+            .radius(6.0)
+            .fill(BG_CTRL)
+            .border(1.0, BORDER)
+            .child(
+                el().key(format!("{id}-minus"))
+                    .w(24.0)
+                    .h_full()
+                    .center()
+                    .hover(BG_CTRL_HOVER)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RegieApp| s.step_camera_field(minus))
+                    .child(text("-").font(heading_style()).color(TEXT)),
+            )
+            .child(el().grow(1.0).center().child(text(value).font(dim_style()).color(TEXT)))
+            .child(
+                el().key(format!("{id}-plus"))
+                    .w(24.0)
+                    .h_full()
+                    .center()
+                    .hover(BG_CTRL_HOVER)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RegieApp| s.step_camera_field(plus))
+                    .child(text("+").font(heading_style()).color(TEXT)),
+            ),
+    )
+}
+
+fn tracks_bar(s: &RegieApp, cx: &mut Cx<RegieApp>) -> El {
+    let ready = s.is_ready();
+    let fps = s.plan.as_ref().map_or(30, |p| p.fps);
+    let beat_label = match (s.plan.as_ref(), s.current_beat_index()) {
+        (Some(plan), Some(i)) => format!("{}  {}  ▾", timecode(plan.beats[i].start, fps), plan.beats[i].id),
+        _ => "Fragmenten  ▾".into(),
+    };
+    let mut beat_btn = btn("beat-picker", beat_label, s.open_menu == Some(OpenMenu::Beat), false, ready).w(210.0);
+    if ready {
+        beat_btn = beat_btn.on_press(|s: &mut RegieApp| {
+            s.open_menu = if s.open_menu == Some(OpenMenu::Beat) { None } else { Some(OpenMenu::Beat) };
+        });
+    }
+
+    let mut cont_btn = btn("continuous-btn", "Doorspelen", s.continuous, false, ready);
+    if ready {
+        cont_btn = cont_btn.on_press(|s: &mut RegieApp| s.continuous = !s.continuous);
+    }
+    let cut_count = s.plan.as_ref().map_or(0, |p| p.cuts.len());
+    let cut_label = match s.current_cut_index() {
+        Some(i) => format!("Cut {}/{cut_count}", i + 1),
+        None => format!("Cuts {cut_count}"),
+    };
+    let mut prev_cut = btn("prev-cut", "⟨ Cut", false, false, ready && cut_count > 1);
+    if ready && cut_count > 1 {
+        prev_cut = prev_cut.on_press(|s: &mut RegieApp| s.prev_cut());
+    }
+    let mut next_cut = btn("next-cut", "Cut ⟩", false, false, ready && cut_count > 1);
+    if ready && cut_count > 1 {
+        next_cut = next_cut.on_press(|s: &mut RegieApp| s.next_cut());
+    }
+    let mut zoom_out = btn("zoom-out", "−", false, false, ready).w(30.0).px(0.0);
+    if ready {
+        zoom_out = zoom_out.on_press(|s: &mut RegieApp| s.zoom_timeline(2.0, None));
+    }
+    let mut zoom_in = btn("zoom-in", "+", false, false, ready).w(30.0).px(0.0);
+    if ready {
+        zoom_in = zoom_in.on_press(|s: &mut RegieApp| s.zoom_timeline(0.5, None));
+    }
+    let mut fit_btn = btn("zoom-fit", "Overzicht", false, false, ready);
+    if ready {
+        fit_btn = fit_btn.on_press(|s: &mut RegieApp| {
+            if let Some(plan) = &s.plan {
+                s.zoom_timeline(plan.frames as f32, None);
+            }
+        });
+    }
+
+    let tl_size = cx.layout_size("timeline").unwrap_or([1240.0, 144.0]);
+    let tl_shape = draw_timeline(s, tl_size[0], tl_size[1]);
+    let mut timeline = el()
+        .key("timeline")
+        .w_full()
+        .h(144.0)
+        .cursor(if s.ranging_armed { Cursor::Crosshair } else { Cursor::Pointer })
+        .on_drag(|s: &mut RegieApp, drag, tx| s.handle_timeline_drag(drag, tx))
+        .on_wheel(move |s: &mut RegieApp, ev, _| s.handle_timeline_wheel(ev, tl_size[0]))
+        .child(canvas(tl_shape).w_full().h_full());
+
+    // Crisp time labels along the ruler.
+    if let Some(plan) = &s.plan {
+        let fps_f = plan.fps.max(1) as f32;
+        let step_secs = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 3600]
+            .into_iter()
+            .find(|&sec| s.timeline_x(sec as f32 * fps_f, tl_size[0]) - s.timeline_x(0.0, tl_size[0]) >= 74.0)
+            .unwrap_or(3600);
+        let start_sec = ((s.timeline_left / fps_f).floor() as i32).max(0);
+        let first_tick = (start_sec / step_secs) * step_secs;
+        let end_sec = ((s.timeline_left + s.timeline_length) / fps_f).ceil() as i32;
+        let mut sec = first_tick;
+        while sec <= end_sec {
+            let x = s.timeline_x(sec as f32 * fps_f, tl_size[0]);
+            if x >= 10.0 && x < tl_size[0] - 44.0 {
+                timeline =
+                    timeline.child(text(format!("{:02}:{:02}", sec / 60, sec % 60)).absolute(x, 2.0).font(TextStyle::new(10.0, 400.0).mono()).color(TEXT_DIM));
+            }
+            sec += step_secs;
+        }
+        for beat in &plan.beats {
+            let x0 = s.timeline_x(beat.start as f32, tl_size[0]).max(12.0);
+            let x1 = s.timeline_x(beat.end as f32, tl_size[0]).min(tl_size[0] - 12.0);
+            let bw = x1 - x0 - 2.0;
+            if bw > 48.0 {
+                timeline = timeline.child(
+                    el().absolute(x0 + 5.0, 72.0)
+                        .w((bw - 10.0).max(1.0))
+                        .clip_x()
+                        .child(text(beat.id.replace('_', " ")).font(TextStyle::new(11.0, 500.0)).color(rgb(0xdc, 0xf0, 0xee)).max_lines(1).ellipsis("…")),
+                );
+            }
+        }
+        for (i, cut) in plan.cuts.iter().enumerate() {
+            let next_frame = plan.cuts.get(i + 1).map_or(plan.frames, |c| c.frame);
+            let x0 = s.timeline_x(cut.frame as f32, tl_size[0]).max(12.0);
+            let x1 = s.timeline_x(next_frame as f32, tl_size[0]).min(tl_size[0] - 12.0);
+            let cw = x1 - x0 - 2.0;
+            if cw > 30.0 {
+                let tag = if cw > 82.0 && cut.fov > 0.0 {
+                    if cut.directed { format!("C{} · {:.0}°", i + 1, cut.fov) } else { format!("C{} FP · {:.0}°", i + 1, cut.fov) }
+                } else if cut.directed {
+                    format!("C{}", i + 1)
+                } else {
+                    format!("C{} FP", i + 1)
+                };
+                timeline = timeline.child(
+                    el().absolute(x0 + 5.0, 102.0).w((cw - 8.0).max(1.0)).clip_x().child(
+                        text(tag)
+                            .font(TextStyle::new(10.0, 600.0).mono())
+                            .color(if cut.directed { rgb(0xff, 0xd8, 0xb8) } else { rgb(0xbe, 0xdd, 0xf2) })
+                            .max_lines(1)
+                            .ellipsis("…"),
+                    ),
+                );
+            }
+        }
+    }
+
+    col()
+        .key("tracks")
+        .w_full()
+        .px(14.0)
+        .py(6.0)
+        .gap(4.0)
+        .fill(BG_TRACKS)
+        .border_sides([1.0, 0.0, 0.0, 0.0], BORDER)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(9.0)
+                .child(beat_btn)
+                .child(el().max_w(300.0).child(text(s.current_line_text()).font(heading_style()).color(TEXT).max_lines(1).ellipsis("…")))
+                .child(el().grow(1.0))
+                .child(prev_cut)
+                .child(text(cut_label).font(dim_style()).color(rgb(0xf4, 0x9d, 0x6e)))
+                .child(next_cut)
+                .child(text(format!("Beeld {}  ·  {fps} fps", s.frame)).font(dim_style()).color(TEXT_DIM))
+                .child(cont_btn)
+                .child(zoom_out)
+                .child(zoom_in)
+                .child(fit_btn),
+        )
+        .child(timeline)
+}
+
+fn draw_timeline(s: &RegieApp, w: f32, _h: f32) -> Shape {
+    let mut shape = Shape::new();
+    let Some(plan) = &s.plan else { return shape };
+    let fps = plan.fps.max(1) as f32;
+    let usable = (w - 24.0).max(1.0);
+
+    // Marker lane background.
+    shape = shape.rect([12.0, 31.0, usable, 31.0], rgb(0x20, 0x25, 0x2d));
+
+    // Time ruler ticks.
+    let step_secs = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 3600]
+        .into_iter()
+        .find(|&sec| s.timeline_x(sec as f32 * fps, w) - s.timeline_x(0.0, w) >= 74.0)
+        .unwrap_or(3600);
+    let start_sec = ((s.timeline_left / fps).floor() as i32).max(0);
+    let first_tick = (start_sec / step_secs) * step_secs;
+    let end_sec = ((s.timeline_left + s.timeline_length) / fps).ceil() as i32;
+    let mut sec = first_tick;
+    while sec <= end_sec {
+        let x = s.timeline_x(sec as f32 * fps, w);
+        if x >= 12.0 && x <= w - 12.0 {
+            shape = shape.line([x, 22.0], [x, 62.0], 1.0, LineCap::Butt, rgb(0x46, 0x4e, 0x59));
+        }
+        for part in 1..5 {
+            let tx = s.timeline_x((sec as f32 + step_secs as f32 * part as f32 / 5.0) * fps, w);
+            if tx >= 12.0 && tx <= w - 12.0 {
+                shape = shape.line([tx, 26.0], [tx, 30.0], 1.0, LineCap::Butt, rgb(0x46, 0x4e, 0x59));
+            }
+        }
+        sec += step_secs;
+    }
+
+    // Beat blocks.
+    for beat in &plan.beats {
+        let x0 = s.timeline_x(beat.start as f32, w);
+        let x1 = s.timeline_x(beat.end as f32, w);
+        if x1 < 12.0 || x0 > w - 12.0 || x0 == x1 {
+            continue;
+        }
+        let color = match beat.kind.as_str() {
+            "Line" => rgb(0x30, 0x4d, 0x61),
+            "Choice" => rgb(0x56, 0x42, 0x69),
+            _ => rgb(0x29, 0x49, 0x45),
+        };
+        let cx0 = x0.max(12.0);
+        let cx1 = x1.min(w - 12.0);
+        let bw = (cx1 - cx0 - 1.6).max(1.0);
+        shape = shape.rounded_rect([cx0, 66.0, bw, 29.0], 3.0, color);
+    }
+
+    // Note ranges and markers.
+    for note in s.entries() {
+        let x0 = s.timeline_x(note.start as f32, w);
+        let x1 = s.timeline_x(note.end as f32, w);
+        let color = if !note.camera.is_empty() { PURPLE } else { GOLD };
+        if x1 > x0 {
+            let cx0 = x0.max(12.0);
+            let cx1 = x1.min(w - 12.0);
+            if cx1 > cx0 {
+                shape = append_hatch_box(shape, cx0, 34.0, (cx1 - cx0).max(2.0), 24.0, color);
+            }
+        }
+        if x0 >= 10.0 && x0 <= w - 10.0 {
+            let active = s.active_note_id.as_deref() == Some(note.id.as_str());
+            let poly = vec![[x0 - 6.0, 33.0], [x0 + 6.0, 33.0], [x0 + 6.0, 46.0], [x0, 52.0], [x0 - 6.0, 46.0]];
+            shape = shape.fill(poly.clone(), color);
+            if active {
+                let mut ring = poly;
+                ring.push([x0 - 6.0, 33.0]);
+                shape = shape.stroke(ring, 1.5, Color::WHITE);
+            }
+        }
+    }
+
+    // Active drag range preview.
+    if let Some(drag) = s.timeline_drag
+        && drag.ranging
+    {
+        let a = s.timeline_x(drag.first_frame as f32, w);
+        let b = s.timeline_x(s.frame as f32, w);
+        let (x0, x1) = if a <= b { (a, b) } else { (b, a) };
+        shape = append_hatch_box(shape, x0.max(12.0), 33.0, (x1.min(w - 12.0) - x0.max(12.0)).max(2.0), 26.0, GOLD);
+    }
+
+    // Camera cut track (directed shots in warm amber-coral, first-person segments in slate-blue).
+    for (i, cut) in plan.cuts.iter().enumerate() {
+        let next_frame = plan.cuts.get(i + 1).map_or(plan.frames, |c| c.frame);
+        let x0 = s.timeline_x(cut.frame as f32, w);
+        let x1 = s.timeline_x(next_frame as f32, w);
+        if x1 < 12.0 || x0 > w - 12.0 || x0 >= x1 {
+            continue;
+        }
+        let cx0 = x0.max(12.0);
+        let cx1 = x1.min(w - 12.0);
+        let bw = (cx1 - cx0 - 1.6).max(1.0);
+        let color = if cut.directed { if i % 2 == 0 { rgb(0x5c, 0x3b, 0x2e) } else { rgb(0x4b, 0x33, 0x2d) } } else { rgb(0x27, 0x3a, 0x4b) };
+        shape = shape.rounded_rect([cx0, 99.0, bw, 22.0], 3.0, color);
+        if i > 0 && x0 >= 12.0 && x0 <= w - 12.0 {
+            // Crisp vertical cut line spanning the camera & beat lanes.
+            shape = shape.line([x0, 64.0], [x0, 122.0], 1.6, LineCap::Butt, rgb(0xf4, 0x9d, 0x6e));
+        }
+    }
+
+    // Playhead.
+    let px = s.timeline_x(s.frame as f32, w).clamp(12.0, w - 12.0);
+    shape = shape.line([px, 25.0], [px, 124.0], 2.0, LineCap::Butt, MINT).fill(vec![[px - 5.0, 20.0], [px + 5.0, 20.0], [px, 27.0]], MINT);
+
+    // Zoom scrollbar.
+    let total = plan.frames.max(1) as f32;
+    let scale = usable / total;
+    shape = shape.rounded_rect([12.0, 131.0, usable, 4.0], 2.0, rgb(0x30, 0x36, 0x41)).rounded_rect(
+        [12.0 + s.timeline_left * scale, 131.0, (s.timeline_length * scale).max(16.0), 4.0],
+        2.0,
+        rgb(0x77, 0x82, 0x90),
+    );
+
+    shape
+}
+
+fn draw_hatch_box(x: f32, y: f32, w: f32, h: f32, color: Color) -> Shape {
+    append_hatch_box(Shape::new(), x, y, w, h, color)
+}
+
+fn append_hatch_box(mut shape: Shape, x: f32, y: f32, w: f32, h: f32, color: Color) -> Shape {
+    if w <= 1.0 || h <= 1.0 {
+        return shape;
+    }
+    let fill = Color { a: 0.18, ..color };
+    let stripe = Color { a: 0.65, ..color };
+    shape = shape.rect([x, y, w, h], fill);
+    let step = 12.0_f32;
+    let mut d = step * 0.5;
+    while d < w + h {
+        let x0 = x + (d - h).max(0.0);
+        let y0 = y + d.min(h);
+        let x1 = x + d.min(w);
+        let y1 = y + (d - w).max(0.0);
+        shape = shape.line([x0, y0], [x1, y1], 1.2, LineCap::Butt, stripe);
+        d += step;
+    }
+    shape.stroke(vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]], 2.0, color)
+}
+
+fn menu_overlay(s: &RegieApp, menu: OpenMenu) -> El {
+    let (left, top, width, items): (f32, f32, f32, Vec<El>) = match menu {
+        OpenMenu::Scene => (
+            124.0,
+            48.0,
+            210.0,
+            s.scenes
+                .iter()
+                .enumerate()
+                .map(|(i, sc)| {
+                    menu_item(format!("pick-scene-{i}"), sc.name.clone(), i == s.scene_index).on_press(move |s: &mut RegieApp| {
+                        s.open_menu = None;
+                        s.open_scene(i);
+                    })
+                })
+                .collect(),
+        ),
+        OpenMenu::Quality => (
+            420.0,
+            48.0,
+            176.0,
+            Preview::ALL
+                .into_iter()
+                .map(|q| menu_item(format!("pick-q-{q:?}"), q.label().to_string(), q == s.quality).on_press(move |s: &mut RegieApp| s.set_quality(q)))
+                .collect(),
+        ),
+        OpenMenu::Rate => (
+            860.0,
+            510.0,
+            96.0,
+            PLAYBACK_RATES
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    menu_item(format!("pick-rate-{i}"), format!("{r}×"), i == s.rate_index).on_press(move |s: &mut RegieApp, tx: &mut Tx| s.set_rate(i, tx))
+                })
+                .collect(),
+        ),
+        OpenMenu::Beat => {
+            let fps = s.plan.as_ref().map_or(30, |p| p.fps);
+            let list =
+                s.plan
+                    .as_ref()
+                    .map(|p| {
+                        p.beats
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| {
+                                let start = b.start;
+                                menu_item(format!("pick-beat-{i}"), format!("{}   {}", timecode(b.start, fps), b.id), s.current_beat_index() == Some(i))
+                                    .on_press(move |s: &mut RegieApp| {
+                                        s.open_menu = None;
+                                        s.seek(start, true);
+                                    })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            (14.0, 420.0, 260.0, list)
+        }
+    };
+
+    let mut popup = col()
+        .key("popup-menu")
+        .absolute(left, top)
+        .w(width)
+        .max_h(280.0)
+        .padding(4.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(BG_BAR)
+        .border(1.0, BORDER)
+        .scroll(ScrollSpec::default());
+    for item in items {
+        popup = popup.child(item);
+    }
+
+    el().key("menu-backdrop").absolute(0.0, 0.0).w_full().h_full().on_press(|s: &mut RegieApp| s.open_menu = None).child(popup)
+}
+
+fn menu_item(key: String, label: String, selected: bool) -> El {
+    el().key(key)
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .items_center()
+        .radius(5.0)
+        .fill(if selected { BG_ACTIVE } else { Color::TRANSPARENT })
+        .hover(BG_CTRL_HOVER)
+        .cursor(Cursor::Pointer)
+        .child(text(label).font(body_style()).color(if selected { MINT_TEXT } else { TEXT }).max_lines(1).ellipsis("…"))
+}
