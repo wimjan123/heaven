@@ -316,10 +316,10 @@ pub struct Stage {
     between: Vec<Between>,
     /// The cues and lines that show the hands of a player who looks for himself.
     shows_hands: BTreeSet<String>,
-    /// Root checkout path, atlas, cast signature, and initial sole heights for lazy loading of secondary places.
+    /// Root checkout path, atlas, cast signature (`None` once re-equipped after grip reload), and initial sole heights.
     root: PathBuf,
     atlas: Atlas,
-    cast_sig: u64,
+    cast_sig: Option<u64>,
     initial_soles: Vec<f32>,
 }
 
@@ -712,7 +712,7 @@ impl Stage {
                 {
                     let trod = {
                         let _s = heaven_asset::trace::span("stage", "stage.prints_new");
-                        Prints::open_shared_cached(&gives, &plan, &shared_ground, lies, cast_sig, build_people)?
+                        Prints::open_shared_cached(&gives, &plan, &shared_ground, lies, Some(cast_sig), build_people)?
                     };
                     let snow_one = {
                         let _s = heaven_asset::trace::span("stage", "stage.snow_new");
@@ -728,7 +728,7 @@ impl Stage {
                         own_soft.iter().map(|(thing, mesh)| Ok(Brought { thing: *thing, piece: ground.bring(&store, mesh)? })).collect::<Result<Vec<_>>>()?;
                     let trod = {
                         let _s = heaven_asset::trace::span("stage", "stage.prints_new");
-                        Prints::open_cached(&gives, &plan, &mut ground, &brought, lies, cast_sig, build_people)?
+                        Prints::open_cached(&gives, &plan, &mut ground, &brought, lies, Some(cast_sig), build_people)?
                     };
                     let snow_one = {
                         let _s = heaven_asset::trace::span("stage", "stage.snow_new");
@@ -814,7 +814,7 @@ impl Stage {
             shows_hands,
             root: root.to_path_buf(),
             atlas,
-            cast_sig,
+            cast_sig: Some(cast_sig),
             initial_soles,
         })
     }
@@ -1850,6 +1850,10 @@ impl Stage {
                 let data = library.root().join("BuildData");
                 let took = self.plan.equip(&Cast::new(library.store.clone(), &data), &data);
                 self.fails = took.as_ref().err().map(|why| format!("{why:#}"));
+                if took.is_ok() {
+                    // Disable derived-cache reuse/writes for any secondary places loaded after a live grip change.
+                    self.cast_sig = None;
+                }
                 if !live::is_on() {
                     took?;
                 }

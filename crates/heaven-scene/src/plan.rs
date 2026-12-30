@@ -944,23 +944,24 @@ mod tests {
         write_plan(0.0);
         let p1 = Plan::open(&folder.join("plan.json"), |_| Ok(Arc::clone(&empty_clip))).unwrap();
         assert_eq!(p1.external_body_clips(), ["/Game/Motion/Wave"]);
+        let sig1 = p1.motion_sig();
+        drop(p1);
 
         // Same key with a changed origin must produce a different motion_sig.
         write_plan(100.0);
         let p2 = Plan::open(&folder.join("plan.json"), |_| Ok(Arc::clone(&empty_clip))).unwrap();
-        assert_ne!(p1.motion_sig(), p2.motion_sig());
+        let sig2 = p2.motion_sig();
+        assert_ne!(sig1, sig2);
+        drop(p2);
 
         // Modifying a local motion binary beside the plan must also change motion_sig.
-        let mut altered = body_rows;
-        altered.push(1.0);
-        std::fs::write(folder.join("Body.bin"), altered.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>()).unwrap();
-        // Wait until reopening succeeds with matching length (same size rewrite with modified mtime).
         let body_rows_2: Vec<f32> = (0..2).flat_map(|_| [1.0f32; 14]).collect();
         std::fs::write(folder.join("Body.bin"), body_rows_2.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>()).unwrap();
         let future = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
         std::fs::File::options().write(true).open(folder.join("Body.bin")).unwrap().set_modified(future).unwrap();
         let p3 = Plan::open(&folder.join("plan.json"), |_| Ok(Arc::clone(&empty_clip))).unwrap();
-        assert_ne!(p2.motion_sig(), p3.motion_sig());
+        assert_ne!(sig2, p3.motion_sig());
+        drop(p3);
 
         let _ = std::fs::remove_dir_all(&folder);
     }

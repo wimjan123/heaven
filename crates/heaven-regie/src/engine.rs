@@ -153,6 +153,81 @@ struct PendingAudio {
     duration: f64,
 }
 
+#[derive(Default)]
+struct AudioMailbox {
+    job: Option<(u64, PendingAudio)>,
+    quit: bool,
+}
+
+/// Single reusable background audio mixer (latest-wins, bounded to at most one active mix).
+struct AudioMixer {
+    mailbox: Arc<(Mutex<AudioMailbox>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AudioMixer {
+    fn spawn(shared: Arc<SharedWorker>) -> std::io::Result<Self> {
+        let mailbox = Arc::new((Mutex::new(AudioMailbox::default()), Condvar::new()));
+        let worker_box = Arc::clone(&mailbox);
+        let handle = thread::Builder::new().name("heaven-regie-audio".into()).spawn(move || {
+            loop {
+                let job = {
+                    let (lock, wake) = &*worker_box;
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    while !guard.quit && guard.job.is_none() {
+                        guard = match wake.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.quit {
+                        return;
+                    }
+                    guard.job.take()
+                };
+                if let Some((generation, job)) = job {
+                    let _s = trace::span_detail("audio", "audio.mix_film", || job.scene.clone());
+                    if shared.active_audio_gen.load(Ordering::Acquire) != generation {
+                        continue;
+                    }
+                    let samples = Arc::new(sound::mix_film(&job.score, 0.0..job.duration));
+                    shared.cache_audio(generation, job.scene, job.plan_key, job.plan_seen, &job.plan_path, Arc::clone(&samples));
+                    if shared.active_audio_gen.load(Ordering::Acquire) == generation {
+                        trace::instant("audio", "audio.event_ready", "");
+                        shared.push_event(RenderEvent::AudioReady { generation, audio: Some(samples), audio_error: None });
+                    }
+                }
+            }
+        })?;
+        Ok(Self { mailbox, handle: Some(handle) })
+    }
+
+    fn submit(&self, generation: u64, job: PendingAudio) {
+        let (lock, wake) = &*self.mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            guard.job = Some((generation, job));
+            wake.notify_one();
+        }
+    }
+}
+
+impl Drop for AudioMixer {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            guard.quit = true;
+            guard.job = None;
+            wake.notify_one();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 struct SharedWorker {
     mailbox: Mutex<Mailbox>,
     wake_worker: Condvar,
@@ -288,6 +363,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
     let mut last: Option<Drawn> = None;
     let mut summary: Option<PlanSummary> = None;
     let mut cached_summaries: std::collections::HashMap<String, (Seen, PlanSummary)> = std::collections::HashMap::new();
+    let mut audio_mixer: Option<AudioMixer> = None;
     let surface_seq = AtomicU64::new(1);
 
     loop {
@@ -413,24 +489,21 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                     trace::instant("worker", "worker.event_ready", "");
                     shared.push_event(RenderEvent::Ready { generation, plan, audio, audio_error, audio_pending });
                     if let Some(job) = pending_audio {
-                        let shared_audio = Arc::clone(&shared);
-                        if let Err(why) = thread::Builder::new().name("heaven-regie-audio".into()).spawn(move || {
-                            let _s = trace::span_detail("audio", "audio.mix_film", || job.scene.clone());
-                            if shared_audio.active_audio_gen.load(Ordering::Acquire) != generation {
-                                return;
+                        if audio_mixer.is_none() {
+                            match AudioMixer::spawn(Arc::clone(&shared)) {
+                                Ok(mixer) => audio_mixer = Some(mixer),
+                                Err(why) => {
+                                    shared.push_event(RenderEvent::AudioReady {
+                                        generation,
+                                        audio: None,
+                                        audio_error: Some(format!("Geluidsthread kon niet starten: {why}")),
+                                    });
+                                    continue;
+                                }
                             }
-                            let samples = Arc::new(sound::mix_film(&job.score, 0.0..job.duration));
-                            shared_audio.cache_audio(generation, job.scene, job.plan_key, job.plan_seen, &job.plan_path, Arc::clone(&samples));
-                            if shared_audio.active_audio_gen.load(Ordering::Acquire) == generation {
-                                trace::instant("audio", "audio.event_ready", "");
-                                shared_audio.push_event(RenderEvent::AudioReady { generation, audio: Some(samples), audio_error: None });
-                            }
-                        }) {
-                            shared.push_event(RenderEvent::AudioReady {
-                                generation,
-                                audio: None,
-                                audio_error: Some(format!("Geluidsthread kon niet starten: {why}")),
-                            });
+                        }
+                        if let Some(mixer) = audio_mixer.as_ref() {
+                            mixer.submit(generation, job);
                         }
                     }
                 }

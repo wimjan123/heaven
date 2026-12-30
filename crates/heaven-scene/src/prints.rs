@@ -541,10 +541,10 @@ impl Prints {
         ground: &mut Ground,
         brought: &[Brought],
         lies: Option<&Stands>,
-        cast_sig: u64,
+        cast_sig: Option<u64>,
         build_people: impl FnOnce() -> Vec<Option<(Built, f32)>>,
     ) -> Result<Self> {
-        Self::build_lazy(gives, plan, GroundArg::Mut(ground), brought, lies, Some(cast_sig), build_people)
+        Self::build_lazy(gives, plan, GroundArg::Mut(ground), brought, lies, cast_sig, build_people)
     }
 
     /// Same as [`Self::open_cached`] when no scene-brought soft props mutate `ground`.
@@ -553,10 +553,10 @@ impl Prints {
         plan: &Plan,
         ground: &Ground,
         lies: Option<&Stands>,
-        cast_sig: u64,
+        cast_sig: Option<u64>,
         build_people: impl FnOnce() -> Vec<Option<(Built, f32)>>,
     ) -> Result<Self> {
-        Self::build_lazy(gives, plan, GroundArg::Ref(ground), &[], lies, Some(cast_sig), build_people)
+        Self::build_lazy(gives, plan, GroundArg::Ref(ground), &[], lies, cast_sig, build_people)
     }
 
     fn build_lazy(
