@@ -87,7 +87,7 @@ const DRIFTS: f32 = 0.3;
 /// Somebody of whom a foot stands is on the ground, however little is missing. That goes for a while and not for one picture, because the
 /// points of a sole tremble and the hips do not: she would bob with every one of them.
 fn level(rows: &mut [(f64, Watched, Touch)], fps: f32) {
-    let wide = DRIFTS * fps;
+    let wide = (DRIFTS * fps).max(1e-3);
     let reach = (wide * 2.5).ceil() as usize;
     let low: Vec<Option<f32>> = rows.iter().map(|it| it.1.off.filter(|_| it.2 != Touch::NONE)).collect();
     for (index, (_, body, touch)) in rows.iter_mut().enumerate() {

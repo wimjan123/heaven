@@ -268,7 +268,8 @@ impl Shell {
             let share = ((at - from).dot(to - from) / from.distance_squared(to)).clamp(0.2, 1.0);
             let off = at - from.lerp(to, share);
             // On the side of it where that arm was on whoever performs, also when hers is just past the middle.
-            let leans = along(from, to, left[LEFT] - left[RIGHT]).map_or(Vec3::ZERO, |it| it * ways[side]);
+            // Before her knee it goes beside it, and only beyond it ahead of it, or something that lies on a thigh would glide off.
+            let leans = along(from, to, left[LEFT] - left[RIGHT]).map_or(Vec3::ZERO, |it| it * if share < 1.0 { ways[side].with_x(0.0) } else { ways[side] });
             let way = (off.normalize_or(Vec3::NEG_Y) * (1.1 - leans.length()).max(0.1) + leans).normalize_or(Vec3::NEG_Y);
             let (wide, goes) = (self.thighs[side] + thick, way.dot(off));
             let room = wide * wide - off.length_squared();
@@ -374,7 +375,7 @@ impl Shell {
             let elbow = shoulder + Quat::from_axis_angle(line, turn) * (elbow - shoulder);
             let points = [(shoulder.lerp(elbow, 0.75), ELBOW), (elbow, ELBOW), (elbow.lerp(wrist, 0.35), ARM), (elbow.lerp(wrist, 0.7), ARM)];
             let inside: f32 = points.into_iter().map(|(at, thick)| (deep(at, thick) / 0.01).powi(2)).sum();
-            inside + (turn / 0.7).powi(2)
+            inside + (turn / LEAVES).powi(2)
         })
     }
 
@@ -456,7 +457,7 @@ impl Shell {
             return out;
         }
         let [shoulder, _, wrist] = human.arm[side].joints(posed);
-        let far = shoulder.distance(wrist);
+        let from = human.turned(posed, human.chest()).conjugate() * (wrist - shoulder);
         for _ in 0..4 {
             let (mut pose, mut posed) = (pose.clone(), posed.clone());
             Aside { elbow: 0.0, ..out }.apply(human, &mut pose, &mut posed, side);
@@ -466,11 +467,11 @@ impl Shell {
             let weights = costs.map(|it| (least - it).exp());
             out.elbow = weights.iter().enumerate().map(|(index, it)| turns(index) * it).sum::<f32>() / weights.iter().sum::<f32>();
             Aside { elbow: out.elbow, ..Aside::default() }.apply(human, &mut pose, &mut posed, side);
-            let push = self.swings(human, &posed, side, rests, far, self.push(human, &posed, side, rests));
+            let push = self.swings(human, &posed, side, rests, from.length(), self.push(human, &posed, side, rests));
             if push == Vec3::ZERO {
                 break;
             }
-            out.wrist += push;
+            out.wrist = reached(human, side, from, out.wrist + push);
         }
         out
     }
@@ -500,6 +501,18 @@ pub(crate) fn turn_finger(human: &Human, pose: &mut Pose, posed: &mut Posed, sid
         pose.place(&human.skeleton, posed);
     }
 }
+
+/// How much of its length an arm stretches at most to get out of her.
+const STRETCHES: f32 = 0.96;
+
+/// A wrist that is so far `from` its shoulder goes no further `aside` than her arm is long. One that is asked for more only gets straight, and
+/// nothing takes it around her any more.
+pub(crate) fn reached(human: &Human, side: usize, from: Vec3, aside: Vec3) -> Vec3 {
+    (from + aside).clamp_length_max((human.arm[side].length(&human.still) * STRETCHES).max(from.length())) - from
+}
+
+/// By how many radians an elbow turns as easily as it goes a centimetre into her. One that leans on a knee stays on it, and does not swing off.
+const LEAVES: f32 = 0.2;
 
 /// So many ways in which an elbow can turn, and by how many radians each is.
 pub(crate) const TURNS: usize = 33;
@@ -682,6 +695,29 @@ pub(crate) mod tests {
         assert!(goes(-from.normalize() * 0.08).dot(-from.normalize()) > 0.079);
         let aside = from.cross(AHEAD).normalize() * 0.08;
         assert!(((from + goes(aside)).length() - far).abs() < 0.004 && goes(aside).dot(aside) > 0.0063, "{}", goes(aside));
+    }
+
+    #[test]
+    fn an_elbow_that_leans_on_a_thigh_stays_on_it_and_no_wrist_goes_further_than_her_arm() {
+        let human = mannequin::human();
+        let shell = dressed(&human);
+        let mut pose = human.skeleton.rest();
+        for (bone, by) in [(human.leg[LEFT].root, -1.8), (human.leg[LEFT].middle, 0.2)] {
+            let posed = human.place(&pose);
+            human.stand(&mut pose, &posed, bone, Quat::from_rotation_x(by) * human.still.bone(bone).turn);
+        }
+        let mut posed = human.place(&pose);
+        // His hand is before his chest, and his elbow a little lower than the top of her thicker thigh.
+        let ([hip, knee, _], limb) = (human.leg[LEFT].joints(&posed), human.arm[LEFT]);
+        let turn = posed.bone(limb.end).turn;
+        limb.reach(&human.skeleton, &mut pose, &mut posed, hip.lerp(knee, 0.7) + Vec3::Z * 0.25, turn);
+        let costs = shell.costs(&human, &posed, LEFT);
+        let best = (0..TURNS).min_by(|a, b| costs[*a].total_cmp(&costs[*b])).unwrap();
+        assert!(turns(best).abs() < 0.6, "it swings off by {}", turns(best));
+        let from = Vec3::new(0.1, -0.2, -0.3);
+        let long = limb.length(&human.still);
+        assert!((from + reached(&human, LEFT, from, AHEAD)).length() < long * 0.961);
+        assert_eq!(reached(&human, LEFT, from, Vec3::ZERO), Vec3::ZERO);
     }
 
     #[test]

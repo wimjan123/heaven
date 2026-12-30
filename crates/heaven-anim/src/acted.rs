@@ -7,7 +7,7 @@ use glam::{Quat, Vec3};
 
 use crate::{
     Human, LEFT, Pose, Posed, RIGHT, Shell, Take, Touch, Watched, repair,
-    shell::{Aside, Rests, TURNS, on_chest, turn_finger, turns},
+    shell::{self, Aside, Rests, TURNS, on_chest, turn_finger, turns},
 };
 
 /// Seconds over which an arm goes aside for a body, and back again.
@@ -18,8 +18,6 @@ const ROUNDS: usize = 12;
 const STAYS: f32 = 0.7;
 /// Metres that a wrist goes past her before it is somewhere else.
 const PASSES: f32 = 0.08;
-/// How much of its length an arm stretches at most to get out of her.
-const STRETCHES: f32 = 0.96;
 /// And how often once the hands have turned back to where they touched.
 const AFTER: usize = 3;
 
@@ -75,9 +73,6 @@ pub fn act(human: &Human, rows: &[(Watched, Touch)], fps: f32, lift: f32, shell:
     }
     let about: Vec<_> = rows.iter().map(|it| (it.0.rests(), it.0.together())).collect();
     aside(&mut out.poses, human, shell, fps, &about);
-    for limb in human.arm.iter().filter(|_| !shell.is_empty()) {
-        still(&mut out.poses, [limb.root, limb.middle, limb.end].into_iter());
-    }
     for pose in &mut out.poses {
         if lift > 0.0 {
             repair::on_shoes(pose, &mut posed, human, lift, 0.0);
@@ -133,7 +128,6 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
         return;
     }
     let mut posed = Posed::default();
-    let mut goes = [LEFT, RIGHT].map(|_| vec![Aside::default(); poses.len()]);
     let tips: Vec<[Vec3; 2]> = poses
         .iter_mut()
         .map(|pose| {
@@ -141,6 +135,42 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
             [LEFT, RIGHT].map(|side| on_chest(human, &posed, side))
         })
         .collect();
+    around(poses, human, shell, fps, about, ROUNDS);
+    for side in [LEFT, RIGHT] {
+        // Only once the arms are out of her, because a hand that turns while its wrist still goes aside sends that ever further away.
+        let hands = poses.iter_mut().zip(about.iter().zip(&tips)).map(|(pose, ((rests, _), tips))| {
+            pose.place(&human.skeleton, &mut posed);
+            shell.keeps(human, pose, &posed, side, &rests[side], tips[side])
+        });
+        let hands = ease(&hands.collect::<Vec<Vec3>>(), EASES * fps, |it| it, |it| it);
+        for (pose, hand) in poses.iter_mut().zip(hands) {
+            pose.place(&human.skeleton, &mut posed);
+            Aside { hand, ..Aside::default() }.apply(human, pose, &mut posed, side);
+        }
+        let limb = human.arm[side];
+        still(poses, [limb.root, limb.middle, limb.end].into_iter());
+    }
+    // What both of those brought into her gets out again.
+    around(poses, human, shell, fps, about, AFTER);
+    for side in [LEFT, RIGHT] {
+        for finger in (0..5).flat_map(|it| [it; 3]) {
+            let turns = poses.iter_mut().zip(about).map(|(pose, (rests, _))| {
+                pose.place(&human.skeleton, &mut posed);
+                shell.finger(human, &posed, side, finger, &rests[side])
+            });
+            let turns = ease(&turns.collect::<Vec<Vec3>>(), EASES * fps * 0.5, |it| it, |it| it);
+            for (pose, turn) in poses.iter_mut().zip(turns) {
+                pose.place(&human.skeleton, &mut posed);
+                turn_finger(human, pose, &mut posed, side, finger, turn);
+            }
+        }
+    }
+}
+
+/// So many rounds in which wrists and elbows go aside, gently.
+fn around(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([Rests; 2], f32)], rounds: usize) {
+    let mut posed = Posed::default();
+    let mut goes = [LEFT, RIGHT].map(|_| vec![Aside::default(); poses.len()]);
     // Where each wrist is from its shoulder before that, on the axes of her chest.
     let arms = [LEFT, RIGHT].map(|side| {
         let from = poses.iter().map(|pose| {
@@ -150,19 +180,7 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
         });
         from.collect::<Vec<Vec3>>()
     });
-    let long = [LEFT, RIGHT].map(|side| human.arm[side].length(&human.still) * STRETCHES);
-    for round in 0..ROUNDS + AFTER {
-        // Only once the arms are out of her, because a hand that turns while its wrist still goes aside sends that ever further away.
-        for side in [LEFT, RIGHT].into_iter().filter(|_| round == ROUNDS) {
-            let hands = goes[side].iter().zip(poses.iter()).zip(about.iter().zip(&tips)).map(|((goes, pose), ((rests, _), tips))| {
-                let mut pose = pose.clone();
-                pose.place(&human.skeleton, &mut posed);
-                goes.apply(human, &mut pose, &mut posed, side);
-                shell.keeps(human, &pose, &posed, side, &rests[side], tips[side])
-            });
-            let hands = ease(&hands.collect::<Vec<Vec3>>(), EASES * fps, |it| it, |it| it);
-            goes[side].iter_mut().zip(hands).for_each(|(goes, hand)| goes.hand = hand);
-        }
+    for round in 0..rounds {
         for side in [LEFT, RIGHT] {
             let costs: Vec<_> = goes[side]
                 .iter()
@@ -196,11 +214,10 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
         }
         for side in [LEFT, RIGHT] {
             // Easing takes an arm further than it has to, so it comes back a little each time, but for the last ones.
-            let stays = if round < ROUNDS - 2 { STAYS } else { 1.0 };
+            let stays = if round + 2 < rounds { STAYS } else { 1.0 };
             let wrists: Vec<Vec3> = goes[side].iter().zip(&pushes[side]).map(|(goes, push)| goes.wrist * stays + *push).collect();
             for ((goes, wrist), from) in goes[side].iter_mut().zip(ease_by(&wrists, EASES * fps, &arms[side], |it| it, |it| it)).zip(&arms[side]) {
-                // No further than her arm is long. One that is asked for more only gets straight, and nothing takes it aside any more.
-                goes.wrist = (*from + wrist).clamp_length_max(long[side].max(from.length())) - *from;
+                goes.wrist = shell::reached(human, side, *from, wrist);
             }
         }
     }
@@ -209,24 +226,13 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
             pose.place(&human.skeleton, &mut posed);
             goes.apply(human, pose, &mut posed, side);
         }
-        for finger in (0..5).flat_map(|it| [it; 3]) {
-            let turns = poses.iter_mut().zip(about).map(|(pose, (rests, _))| {
-                pose.place(&human.skeleton, &mut posed);
-                shell.finger(human, &posed, side, finger, &rests[side])
-            });
-            let turns = ease(&turns.collect::<Vec<Vec3>>(), EASES * fps * 0.5, |it| it, |it| it);
-            for (pose, turn) in poses.iter_mut().zip(turns) {
-                pose.place(&human.skeleton, &mut posed);
-                turn_finger(human, pose, &mut posed, side, finger, turn);
-            }
-        }
     }
 }
 
 /// The way of an elbow through all of its costs that turns the least on the whole.
 fn calmest(costs: &[[f32; TURNS]], fps: f32) -> Vec<f32> {
     // An elbow turns so many radians in a picture without looking hasty.
-    let quick = 1.0 / fps;
+    let quick = 2.0 / fps;
     let mut best = vec![costs[0]];
     let mut from = Vec::with_capacity(costs.len());
     for costs in &costs[1..] {
@@ -259,7 +265,7 @@ fn ease<T: Copy>(goes: &[T], wide: f32, open: impl Fn(T) -> Vec3, close: impl Fn
 /// The same for something that is at a place at each moment. What went aside at one place says little about another, so for an arm that swings
 /// past her quickly it lasts shorter, and there nobody sees it start and stop.
 fn ease_by<T: Copy>(goes: &[T], wide: f32, places: &[Vec3], open: impl Fn(T) -> Vec3, close: impl Fn(Vec3) -> T) -> Vec<T> {
-    let reach = (wide * 2.5).ceil() as isize;
+    let reach = (wide.max(0.0) * 2.5).ceil() as isize;
     let weights: Vec<f32> = (-reach..=reach).map(|it| (-0.5 * (it as f32 / wide.max(0.1)).powi(2)).exp()).collect();
     let goes: Vec<Vec3> = goes.iter().map(|it| open(*it)).collect();
     let far = |a: usize, b: usize| places.get(a).zip(places.get(b)).map_or(0.0, |(a, b)| a.distance_squared(*b));
