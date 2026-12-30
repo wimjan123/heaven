@@ -19,6 +19,7 @@ mod recipe;
 pub mod release;
 pub mod scene;
 pub mod score;
+pub mod sheet;
 mod shelf;
 pub mod solve;
 pub mod studio;
