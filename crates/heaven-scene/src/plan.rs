@@ -48,6 +48,10 @@ pub struct Plan {
     hangs: Vec<hang::Hang>,
     /// When each hand is at something.
     taken: Vec<hang::Taken>,
+    /// Content/input hash of the consumed `plan.json` bytes and pre-read local motion/prop binary files.
+    motion_sig: u64,
+    /// External Unreal clip asset paths referenced by body overlay takes (retained before `file.cast` is drained).
+    external_body_clips: Vec<String>,
 }
 
 struct Performer {
@@ -255,6 +259,43 @@ impl Plan {
         let (fps, frames) = (f64::from(file.fps), file.frames as usize);
         ensure!(file.fps > 0, "{} has no frames", path.display());
 
+        // Capture exact consumed plan.json bytes and pre-read stamps for all local body/prop motion
+        // files plus external body overlay clip names BEFORE draining `file.cast` and `file.props`.
+        let mut external_body_clips: Vec<String> = Vec::new();
+        let motion_sig = {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            text.hash(&mut h);
+            for cast in &file.cast {
+                if cast.stays {
+                    continue;
+                }
+                for piece in cast.clips.iter().filter(|p| p.part == file::Part::Body) {
+                    piece.file.hash(&mut h);
+                    heaven_asset::seen::About::of(&folder.join(&piece.file)).hash(&mut h);
+                    for take in &piece.takes {
+                        match take.file.as_deref() {
+                            Some(rel) => {
+                                rel.hash(&mut h);
+                                heaven_asset::seen::About::of(&folder.join(rel)).hash(&mut h);
+                            }
+                            None => {
+                                take.asset.hash(&mut h);
+                                if !external_body_clips.contains(&take.asset) {
+                                    external_body_clips.push(take.asset.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for prop in &file.props {
+                prop.file.hash(&mut h);
+                heaven_asset::seen::About::of(&folder.join(&prop.file)).hash(&mut h);
+            }
+            h.finish()
+        };
+
         let (mut lines, mut controls) = (HashMap::new(), face::Names::default());
         let mut people = Vec::new();
         for row in std::mem::take(&mut file.cast) {
@@ -326,6 +367,8 @@ impl Plan {
             reaches: None,
             hangs: Vec::new(),
             taken: Vec::new(),
+            motion_sig,
+            external_body_clips,
             file,
         })
     }
@@ -387,25 +430,14 @@ impl Plan {
         &self.file.key
     }
 
-    /// Files beside the plan and external Unreal clip assets whose contents affect sampled body or prop motion.
-    pub(crate) fn body_motion_deps(&self) -> (Vec<&str>, Vec<&str>) {
-        let mut local_files = Vec::new();
-        let mut external_clips = Vec::new();
-        for cast in &self.file.cast {
-            for piece in cast.clips.iter().filter(|p| p.part == file::Part::Body) {
-                local_files.push(piece.file.as_str());
-                for take in &piece.takes {
-                    match take.file.as_deref() {
-                        Some(file) => local_files.push(file),
-                        None => external_clips.push(take.asset.as_str()),
-                    }
-                }
-            }
-        }
-        for prop in &self.file.props {
-            local_files.push(prop.file.as_str());
-        }
-        (local_files, external_clips)
+    /// Signature of the exact `plan.json` bytes consumed by [`Self::open`] and pre-read local body/prop binary stamps.
+    pub(crate) fn motion_sig(&self) -> u64 {
+        self.motion_sig
+    }
+
+    /// External Unreal clip asset paths referenced by body overlay takes in this plan.
+    pub(crate) fn external_body_clips(&self) -> &[String] {
+        &self.external_body_clips
     }
 
     /// Where the mark of the scene lies in its place.
@@ -865,5 +897,71 @@ mod tests {
         assert_eq!([5, 25, 31, 36].map(|frame| half.place_at(f64::from(frame) / 30.0)), ["Room", "Hall", "Room", "Hall"], "a bridge is where it leads to");
         assert_eq!([5, 25, 31].map(|frame| half.behind(f64::from(frame) / 30.0)), [Some(0.0), Some(20.0 / 30.0), None], "nobody comes back to a bridge");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn plan_motion_sig_and_external_clips_track_actual_inputs() {
+        let folder = std::env::temp_dir().join(format!("heaven-motion-deps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        // 2 bones => 6 + 4*2 = 14 floats per frame, 2 frames (0..=1).
+        let body_rows: Vec<f32> = (0..2).flat_map(|_| [0.0f32; 14]).collect();
+        std::fs::write(folder.join("Body.bin"), body_rows.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        let prop_rows: Vec<f32> = (0..2).flat_map(|_| [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]).collect();
+        std::fs::write(folder.join("Prop.bin"), prop_rows.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+
+        let clip_path = folder.join("wave.heav");
+        let mut w = heaven_asset::blob::Writer::default();
+        w.put("places", "f32x3", &[[0.0f32, 0.0, 0.0]])
+            .put("turns", "f32x4", &[[0.0f32, 0.0, 0.0, 1.0]])
+            .put("scales", "f32x3", &[[1.0f32, 1.0, 1.0]])
+            .put::<f32>("curves", "f32", &[]);
+        w.save(
+            &clip_path,
+            Clip::KIND,
+            &heaven_asset::pack::Track { source: String::new(), fps: 30.0, frames: 1, bones: vec!["root".into()], curves: Vec::new(), rest: Vec::new() },
+        )
+        .unwrap();
+        let empty_clip = Arc::new(Clip::open(&clip_path).unwrap());
+
+        let write_plan = |origin_x: f32| {
+            let plan = serde_json::json!({
+                "scene": "Yard", "key": "same-key", "fps": 30, "frames": 1, "place": "Yard", "origin": [origin_x, 0, 0], "yaw": 0,
+                "beats": [], "sounds": [], "lamps": [],
+                "props": [{"name": "Box_0", "mesh": "Cube", "material": "", "size": [1, 1, 1], "file": "Prop.bin", "frames": 2}],
+                "cast": [{
+                    "name": "Anna", "class": "Anna.Anna_C", "present": [0, 1], "viewer": false, "stays": false,
+                    "clips": [{
+                        "asset": "Walk", "part": "Body", "file": "Body.bin", "start": 0, "frames": 1, "fps": 30,
+                        "names": ["root", "pelvis"], "offsets": [[0, 0, 0], [0, 0, 100]],
+                        "takes": [{"asset": "/Game/Motion/Wave", "bones": ["pelvis"], "at": 0.0, "until": 1.0, "from": 0.0, "blend": 0.0, "loop": false}]
+                    }]
+                }]
+            });
+            std::fs::write(folder.join("plan.json"), plan.to_string()).unwrap();
+        };
+
+        write_plan(0.0);
+        let p1 = Plan::open(&folder.join("plan.json"), |_| Ok(Arc::clone(&empty_clip))).unwrap();
+        assert_eq!(p1.external_body_clips(), ["/Game/Motion/Wave"]);
+
+        // Same key with a changed origin must produce a different motion_sig.
+        write_plan(100.0);
+        let p2 = Plan::open(&folder.join("plan.json"), |_| Ok(Arc::clone(&empty_clip))).unwrap();
+        assert_ne!(p1.motion_sig(), p2.motion_sig());
+
+        // Modifying a local motion binary beside the plan must also change motion_sig.
+        let mut altered = body_rows;
+        altered.push(1.0);
+        std::fs::write(folder.join("Body.bin"), altered.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        // Wait until reopening succeeds with matching length (same size rewrite with modified mtime).
+        let body_rows_2: Vec<f32> = (0..2).flat_map(|_| [1.0f32; 14]).collect();
+        std::fs::write(folder.join("Body.bin"), body_rows_2.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        std::fs::File::options().write(true).open(folder.join("Body.bin")).unwrap().set_modified(future).unwrap();
+        let p3 = Plan::open(&folder.join("plan.json"), |_| Ok(Arc::clone(&empty_clip))).unwrap();
+        assert_ne!(p2.motion_sig(), p3.motion_sig());
+
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

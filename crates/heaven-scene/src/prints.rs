@@ -344,7 +344,7 @@ impl GroundArg<'_> {
     }
 }
 
-const PRINTS_CACHE_MAGIC: &[u8; 8] = b"HPRINTS3";
+const PRINTS_CACHE_MAGIC: &[u8; 8] = b"HPRINTS4";
 
 fn prints_cache_path(key: u64) -> PathBuf {
     heaven_asset::home().join(format!("cache/prints/{key:016x}.bin"))

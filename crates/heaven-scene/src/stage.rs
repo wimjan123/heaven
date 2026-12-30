@@ -435,11 +435,26 @@ impl Stage {
         let _span_stage = heaven_asset::trace::span_detail("stage", "stage.open", || scene.to_owned());
         let path = root.join(format!("Saved/Scenes/{scene}/plan.json"));
         let store = library.store.clone();
+        // Capture pre-read stamps for grips and any external clips loaded during `Plan::open` so
+        // concurrent rewrites cannot bind derived caches to a newer revision's metadata.
+        let grips_about = heaven_asset::seen::About::of(&root.join("BuildData/Motion/grips.json"));
+        let mut clip_stamps: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut plan = {
             let _s = heaven_asset::trace::span("stage", "stage.plan_open");
-            Plan::open(&path, |line| store.clip(line).map(Arc::new)).with_context(|| format!("{scene} has no plan yet. The command `plan {scene}` makes it"))?
+            Plan::open(&path, |line| {
+                clip_stamps.entry(line.to_owned()).or_insert_with(|| store.stamp(line).ok());
+                store.clip(line).map(Arc::new)
+            })
+            .with_context(|| format!("{scene} has no plan yet. The command `plan {scene}` makes it"))?
         };
         let people = Cast::new(store.clone(), &root.join("BuildData"));
+        let rig_stamps: Vec<_> = plan
+            .cast()
+            .map(|who| {
+                let short = who.character.rsplit("BP_").next().unwrap_or_default();
+                people.rig_stamps(short)
+            })
+            .collect();
         {
             let _s = heaven_asset::trace::span("stage", "stage.plan_equip");
             plan.equip(&people, &root.join("BuildData"))?;
@@ -499,10 +514,10 @@ impl Stage {
         if !lazy_next && shelters.len() < 1 + next.len() && !shelters.is_empty() {
             shelters.resize_with(1 + next.len(), || None);
         }
-        let staged: serde_json::Value = if trail::exists(&told) {
-            serde_json::from_slice(&trail::read(&told)?).with_context(|| told.display().to_string())?
-        } else {
-            serde_json::Value::Null
+        let staged_bytes = if trail::exists(&told) { Some(trail::read(&told)?) } else { None };
+        let staged: serde_json::Value = match &staged_bytes {
+            Some(bytes) => serde_json::from_slice(bytes).with_context(|| told.display().to_string())?,
+            None => serde_json::Value::Null,
         };
         let outfits =
             |who: &str| -> Vec<String> { staged["outfits"][who].as_array().into_iter().flatten().filter_map(|it| it.as_str().map(str::to_owned)).collect() };
@@ -647,24 +662,17 @@ impl Stage {
             let mut h = DefaultHasher::new();
             plan.name().hash(&mut h);
             plan.key().hash(&mut h);
-            heaven_asset::seen::About::of(&path).hash(&mut h);
-            heaven_asset::seen::About::of(&told).hash(&mut h);
-            heaven_asset::seen::About::of(&root.join("BuildData/Motion/grips.json")).hash(&mut h);
-            let plan_dir = path.parent().unwrap_or_else(|| Path::new("."));
-            let (local_motion, external_clips) = plan.body_motion_deps();
-            for rel in local_motion {
-                rel.hash(&mut h);
-                heaven_asset::seen::About::of(&plan_dir.join(rel)).hash(&mut h);
-            }
-            for clip in external_clips {
+            plan.motion_sig().hash(&mut h);
+            staged_bytes.hash(&mut h);
+            grips_about.hash(&mut h);
+            for clip in plan.external_body_clips() {
                 clip.hash(&mut h);
-                store.stamp(clip).ok().hash(&mut h);
+                clip_stamps.get(clip).hash(&mut h);
             }
-            for (who, &sole) in plan.cast().zip(&initial_soles) {
+            for ((who, &sole), rig) in plan.cast().zip(&initial_soles).zip(&rig_stamps) {
                 who.name.hash(&mut h);
                 who.character.hash(&mut h);
-                let short = who.character.rsplit("BP_").next().unwrap_or_default();
-                people.rig_stamps(short).hash(&mut h);
+                rig.hash(&mut h);
                 who.bones.hash(&mut h);
                 sole.to_bits().hash(&mut h);
             }

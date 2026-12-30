@@ -35,8 +35,8 @@ pub struct Session {
     renderer: Option<Renderer>,
     pub library: Library,
     root: PathBuf,
-    /// Each with its plan as it was then.
-    stages: BTreeMap<String, (Opened<Stage>, Seen)>,
+    /// Each with the last attempted plan stamp (for reload tracking) and the stamp of the currently loaded stage.
+    stages: BTreeMap<String, (Opened<Stage>, Seen, Seen)>,
     places: BTreeMap<String, Opened<Place>>,
     /// The place or the scene that somebody drew last.
     drawn: String,
@@ -152,7 +152,7 @@ impl Session {
             self.renewed += 1;
         }
         let root = &self.root;
-        for (scene, (stage, was)) in &mut self.stages {
+        for (scene, (stage, was, _)) in &mut self.stages {
             stage.stale |= !was.is_still(&root.join(format!("Saved/Scenes/{scene}/plan.json")));
         }
         again.map(|_| ())
@@ -174,7 +174,7 @@ impl Session {
     /// Mark the cached stage for `scene` stale if its `plan.json` changed on disk.
     pub fn check_plan(&mut self, scene: &str) {
         let file = self.plan(scene);
-        if let Some((opened, was)) = self.stages.get_mut(scene)
+        if let Some((opened, was, _)) = self.stages.get_mut(scene)
             && !was.is_still(&file)
         {
             opened.stale = true;
@@ -199,15 +199,15 @@ impl Session {
                 }
             });
             match (made, self.stages.get_mut(scene)) {
-                (Ok(it), _) => drop(self.stages.insert(scene.into(), (Opened { it, stale: false, fails: None, last_used: tick }, seen))),
-                (Err(why), Some((known, was))) if live::is_on() => (known.stale, known.fails, *was) = (false, Some((format!("{why:#}"), watch)), seen),
+                (Ok(it), _) => drop(self.stages.insert(scene.into(), (Opened { it, stale: false, fails: None, last_used: tick }, seen.clone(), seen))),
+                (Err(why), Some((known, was, _))) if live::is_on() => (known.stale, known.fails, *was) = (false, Some((format!("{why:#}"), watch)), seen),
                 (Err(why), _) => return Err(why),
             }
         }
         let entry = self.stages.get_mut(scene).context("just opened")?;
         entry.0.last_used = tick;
         let stage = &mut entry.0.it;
-        let plan_seen = &entry.1;
+        let plan_seen = &entry.2;
         {
             let _s = heaven_asset::trace::span_detail("session", "session.stage_refresh", || scene.to_owned());
             stage.refresh(&mut self.gpu, renderer, &mut self.library)?;
@@ -217,7 +217,7 @@ impl Session {
 
     /// Clears interactive play overrides on every cached stage before switching back to staged film capture.
     pub fn reset_play_states(&mut self) {
-        self.stages.values_mut().for_each(|(stage, _)| stage.it.reset_play_state());
+        self.stages.values_mut().for_each(|(stage, _, _)| stage.it.reset_play_state());
     }
 
     /// Lets go of every scene but this one, so that a long game fits on the card.
@@ -238,7 +238,7 @@ impl Session {
         let mut evicted = 0usize;
         while self.gpu.memory() > budget_bytes {
             let oldest =
-                self.stages.iter().filter(|(name, _)| name.as_str() != keep).min_by_key(|(_, (opened, _))| opened.last_used).map(|(name, _)| name.clone());
+                self.stages.iter().filter(|(name, _)| name.as_str() != keep).min_by_key(|(_, (opened, _, _))| opened.last_used).map(|(name, _)| name.clone());
             let Some(victim) = oldest else { break };
             self.gpu.idle();
             self.stages.remove(&victim);
@@ -267,7 +267,7 @@ impl Session {
 
     /// What is wrong with the files of what is drawn now, and what could not be loaded.
     pub fn wrong(&self) -> Vec<String> {
-        let stage = self.stages.get(&self.drawn).into_iter().flat_map(|(it, _)| it.it.wrong().chain(it.fails.as_ref().map(|it| &it.0)));
+        let stage = self.stages.get(&self.drawn).into_iter().flat_map(|(it, _, _)| it.it.wrong().chain(it.fails.as_ref().map(|it| &it.0)));
         stage.chain(&self.library.notes).cloned().collect()
     }
 

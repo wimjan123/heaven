@@ -381,14 +381,50 @@ fn save_solid_cache(path: &Path, shape: &Shape) -> anyhow::Result<()> {
     writer.save(path, SOLID_CACHE_MAGIC, &SolidCacheHeader { low: shape.low.to_array(), high: shape.high.to_array() })
 }
 
+fn valid_bvh(nodes: &[Node], tri_count: usize) -> bool {
+    if nodes.is_empty() {
+        return tri_count == 0;
+    }
+    let mut depth = vec![0u8; nodes.len()];
+    for i in (0..nodes.len()).rev() {
+        let node = &nodes[i];
+        if node.count == 0 {
+            let left = node.first as usize;
+            let Some(right) = left.checked_add(1) else {
+                return false;
+            };
+            if left <= i || right >= nodes.len() {
+                return false;
+            }
+            let d = depth[left].max(depth[right]).saturating_add(1);
+            if d >= 64 {
+                return false;
+            }
+            depth[i] = d;
+        } else {
+            let Some(end) = (node.first as usize).checked_add(node.count as usize) else {
+                return false;
+            };
+            if end > tri_count {
+                return false;
+            }
+            depth[i] = 1;
+        }
+    }
+    true
+}
+
 fn load_solid_cache(path: &Path) -> Option<Shape> {
     let blobs = heaven_asset::blob::Blobs::open_cache(path).ok()?;
     if blobs.kind() != SOLID_CACHE_MAGIC {
         return None;
     }
     let header: SolidCacheHeader = blobs.header().ok()?;
-    let _ = blobs.get::<Node>("nodes").ok()?;
-    let _ = blobs.get::<Triangle>("triangles").ok()?;
+    let nodes = blobs.get::<Node>("nodes").ok()?;
+    let tris = blobs.get::<Triangle>("triangles").ok()?;
+    if !valid_bvh(nodes, tris.len()) {
+        return None;
+    }
     Some(Shape { data: ShapeData::Mapped(Arc::new(blobs)), low: Vec3::from_array(header.low), high: Vec3::from_array(header.high) })
 }
 
@@ -1269,5 +1305,30 @@ mod tests {
                 .count()
         });
         assert_eq!(hits, 64);
+    }
+
+    #[test]
+    fn solid_cache_rejects_corrupt_bvh_indices() {
+        let path = std::env::temp_dir().join(format!("heaven-solid-corrupt-{}.heav", std::process::id()));
+        let tri = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].map(Vec3::from_array);
+        let write = |nodes: &[Node], tris: &[Triangle]| {
+            let mut w = heaven_asset::blob::Writer::default();
+            w.put("nodes", "u32x8", nodes);
+            w.put("triangles", "f32x9", tris);
+            w.save(&path, SOLID_CACHE_MAGIC, &SolidCacheHeader { low: [0.0; 3], high: [1.0; 3] }).unwrap();
+        };
+        // Out-of-bounds child index.
+        write(&[Node { low: Vec3::ZERO, high: Vec3::ONE, first: 99, count: 0 }], &[tri]);
+        assert!(load_solid_cache(&path).is_none());
+        // Cyclic self-referencing internal node.
+        write(&[Node { low: Vec3::ZERO, high: Vec3::ONE, first: 0, count: 0 }, Node { low: Vec3::ZERO, high: Vec3::ONE, first: 0, count: 1 }], &[tri]);
+        assert!(load_solid_cache(&path).is_none());
+        // Out-of-bounds leaf triangle range.
+        write(&[Node { low: Vec3::ZERO, high: Vec3::ONE, first: 0, count: 5 }], &[tri]);
+        assert!(load_solid_cache(&path).is_none());
+        // Valid single-leaf tree loads cleanly.
+        write(&[Node { low: Vec3::ZERO, high: Vec3::ONE, first: 0, count: 1 }], &[tri]);
+        assert!(load_solid_cache(&path).is_some());
+        let _ = std::fs::remove_file(&path);
     }
 }

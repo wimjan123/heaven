@@ -298,7 +298,7 @@ const AT_ONCE: usize = 128;
 /// Metres beside a cushion in which the hips of whoever touches it can be.
 const REACH: f32 = 1.3;
 
-const CUSHIONS_CACHE_MAGIC: &[u8; 8] = b"HCUSH003";
+const CUSHIONS_CACHE_MAGIC: &[u8; 8] = b"HCUSH004";
 
 fn cushions_cache_path(key: u64) -> PathBuf {
     heaven_asset::home().join(format!("cache/cushions/{key:016x}.bin"))
