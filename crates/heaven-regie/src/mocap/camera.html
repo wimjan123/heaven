@@ -122,7 +122,7 @@ function each() {
 
 // ---- the film ----
 const KINDS = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/webm;codecs=h264,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'];
-let films, saves = 0, refused;
+let films, saves = 0, refused, regie;
 function begin(run) {
   const kind = KINDS.find(it => MediaRecorder.isTypeSupported(it)) ?? '';
   const recorder = new MediaRecorder(stream, { mimeType: kind, videoBitsPerSecond: 12e6, audioBitsPerSecond: 192e3 });
@@ -155,9 +155,9 @@ function paint() {
 addEventListener('beforeunload', it => { if (films || saves) it.preventDefault(); });
 
 // ---- Regie ----
-function lost(wrong) {
-  if (wrong.status === 409 && !films) stops('Een andere camera is nu in gebruik.', 'Kies Camera aan om deze te gebruiken.');
-}
+// A picture that does not arrive is no harm. Whether another camera took over only the long question below knows, because a Regie that
+// just started again knows no camera at all.
+function lost() {}
 function stops(now, more) {
   active = false; stream?.getTracks().forEach(it => it.stop()); video.srcObject = null;
   $('go').hidden = false; $('which').hidden = true; say(now, more);
@@ -166,10 +166,12 @@ async function listen() {
   let version = 0, away = 0;
   while (active) try {
     const told = await ask(`state?version=${version}`);
-    if (away) { away = 0; await sets(); paint(); }
+    if (away) { away = 0; paint(); }
+    // Another start of Regie has another clock.
+    if (told.regie !== regie) { regie = told.regie; found = []; await sets(); }
     version = told.version;
     if (!told.mine && !told.taken) { await ask('hello', ''); continue; }
-    if (!told.mine) { if (films) end(); lost({ status: 409 }); return; }
+    if (!told.mine) { if (films) end(); return stops('Een andere camera is nu in gebruik.', 'Kies Camera aan om deze te gebruiken.'); }
     if (told.finder) finder();
     if (told.run && told.run !== films?.run && told.run !== refused) {
       if (films) end();

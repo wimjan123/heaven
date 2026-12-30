@@ -833,8 +833,9 @@ fn mocap_panel(s: &RegieApp) -> El {
     if status.link == Link::On || has_face {
         let own = sample.as_ref().map(|it| (it.face.names.clone(), s.mocap.off(&it.face)));
         let turned = own.as_ref().map(|(names, (values, head))| (&names[..], &values[..], *head));
-        let neutral = btn("mocap-calibrate", "Kalibreer", false, false, has_face).on_press(|s: &mut RegieApp| {
-            if s.mocap.calibrate() {
+        let neutral = btn("mocap-calibrate", "Kalibreer", false, false, has_face && !busy).on_press(|s: &mut RegieApp| {
+            // All of a recording counts from one rest.
+            if !s.mocap.is_busy() && s.mocap.calibrate() {
                 s.status = "Gekalibreerd op je rustgezicht".into();
             }
         });
@@ -856,7 +857,7 @@ fn mocap_panel(s: &RegieApp) -> El {
                         .single_line()
                         .on_edit(|s: &mut RegieApp| &mut s.phone_editor),
                 )
-                .child(btn("mocap-connect", "Verbind", false, false, true).on_press(|s: &mut RegieApp| s.connect_phone())),
+                .child(btn("mocap-connect", "Verbind", false, false, !busy).on_press(|s: &mut RegieApp| s.connect_phone())),
         );
     }
 

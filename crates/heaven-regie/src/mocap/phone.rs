@@ -131,6 +131,11 @@ fn targets(shared: &Shared) {
     }
 }
 
+/// Whoever loses the place in a conversation cannot go on with it.
+fn sound(is: bool) -> std::io::Result<()> {
+    if is { Ok(()) } else { Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "onbekend antwoord van de iPhone")) }
+}
+
 /// One conversation with the app.
 struct Talk {
     stream: TcpStream,
@@ -164,11 +169,11 @@ impl Talk {
         loop {
             let mut head = [0; CONTROL.len()];
             self.stream.read_exact(&mut head)?;
-            ensure!(head == CONTROL, "onbekend antwoord");
+            sound(head == CONTROL)?;
             let mut long = [0; 4];
             self.stream.read_exact(&mut long)?;
             let long = u32::from_le_bytes(long);
-            ensure!(long <= LONGEST, "te lang antwoord");
+            sound(long <= LONGEST)?;
             let mut text = vec![0; long as usize];
             self.stream.read_exact(&mut text)?;
             let answer: Value = serde_json::from_slice(&text)?;
@@ -293,7 +298,10 @@ fn work(shared: &Arc<Shared>, orders: &Receiver<Order>) {
     loop {
         match orders.recv_timeout(Duration::from_millis(100)) {
             Ok(Order::Connect(to)) => {
-                (line, ours) = (None, None);
+                line = None;
+                if let Some(run) = ours.take() {
+                    shared.tell(Event::PhoneFails { run, why: "de verbinding is tijdens de opname opnieuw gemaakt. Kijk of de opname in de app staat".into() });
+                }
                 tries = Instant::now();
                 if to != address {
                     for one in wanted.drain(..) {
@@ -342,6 +350,9 @@ fn work(shared: &Arc<Shared>, orders: &Receiver<Order>) {
             Ok(Order::Quit(done)) => {
                 if let Some(line) = &mut line {
                     let _ = line.talk.ask("/session/stop", None);
+                }
+                for one in wanted.drain(..) {
+                    shared.tell(Event::PhoneFetched { run: one.run, made: Err("Regie sluit".into()) });
                 }
                 let _ = done.send(());
                 return;
@@ -397,7 +408,10 @@ fn work(shared: &Arc<Shared>, orders: &Receiver<Order>) {
                     let (shared, over) = (shared.clone(), copies.clone());
                     copies.store(true, Ordering::Relaxed);
                     let _ = thread::Builder::new().name("regie-fetch".into()).spawn(move || {
-                        let part = |share| shared.phone(|it| it.fetched = Some(share));
+                        let part = |share| {
+                            shared.phone(|it| it.fetched = Some(share));
+                            !shared.quits.load(Ordering::Relaxed)
+                        };
                         let made = copy(export, &one.name, &files, &one.folder, part).map_err(|why| format!("{why:#}"));
                         over.store(false, Ordering::Relaxed);
                         shared.phone(|it| it.fetched = None);
@@ -438,8 +452,8 @@ fn plain(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0', ':'])
 }
 
-/// Copies files into a folder. Each only gets its name after its length and the sum of the phone agree.
-fn copy(from: SocketAddr, take: &str, files: &[(String, u64)], folder: &Path, part: impl Fn(f32)) -> Result<Vec<String>> {
+/// Copies files into a folder, for as long as `part` wants to go on. Each only gets its name after its length and the sum of the phone agree.
+fn copy(from: SocketAddr, take: &str, files: &[(String, u64)], folder: &Path, part: impl Fn(f32) -> bool) -> Result<Vec<String>> {
     super::store::private(folder)?;
     let total = files.iter().map(|it| it.1).sum::<u64>().max(1);
     let mut done = 0;
@@ -477,7 +491,7 @@ fn copy(from: SocketAddr, take: &str, files: &[(String, u64)], folder: &Path, pa
             sum.update(&block[..got]);
             left -= got as u64;
             done += got as u64;
-            part(done as f32 / total as f32);
+            ensure!(part(done as f32 / total as f32), "Regie sluit");
         }
         let mut wanted = [0; 16];
         stream.read_exact(&mut wanted)?;

@@ -9,7 +9,10 @@ pub mod web;
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -73,6 +76,8 @@ pub(crate) struct Shared {
     waker: Mutex<Option<Waker>>,
     faces: Mutex<Faces>,
     phone: Mutex<Status>,
+    /// Regie closes, so nobody begins or goes on with anything long.
+    quits: AtomicBool,
 }
 
 fn open<T>(it: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -87,6 +92,7 @@ impl Shared {
             waker: Mutex::default(),
             faces: Mutex::new(Faces { asked: f64::NEG_INFINITY, ..Faces::default() }),
             phone: Mutex::default(),
+            quits: AtomicBool::new(false),
         })
     }
 
@@ -103,8 +109,13 @@ impl Shared {
     }
 
     fn tell(&self, event: Event) {
-        open(&self.events).push(event);
+        self.note(event);
         self.wake();
+    }
+
+    /// For whoever holds something locked, and wakes later.
+    fn note(&self, event: Event) {
+        open(&self.events).push(event);
     }
 
     fn phone(&self, change: impl FnOnce(&mut Status)) {
@@ -418,8 +429,7 @@ impl Mocap {
 
     fn close(&mut self, mut take: Take, zero: f64, seconds: f64) -> Vec<News> {
         let samples = open(&self.shared.faces).kept.take().unwrap_or_default();
-        let filmed = self.web.as_ref().is_some_and(|it| it.films(&take.id));
-        let seen = self.web.as_ref().map(Web::stop).unwrap_or_default();
+        let (filmed, seen) = self.web.as_ref().map(|it| it.stop(&take.id)).unwrap_or_default();
         take.seconds = (seconds * 1000.0).round() / 1000.0;
         let rest = self.rest.clone().unwrap_or_default();
         if let Some(track) = Track::of(&samples, zero, seconds, &rest) {
@@ -429,7 +439,7 @@ impl Mocap {
                 frames: track.rows.len() as u32,
                 metahuman: samples.last().is_some_and(|it| it.face.is_metahuman()),
                 neutral: rest.head,
-                rest: rest.counts().filter(|it| it.1 > 0.005).map(|(name, value)| (name.to_owned(), value)).collect(),
+                rest: rest.of(&track.names).counts().filter(|it| it.1 > 0.005).map(|(name, value)| (name.to_owned(), value)).collect(),
                 lost: track.lost.clone(),
             };
             match track.write(&take.path(&about.file)) {
@@ -665,8 +675,17 @@ impl Mocap {
         }
         // What nobody waits for any longer is written down as it is.
         self.closing.iter_mut().for_each(|it| it.since = None);
+        self.shared.quits.store(true, Ordering::Relaxed);
+        if let Some(phone) = self.phone.take() {
+            phone.quit(Duration::from_secs(2));
+        }
         self.settle();
-        // The phone keeps what it did not send yet, and somebody can fetch it another time.
+        // The phone keeps what it did not send yet, and somebody can fetch it another time. A copy that runs stops first.
+        let until = Instant::now() + Duration::from_secs(3);
+        while !self.fetching.is_empty() && Instant::now() < until {
+            self.poll();
+            thread::sleep(Duration::from_millis(20));
+        }
         for take in std::mem::take(&mut self.fetching) {
             self.seal(&take);
         }
@@ -674,9 +693,6 @@ impl Mocap {
         while self.sealing > 0 && Instant::now() < until {
             self.poll();
             thread::sleep(Duration::from_millis(20));
-        }
-        if let Some(phone) = self.phone.take() {
-            phone.quit(Duration::from_secs(2));
         }
         self.web = None;
     }

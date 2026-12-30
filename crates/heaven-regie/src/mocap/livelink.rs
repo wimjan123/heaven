@@ -136,6 +136,11 @@ fn rests(name: &str) -> bool {
 }
 
 impl Rest {
+    /// The same for a face with these names. One of another mode of the app says nothing about it.
+    pub fn of(&self, names: &[String]) -> Self {
+        Self { head: self.head, face: self.face.clone().filter(|it| *it.names == *names) }
+    }
+
     /// What the phone made of the face at rest, as far as that counts.
     pub fn counts(&self) -> impl Iterator<Item = (&str, f32)> {
         let all = self.face.iter().flat_map(|it| it.names.iter().zip(it.values.iter()));

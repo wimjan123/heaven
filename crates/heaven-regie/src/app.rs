@@ -1547,6 +1547,9 @@ impl RegieApp {
     }
 
     pub fn connect_phone(&mut self) {
+        if self.mocap.is_busy() {
+            return;
+        }
         let address = self.phone_editor.text.trim().to_owned();
         self.status = match self.mocap.connect(&address) {
             Ok(()) => "Verbinden met de iPhone".into(),

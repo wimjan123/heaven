@@ -149,6 +149,8 @@ struct Desk {
     surface: NativeSurface,
     count: AtomicU64,
     key: String,
+    /// Another one for every start, for a page that stays open longer than we do.
+    start: String,
 }
 
 impl Desk {
@@ -169,13 +171,20 @@ impl Desk {
 impl Web {
     /// `share` offers the page to the other devices as well.
     pub(super) fn open(shared: Arc<Shared>, home: &Path, port: Option<u16>, share: bool) -> Result<Self> {
-        let key = store::secret(home)?;
+        let (key, start) = (store::secret(home)?, store::chance()?);
         // The same port every time keeps a bookmark and the permission for the camera.
         let port = port.unwrap_or(PORT);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| format!("poort {port} is bezet"))?;
         let port = listener.local_addr()?.port();
-        let desk =
-            Arc::new(Desk { shared, state: Mutex::default(), news: Condvar::new(), surface: NativeSurface::new(), count: AtomicU64::new(1), key: key.clone() });
+        let desk = Arc::new(Desk {
+            shared,
+            state: Mutex::default(),
+            news: Condvar::new(),
+            surface: NativeSurface::new(),
+            count: AtomicU64::new(1),
+            key: key.clone(),
+            start,
+        });
         let serves = desk.clone();
         thread::Builder::new().name("regie-camera".into()).spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -237,11 +246,6 @@ impl Web {
         });
     }
 
-    /// Whether the film of this recording still has to come.
-    pub fn films(&self, run: &str) -> bool {
-        self.state.with(|it| it.uploads.iter().any(|it| it.run == run && it.given))
-    }
-
     /// When something of this film came in last.
     pub fn heard(&self, run: &str) -> f64 {
         self.state.with(|it| it.uploads.iter().find(|it| it.run == run).map_or(0.0, |it| it.last))
@@ -252,12 +256,13 @@ impl Web {
         self.state.with(|it| it.uploads.retain(|it| it.run != run));
     }
 
-    pub fn stop(&self) -> Vec<Seen> {
-        let mut out = Vec::new();
+    /// Ends the film. Says whether it still has to come, and where the body was. A page that never heard of it does not hear of it any more.
+    pub fn stop(&self, run: &str) -> (bool, Vec<Seen>) {
+        let mut out = (false, Vec::new());
         self.state.change(|it| {
             it.run = None;
             it.uploads.retain(|it| it.given);
-            out = it.kept.take().unwrap_or_default();
+            out = (it.uploads.iter().any(|it| it.run == run), it.kept.take().unwrap_or_default());
         });
         out
     }
@@ -466,7 +471,9 @@ fn answer(desk: &Desk, asked: &Request) -> Result<Answer> {
             let mine = state.camera == me && !me.is_empty();
             let run = state.run.clone().filter(|_| mine);
             state.uploads.iter_mut().filter(|it| run.as_ref() == Some(&it.run)).for_each(|it| it.given = true);
-            Answer::json(&json!({ "version": state.version, "run": run, "finder": state.finder, "mine": mine, "taken": !state.camera.is_empty() }))
+            Answer::json(
+                &json!({ "version": state.version, "run": run, "finder": state.finder, "mine": mine, "taken": !state.camera.is_empty(), "regie": desk.start }),
+            )
         }
         (true, ["hello"]) => {
             ensure!(!me.is_empty(), "wie is dat?");
@@ -490,8 +497,9 @@ fn answer(desk: &Desk, asked: &Request) -> Result<Answer> {
             desk.with(|it| {
                 it.uploads.retain(|it| it.run != *run);
                 it.done.push((*run).into());
-                desk.shared.tell(Event::Filmed { run: (*run).into(), made: Ok(CameraFile { file: name, ..told }) });
+                desk.shared.note(Event::Filmed { run: (*run).into(), made: Ok(CameraFile { file: name, ..told }) });
             });
+            desk.shared.wake();
             Answer::json(&json!({}))
         }
         (true, ["take", run, "fails"]) => {
@@ -499,9 +507,10 @@ fn answer(desk: &Desk, asked: &Request) -> Result<Answer> {
             desk.with(|it| {
                 if it.uploads.iter().any(|it| it.run == *run) {
                     it.uploads.retain(|it| it.run != *run);
-                    desk.shared.tell(Event::Filmed { run: (*run).into(), made: Err(why) });
+                    desk.shared.note(Event::Filmed { run: (*run).into(), made: Err(why) });
                 }
             });
+            desk.shared.wake();
             Answer::json(&json!({}))
         }
         (true, ["take", run, part]) => {

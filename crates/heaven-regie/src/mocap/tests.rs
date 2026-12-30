@@ -271,6 +271,9 @@ fn a_camera_that_is_early_late_or_gone_never_holds_anything_up() {
         until(mocap, "the run", |it, _| matches!(&it.phase, Phase::Counts { rolls: Some(_), .. }));
     };
 
+    // A page that stays open notices another start by its name.
+    assert!(other["regie"].as_str().is_some_and(|it| it.len() == 32));
+
     // Stopped before zero, and before the page heard of it: there is nothing to wait for.
     rolls(&mut mocap);
     mocap.stop(0);
@@ -297,6 +300,31 @@ fn a_camera_that_is_early_late_or_gone_never_holds_anything_up() {
     let take = last(&home);
     assert!(take.camera.is_none() && take.problems.iter().any(|it| it.contains(".part")), "{:?}", take.problems);
     assert!(take.path("body.webm.part").is_file() && take.path("SHA256.json").is_file());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_phone_that_is_connected_again_holds_nothing_up() {
+    let home = folder("again");
+    let mut mocap = Mocap::new(home.clone());
+    mocap.address = Some(phone());
+    mocap.begin(Some(0), false);
+    until(&mut mocap, "a face", |it, _| it.face().is_some() && it.status().link == Link::On);
+    mocap.record(piece());
+    until(
+        &mut mocap,
+        "the phone",
+        |it, _| matches!(&it.phase, Phase::Counts { rolls: Some(take), .. } if take.phone.as_ref().is_some_and(|it| it.begins > 0.0)),
+    );
+    mocap.connect("127.0.0.1:1").unwrap();
+    until(&mut mocap, "zero", |_, news| news.contains(&News::Begins));
+    let began = Instant::now();
+    mocap.stop(0);
+    until(&mut mocap, "the end", |it, _| !it.is_saving());
+    assert!(began.elapsed() < Duration::from_secs(8));
+    let take = store::takes(&home, "Hall").remove(0);
+    assert!(take.phone.is_none() && take.problems.iter().any(|it| it.starts_with("iPhone")), "{:?}", take.problems);
+    mocap.quit(0);
     let _ = std::fs::remove_dir_all(&home);
 }
 

@@ -136,6 +136,7 @@ fn put(path: &Path, text: &[u8]) -> Result<()> {
     let mut out = fresh(&half)?;
     out.write_all(text)?;
     out.sync_all()?;
+    drop(out);
     fs::rename(&half, path).with_context(|| path.display().to_string())
 }
 
@@ -441,9 +442,14 @@ pub fn secret(home: &Path) -> Result<String> {
             return Ok(known.into());
         }
     }
-    let mut made = [0; 16];
-    getrandom::fill(&mut made).map_err(|why| anyhow::anyhow!("geen toeval: {why}"))?;
-    let made: String = made.iter().map(|it| format!("{it:02x}")).collect();
+    let made = chance()?;
     put(&path, made.as_bytes())?;
     Ok(made)
+}
+
+/// A name that nobody can guess.
+pub fn chance() -> Result<String> {
+    let mut made = [0; 16];
+    getrandom::fill(&mut made).map_err(|why| anyhow::anyhow!("geen toeval: {why}"))?;
+    Ok(made.iter().map(|it| format!("{it:02x}")).collect())
 }
