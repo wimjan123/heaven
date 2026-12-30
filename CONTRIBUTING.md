@@ -29,7 +29,7 @@ Run this before opening a pull request. It checks structure, formatting and clip
 tools/verify
 ```
 
-Without a Vulkan 1.3 GPU that supports ray queries and mesh shaders, use `tools/verify --cpu`. CI runs the same CPU tests from one build, the handling gate, and what a software card can do. **CI draws no pictures**, so whoever changes the renderer runs `tools/verify --full` on a real card.
+Without a Vulkan 1.3 GPU that supports ray queries and mesh shaders, use `tools/verify --cpu`. CI runs the same CPU tests in two jobs, the handling gate, and what a software card can do. **CI draws no pictures**, so whoever changes the renderer runs `tools/verify --full` on a real card.
 
 ## Licensing
 

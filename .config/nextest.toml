@@ -35,5 +35,7 @@ not (
     | package(heaven-bench) & binary(picture)
     | package(heaven-render) & test(=own::tests::no_light_is_too_bright_to_remember)
     | package(heaven-render) & test(=tests::only_materials_that_changed_go_to_the_card_again)
+    | package(heaven-gpu) & test(/keep::(tests::)?what_another_program_kept_stays$/)
+    | package(heaven-scene) & test(/library::tests::what_is_packed_side_by_side_arrives_as_one_by_one$/)
 )
 """

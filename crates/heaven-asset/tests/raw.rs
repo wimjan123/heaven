@@ -39,6 +39,7 @@ fn one_file_of_each_kind_reads_as_the_contract_says() {
             *old = path;
         }
     }
+    assert!(!seen.is_empty(), "no .heav files among the exports");
     for (kind, path) in &seen {
         let file = Blobs::open(path).unwrap();
         let origin: raw::Origin = file.header().unwrap();

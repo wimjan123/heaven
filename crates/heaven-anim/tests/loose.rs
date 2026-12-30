@@ -204,9 +204,11 @@ fn a_lock_of_hair_goes_along_with_a_cut() {
     hair.settle(&[Affine3A::IDENTITY], &Air::default(), 1.0);
     let hung: Vec<Vec3> = hair.points().iter().map(|p| Vec3::from_slice(&p.at)).collect();
     let away = Vec3::new(40.0, -300.0, 3.0);
+    let there: Vec<Vec3> = hung.iter().map(|p| *p + away).collect();
     for picture in 0..10 {
         hair.step(&[Affine3A::from_translation(away)], &Air::default(), PICTURE);
-        let off = hair.points().iter().zip(&hung).map(|(p, hung)| Vec3::from_slice(&p.at).distance(*hung + away)).fold(0.0, f32::max);
+        let now: Vec<Vec3> = hair.points().iter().map(|p| Vec3::from_slice(&p.at)).collect();
+        let off = furthest(&now, &there);
         assert!(off < 0.003, "picture {picture} after the cut is {:.1} mm off", off * 1e3);
     }
 }
@@ -244,7 +246,9 @@ fn a_braid_stays_a_braid() {
         let at = |g: usize, j: usize| Vec3::from_slice(&hair.points()[g * EACH + j].at);
         let grown = |g: usize, j: usize| Vec3::from(guides.points[g * EACH + j]);
         for (a, b, j) in (0..3).flat_map(|a| (0..a).flat_map(move |b| (2..EACH).map(move |j| (a, b, j)))) {
-            worst = worst.max((at(a, j).distance(at(b, j)) - grown(a, j).distance(grown(b, j))).abs());
+            let off = (at(a, j).distance(at(b, j)) - grown(a, j).distance(grown(b, j))).abs();
+            assert!(off.is_finite(), "picture {i}: the braid is nowhere");
+            worst = worst.max(off);
         }
     }
     println!("the locks of a braid move {:.1} mm to or from each other", worst * 1e3);
