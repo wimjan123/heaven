@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use glam::{Vec2, Vec3};
-use heaven_anim::{Human, Shell, Take, walk::Eyes};
+use glam::{Affine3A, Quat, Vec2, Vec3};
+use heaven_anim::{Boots, Human, LEFT, RIGHT, Shell, Take, walk::Eyes};
 use heaven_asset::{blob::Blobs, pack, raw, trail};
 use heaven_bake::{Store, axes};
 use heaven_clip::{Inputs, People};
@@ -74,6 +74,42 @@ fn known(human: &Human, name: &str) -> Option<u16> {
 /// Numbers that lie as 4, 8 or 12 in a row.
 fn rows<'a>(blobs: &'a Blobs, name: &str) -> Result<&'a [u16]> {
     bytemuck::try_cast_slice(blobs.bytes(name)?).map_err(|why| anyhow!("{name}: {why}"))
+}
+
+impl Cast {
+    /// The soles of what hangs hard from her feet, such as the shell of a ski boot: the file, its bone and how it lies on that one.
+    pub fn boots(&self, human: &Human, hard: &[(String, String, Affine3A)]) -> Boots {
+        let mut out = Boots::default();
+        for (asset, name, lies) in hard {
+            let Some(bone) = known(human, name) else { continue };
+            let Some(side) = [LEFT, RIGHT].into_iter().find(|side| [human.leg[*side].end, human.ball[*side]].contains(&bone)) else { continue };
+            let points = self.store.mesh(asset).and_then(|blobs| Ok(blobs.get::<[f32; 3]>("points")?.to_vec()));
+            match points {
+                Ok(points) => {
+                    let to = human.still.bone(bone).matrix() * *lies;
+                    out[side].extend(sole(points.into_iter().map(|it| to.transform_point3(it.into()))).into_iter().map(|it| (bone, it)));
+                }
+                Err(why) => trail::lost(format!("{asset} can go through the ground: {why:#}")),
+            }
+        }
+        out
+    }
+}
+
+/// The points of a sole that can be the first on the ground, whichever way it tilts.
+fn sole(points: impl Iterator<Item = Vec3>) -> Vec<Vec3> {
+    let points: Vec<Vec3> = points.collect();
+    let ways = (0..24).flat_map(|it| {
+        let around = Quat::from_rotation_z(it as f32 / 24.0 * std::f32::consts::TAU);
+        [0.05, 0.4, 0.9].map(|tilts| around * Vec3::new(tilts, 0.0, -1.0))
+    });
+    let mut out: Vec<Vec3> = Vec::new();
+    for way in ways {
+        if let Some(at) = points.iter().copied().max_by(|a, b| a.dot(way).total_cmp(&b.dot(way))).filter(|it| !out.contains(it)) {
+            out.push(at);
+        }
+    }
+    out
 }
 
 /// The points of something that somebody wears, each with the large bone that it goes along with the most.
@@ -192,10 +228,18 @@ impl People for Cast {
 
 #[cfg(test)]
 mod tests {
-    use heaven_anim::{AHEAD, LEFT, Spot, mannequin};
+    use heaven_anim::{AHEAD, Spot, mannequin};
     use heaven_asset::blob::Writer;
 
     use super::*;
+
+    #[test]
+    fn a_sole_is_what_can_touch_the_ground() {
+        // A box of a boot with a buckle on it and a point inside.
+        let corners = (0..8).map(|it| Vec3::new((it & 1) as f32 * 0.1, (it >> 1 & 1) as f32 * 0.3, (it >> 2) as f32 * 0.4));
+        let found = sole(corners.chain([Vec3::new(0.05, 0.1, 0.45), Vec3::new(0.05, 0.1, 0.1)]));
+        assert!(found.len() >= 4 && found.iter().all(|it| it.z == 0.0), "{found:?}");
+    }
 
     #[test]
     fn small_bones_go_along_with_the_large_one_that_they_are_named_after() {

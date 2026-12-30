@@ -33,8 +33,63 @@ pub struct Shell {
     rings: Vec<Ring>,
     /// How thick each thigh is.
     thighs: [f32; 2],
-    /// The middle of her head at rest and half of its size.
-    head: Option<(Vec3, Vec3)>,
+    /// Her head, with what she has on it.
+    head: Option<Round>,
+}
+
+/// So many ways from the middle of a head.
+const SIDES: usize = 64;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Round {
+    /// The middle at rest.
+    at: Vec3,
+    /// How far it goes each of [`side`].
+    far: [f32; SIDES],
+}
+
+/// Ways that are spread evenly over a ball.
+fn side(index: usize) -> Vec3 {
+    let high = 1.0 - (index as f32 + 0.5) * 2.0 / SIDES as f32;
+    let around = index as f32 * 2.399_963;
+    let wide = (1.0 - high * high).sqrt();
+    Vec3::new(around.cos() * wide, around.sin() * wide, high)
+}
+
+impl Round {
+    fn of(points: &[Vec3]) -> Option<Self> {
+        if points.len() < 20 {
+            return None;
+        }
+        // A bobble or a peak does not move the middle.
+        let half = |axis: usize| {
+            let mut all: Vec<f32> = points.iter().map(|it| it[axis]).collect();
+            all.sort_by(f32::total_cmp);
+            (all[all.len() / 20] + all[all.len() - 1 - all.len() / 20]) / 2.0
+        };
+        let at = Vec3::new(half(0), half(1), half(2));
+        let mut far = [0.0_f32; SIDES];
+        for point in points {
+            let off = *point - at;
+            let long = off.length();
+            for (index, far) in far.iter_mut().enumerate() {
+                if side(index).dot(off) > 0.95 * long {
+                    *far = far.max(long);
+                }
+            }
+        }
+        // Nothing is there where her neck is.
+        let least = far.iter().copied().filter(|it| *it > 0.0).fold(f32::INFINITY, f32::min);
+        Some(Self { at, far: far.map(|it| if it > 0.0 { it } else { least }) })
+    }
+
+    fn far(&self, way: Vec3) -> f32 {
+        let (sum, total) = self.far.iter().enumerate().fold((0.0, 0.0), |(sum, total), (index, far)| {
+            let weight = ((side(index).dot(way) - 1.0) * 30.0).exp();
+            (sum + far * weight, total + weight)
+        });
+        sum / total
+    }
 }
 
 /// Where on somebody a hand is: which way from the middle, as if that body were round, and how far it is off the skin, in metres.
@@ -86,15 +141,12 @@ impl Shell {
         let high = |bone: u16| human.still.bone(bone).at.z;
         // Each ring goes along with the bone that is below it.
         let carries = |z: f32| *trunk.iter().rev().find(|it| high(**it) <= z).unwrap_or(&human.pelvis);
-        let mut rings = around(&body, &carries);
-        let (min, max) = head.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(min, max), it| (min.min(*it), max.max(*it)));
-        let head = (head.len() > 20).then(|| ((min + max) / 2.0, (max - min) / 2.0));
-        rings.retain(|it| it.far.iter().all(|it| *it > 0.0));
+        let rings = around(&body, &carries);
         let thick = |mut it: Vec<f32>| {
             it.sort_by(f32::total_cmp);
             it.get(it.len() * 9 / 10).copied().unwrap_or(0.0)
         };
-        Self { rings, thighs: thighs.map(thick), head }
+        Self { rings, thighs: thighs.map(thick), head: Round::of(&head) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -135,15 +187,19 @@ impl Shell {
             let off = at - from.lerp(to, share);
             (self.thighs[side] + thick - off.length(), off.normalize_or(Vec3::NEG_Y))
         });
-        let head = self.head.map(|(middle, half)| {
+        let head = self.head.as_ref().map(|head| {
             let turn = human.turned(posed, human.head());
-            let local = turn.conjugate() * (at - self.head_at(human, posed, middle));
-            let half = half + Vec3::splat(thick);
-            let inside = (local / half).length();
+            let local = turn.conjugate() * (at - self.head_at(human, posed, head.at));
             let way = (local.normalize_or(Vec3::NEG_Y) * (1.1 - leans.length()).max(0.1) + leans).normalize_or(Vec3::NEG_Y);
-            // Where the line along that way leaves the round of her head.
-            let (a, b, c) = ((way / half).length_squared(), (way / half).dot(local / half), inside * inside - 1.0);
-            let goes = if inside < 1.0 { ((b * b - a * c).max(0.0).sqrt() - b) / a } else { 0.0 };
+            let mut goes = 0.0;
+            for _ in 0..12 {
+                let there = local + way * goes;
+                let missing = head.far(there.normalize_or(way)) + thick - there.length();
+                if missing <= 0.0 {
+                    break;
+                }
+                goes += missing.max(0.002);
+            }
             (goes, turn * way)
         });
         ring.into_iter().chain(thighs).chain(head).filter(|it| it.0 > 0.0).max_by(|a, b| a.0.total_cmp(&b.0))
@@ -167,10 +223,8 @@ impl Shell {
             let fits = ((high + 0.3) / 0.15).clamp(0.0, 1.0) * ((1.12 - high) / 0.15).clamp(0.0, 1.0);
             Some((middle + turn * (out * (ring.far(out) + PALM + off)).extend(0.0), belongs(off) * fits))
         });
-        let head = spot.head.zip(self.head).map(|((way, off), (middle, half))| {
-            let on = way * half;
-            let out = on + on.normalize_or(way) * (PALM + off);
-            (self.head_at(human, posed, middle) + human.turned(posed, human.head()) * out, belongs(off))
+        let head = spot.head.zip(self.head.as_ref()).map(|((way, off), head)| {
+            (self.head_at(human, posed, head.at) + human.turned(posed, human.head()) * way * (head.far(way) + PALM + off), belongs(off))
         });
         match (trunk, head) {
             (Some(a), Some(b)) if a.1 + b.1 > 1e-4 => Some(((a.0 * a.1 + b.0 * b.1) / (a.1 + b.1), a.1.max(b.1))),
@@ -345,6 +399,20 @@ fn around(points: &[Vec3], bone: &dyn Fn(f32) -> u16) -> Vec<Ring> {
                 let find = |by: usize| (1..WAYS).map(|it| (it, far[(way + it * by) % WAYS])).find(|it| it.1 > 0.0);
                 if let (Some((ahead, a)), Some((back, b))) = (find(1), find(WAYS - 1)) {
                     far[way] = (a * back as f32 + b * ahead as f32) / (ahead + back) as f32;
+                }
+            }
+        }
+        // Nothing lies in a hollow of hers, such as between her legs or between a coat and her back.
+        let hollow = far;
+        for (way, far) in far.iter_mut().enumerate() {
+            for before in 1..WAYS / 2 {
+                for after in 1..WAYS / 2 - before {
+                    let (a, b) = (hollow[(way + WAYS - before) % WAYS], hollow[(way + after) % WAYS]);
+                    let turn = |many: usize| (many as f32 / WAYS as f32 * TAU).sin();
+                    let below = a * turn(before) + b * turn(after);
+                    if below > 1e-6 {
+                        *far = far.max(a * b * turn(before + after) / below);
+                    }
                 }
             }
         }

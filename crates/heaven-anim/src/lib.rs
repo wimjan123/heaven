@@ -44,7 +44,7 @@ pub mod walk;
 pub mod watched;
 pub mod whole;
 
-pub use acted::{act, over, placed};
+pub use acted::{Boots, act, over, placed};
 pub use human::{AHEAD, FINGERS, Human, LEFT, RIGHT, heading};
 pub use limb::Limb;
 pub use mass::{BodyMass, Segment};

@@ -28,6 +28,8 @@ const SURE: f32 = 0.5;
 /// Radians that a hand and a foot turn at most against the bone that carries them. The points of both are the least steady ones.
 const HAND: f32 = 1.2;
 const FOOT: f32 = 0.9;
+/// Metres from the joints of a hand to its skin, and a little for what somebody has on who performs.
+const SKIN: f32 = 0.025;
 /// How far the tip of a nose is below the ears of somebody who looks straight ahead, for each metre that it is ahead of them.
 const DROPS: f32 = 0.25;
 /// Radians that a hand turns at most of which the camera sees every finger.
@@ -244,7 +246,8 @@ impl Watched {
                 let round = Vec2::new(local.x / (wide * 0.42), local.z / (wide * 0.33));
                 let far = round.length();
                 if far > 1e-3 {
-                    out.trunk = Some((local.y / high, round / far, Vec2::new(local.x, local.z).length() * (1.0 - 1.0 / far).max(0.0)));
+                    let off = Vec2::new(local.x, local.z).length() * (1.0 - 1.0 / far) - SKIN;
+                    out.trunk = Some((local.y / high, round / far, off.max(0.0)));
                 }
             }
             let ears = self.across(EAR).length();
@@ -253,11 +256,19 @@ impl Watched {
                 let round = local / (Vec3::new(0.55, 0.7, 0.85) * ears);
                 let far = round.length();
                 if far > 1e-3 {
-                    out.head = Some((round / far, local.length() * (1.0 - 1.0 / far).max(0.0)));
+                    out.head = Some((local.normalize_or(Vec3::Z), (local.length() * (1.0 - 1.0 / far) - SKIN).max(0.0)));
                 }
             }
             out
         })
+    }
+
+    /// How much both hands belong to each other, from 0 to 1.
+    pub fn together(&self) -> f32 {
+        if !self.sees(INDEX) || !self.sees(PINKY) {
+            return 0.0;
+        }
+        1.0 - ((self.palm(LEFT).distance(self.palm(RIGHT)) - 0.1) / 0.15).clamp(0.0, 1.0)
     }
 
     /// Lays each palm where it was on whoever performs, and two hands that touch each other together.
@@ -276,16 +287,16 @@ impl Watched {
                 move_to(pose, posed, side, by);
             }
         }
-        if !self.sees(INDEX) || !self.sees(PINKY) {
+        let near = self.together();
+        if near == 0.0 {
             return;
         }
         let theirs = frame(self.across(SHOULDER), self.up());
         let hers = frame(posed.bone(human.arm[LEFT].root).at - posed.bone(human.arm[RIGHT].root).at, human.turned(posed, human.chest()) * Vec3::Z);
         let apart = self.palm(LEFT) - self.palm(RIGHT);
-        let far = ((apart.length() - 0.1) / 0.15).clamp(0.0, 1.0);
-        if let Some((theirs, hers)) = theirs.zip(hers).filter(|_| far < 1.0) {
+        if let Some((theirs, hers)) = theirs.zip(hers) {
             let wanted = hers * theirs.conjugate() * apart;
-            let by = (wanted - (palm(posed, LEFT) - palm(posed, RIGHT))) * (1.0 - far) / 2.0;
+            let by = (wanted - (palm(posed, LEFT) - palm(posed, RIGHT))) * near / 2.0;
             move_to(pose, posed, LEFT, by);
             move_to(pose, posed, RIGHT, -by);
         }

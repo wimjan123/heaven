@@ -1287,7 +1287,10 @@ impl Stage {
         if let Some(acted) = &live.acted {
             if self.take.as_ref().is_none_or(|it| it.0 != index || !Arc::ptr_eq(&it.1, &acted.seen) || it.2 != worn) {
                 let rows: Vec<_> = acted.seen.rows.iter().map(|it| (it.1, it.2)).collect();
-                self.take = Some((index, acted.seen.clone(), worn, heaven_anim::act(human, &rows, acted.seen.fps, lift, shell)));
+                let hard = body.iter().flat_map(|it| &it.person.worn).filter(|it| it.visible);
+                let hard: Vec<_> = hard.filter_map(|it| it.hangs.as_ref().map(|(bone, lies)| (it.asset.clone(), bone.clone(), *lies))).collect();
+                let boots = self.people.boots(human, &hard);
+                self.take = Some((index, acted.seen.clone(), worn, heaven_anim::act(human, &rows, acted.seen.fps, lift, shell, &boots)));
             }
             let Some((.., take)) = &self.take else { return };
             take.fill((acted.second - acted.seen.rows[0].0).max(0.0) as f32, &mut pose);
