@@ -134,6 +134,7 @@ pub struct RegieApp {
     pub status: String,
     pub dirty: bool,
     pub audio_available: bool,
+    pub audio_pending: bool,
     pub audio_tip: String,
 
     pub frame: u32,
@@ -268,6 +269,7 @@ impl RegieApp {
             status: "Scène laden…".into(),
             dirty: false,
             audio_available,
+            audio_pending: false,
             audio_tip,
             frame: 0,
             quality: Preview::Fast,
@@ -443,6 +445,7 @@ impl RegieApp {
         self.stop_settle();
         self.pause(false);
         self.audio.clear();
+        self.audio_pending = false;
         self.generation += 1;
         self.deleted.clear();
         self.pending_note = None;
@@ -572,7 +575,7 @@ impl RegieApp {
             if failed || self.view.is_some() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -585,7 +588,7 @@ impl RegieApp {
                 self.loading_message = format!("{}\n\n{text}", self.scene_name());
                 true
             }
-            RenderEvent::Ready { generation, plan, audio, audio_error } => {
+            RenderEvent::Ready { generation, plan, audio, audio_error, audio_pending } => {
                 if generation != self.generation {
                     return false;
                 }
@@ -593,12 +596,17 @@ impl RegieApp {
                 self.timeline_length = plan.frames.max(1) as f32;
                 self.performer = self.performer.take().filter(|it| plan.people.contains(it)).or_else(|| plan.people.first().cloned());
                 self.plan = Some(plan);
+                self.audio_pending = audio_pending;
                 if let Some(samples) = audio
                     && self.audio.is_available()
                 {
                     self.audio.set_track(samples);
                     self.audio_available = true;
                     self.audio_tip = "Geluid aan of uit".into();
+                } else if audio_pending {
+                    self.audio.clear();
+                    self.audio_available = false;
+                    self.audio_tip = "Geluid laden…".into();
                 } else {
                     self.audio.clear();
                     self.audio_available = false;
@@ -607,6 +615,37 @@ impl RegieApp {
                 }
                 self.frame = 0;
                 self.send_draw(0, true);
+                true
+            }
+            RenderEvent::AudioReady { generation, audio, audio_error } => {
+                if generation != self.generation {
+                    return false;
+                }
+                self.audio_pending = false;
+                if let Some(samples) = audio
+                    && self.audio.is_available()
+                {
+                    self.audio.set_track(samples);
+                    self.audio_available = true;
+                    self.audio_tip = "Geluid aan of uit".into();
+                    if self.playing
+                        && let Some(plan) = &self.plan
+                    {
+                        let fps = plan.fps.max(1) as f64;
+                        self.audio.set_rate(self.playback_rate());
+                        self.audio.set_muted(self.muted);
+                        self.audio.seek_seconds(f64::from(self.frame) / fps);
+                        self.audio.set_playing(true);
+                    }
+                    if self.view.is_some() && self.status == "Geluid niet beschikbaar" {
+                        self.status = if !self.entries().is_empty() { "Lokaal opgeslagen".into() } else { "Klaar".into() };
+                    }
+                } else {
+                    self.audio.clear();
+                    self.audio_available = false;
+                    self.audio_tip =
+                        audio_error.or_else(|| self.audio.device_error().map(ToString::to_string)).unwrap_or_else(|| "Geluid niet beschikbaar".into());
+                }
                 true
             }
             RenderEvent::Frame { generation, request, shot, pixels, distance } => {
@@ -638,7 +677,7 @@ impl RegieApp {
                     }
                 }
                 if self.view.is_none() {
-                    self.status = if !self.audio_available {
+                    self.status = if !self.audio_available && !self.audio_pending {
                         "Geluid niet beschikbaar".into()
                     } else if !self.entries().is_empty() {
                         "Lokaal opgeslagen".into()

@@ -196,7 +196,13 @@ mod tests {
 
     impl RenderBackend for MockBackend {
         fn open_scene(&mut self, generation: u64, _scene: &str) {
-            self.events.push_back(RenderEvent::Ready { generation, plan: self.plan.clone(), audio: None, audio_error: Some("silent".into()) });
+            self.events.push_back(RenderEvent::Ready {
+                generation,
+                plan: self.plan.clone(),
+                audio: None,
+                audio_error: Some("silent".into()),
+                audio_pending: false,
+            });
         }
 
         fn request_draw(&mut self, req: DrawRequest) {

@@ -87,7 +87,8 @@ pub struct DrawRequest {
 #[derive(Clone, Debug)]
 pub enum RenderEvent {
     Progress { generation: u64, text: String },
-    Ready { generation: u64, plan: PlanSummary, audio: Option<Arc<Vec<[f32; 2]>>>, audio_error: Option<String> },
+    Ready { generation: u64, plan: PlanSummary, audio: Option<Arc<Vec<[f32; 2]>>>, audio_error: Option<String>, audio_pending: bool },
+    AudioReady { generation: u64, audio: Option<Arc<Vec<[f32; 2]>>>, audio_error: Option<String> },
     Frame { generation: u64, request: Box<DrawRequest>, shot: ShotInfo, pixels: Arc<[u8]>, distance: Option<f32> },
     Failed { generation: u64, message: String },
 }
@@ -128,6 +129,8 @@ struct SharedWorker {
     events: Mutex<VecDeque<RenderEvent>>,
     waker: Mutex<Option<Waker>>,
     vram_bytes: AtomicU64,
+    active_audio_gen: AtomicU64,
+    cached_audio: Mutex<std::collections::HashMap<(String, String), Arc<Vec<[f32; 2]>>>>,
 }
 
 impl SharedWorker {
@@ -156,6 +159,8 @@ impl GpuBackend {
             events: Mutex::new(VecDeque::new()),
             waker: Mutex::new(None),
             vram_bytes: AtomicU64::new(0),
+            active_audio_gen: AtomicU64::new(0),
+            cached_audio: Mutex::new(std::collections::HashMap::new()),
         });
         let worker_shared = shared.clone();
         let handle = thread::Builder::new()
@@ -251,58 +256,84 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
 
         if let Some((generation, scene)) = open_job {
             active_gen = generation;
+            shared.active_audio_gen.store(generation, Ordering::Release);
             active_scene = None;
             last = None;
             summary = None;
+            // Start prepare_scene immediately as an asynchronous OS child process so Vulkan/Session/DLSS
+            // initialization runs concurrently while prepare_scene checks or updates scene inputs.
+            let mut prep_child: Option<(std::process::Child, std::path::PathBuf, String)> = None;
             if let Some((program, args)) = prepare_scene.split_first() {
-                let _s_prep = trace::span_detail("worker", "worker.prepare_scene", || scene.clone());
                 shared.push_event(RenderEvent::Progress { generation, text: "De bewegingen en de tijdlijn voorbereiden…".into() });
                 let log_path = std::env::temp_dir().join(format!("heaven-regie-prepare-{}-{generation}.log", std::process::id()));
                 let stderr_cfg = match std::fs::File::create(&log_path) {
                     Ok(file) => std::process::Stdio::from(file),
                     Err(_) => std::process::Stdio::null(),
                 };
-                let child = std::process::Command::new(program)
+                match std::process::Command::new(program)
                     .args(args)
                     .arg(&scene)
                     .current_dir(&host.root)
                     .stdout(std::process::Stdio::null())
                     .stderr(stderr_cfg)
-                    .spawn();
+                    .spawn()
+                {
+                    Ok(child) => prep_child = Some((child, log_path, program.clone())),
+                    Err(why) => {
+                        let _ = std::fs::remove_file(&log_path);
+                        shared.push_event(RenderEvent::Failed { generation, message: format!("Kan {program} niet starten: {why}") });
+                        continue;
+                    }
+                }
+            }
+            if session.is_none() || atlas.is_none() {
+                let init_res = ensure_session_and_atlas(&host, &mut session, &mut atlas);
+                if let Err(why) = init_res {
+                    if let Some((mut child, log_path, _)) = prep_child.take() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&log_path);
+                    }
+                    shared.push_event(RenderEvent::Failed { generation, message: format!("{why:#}") });
+                    continue;
+                }
+            }
+            if let Some((mut child, log_path, program)) = prep_child.take() {
+                let _s_prep = trace::span_detail("worker", "worker.prepare_scene_wait", || scene.clone());
                 let mut prepared_ok = false;
-                match child {
-                    Ok(mut child) => loop {
-                        let (quit, superseded) = shared.mailbox.lock().map_or((true, false), |b| (b.quit, b.open.is_some()));
-                        if quit || superseded {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            let _ = std::fs::remove_file(&log_path);
-                            if quit {
-                                return;
-                            }
+                let mut polls = 0u32;
+                loop {
+                    let (quit, superseded) = shared.mailbox.lock().map_or((true, false), |b| (b.quit, b.open.is_some()));
+                    if quit || superseded {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&log_path);
+                        if quit {
+                            return;
+                        }
+                        break;
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) if status.success() => {
+                            prepared_ok = true;
                             break;
                         }
-                        match child.try_wait() {
-                            Ok(Some(status)) if status.success() => {
-                                prepared_ok = true;
-                                break;
-                            }
-                            Ok(Some(status)) => {
-                                let raw = std::fs::read_to_string(&log_path).unwrap_or_default();
-                                let stderr = raw.trim();
-                                let message = if stderr.is_empty() { format!("Voorbereiden van {scene} mislukt (exit {status}).") } else { stderr.to_string() };
-                                shared.push_event(RenderEvent::Failed { generation, message });
-                                break;
-                            }
-                            Ok(None) => thread::sleep(std::time::Duration::from_millis(25)),
-                            Err(why) => {
-                                shared.push_event(RenderEvent::Failed { generation, message: format!("Wachten op {program} mislukt: {why}") });
-                                break;
-                            }
+                        Ok(Some(status)) => {
+                            let raw = std::fs::read_to_string(&log_path).unwrap_or_default();
+                            let stderr = raw.trim();
+                            let message = if stderr.is_empty() { format!("Voorbereiden van {scene} mislukt (exit {status}).") } else { stderr.to_string() };
+                            shared.push_event(RenderEvent::Failed { generation, message });
+                            break;
                         }
-                    },
-                    Err(why) => {
-                        shared.push_event(RenderEvent::Failed { generation, message: format!("Kan {program} niet starten: {why}") });
+                        Ok(None) => {
+                            polls += 1;
+                            let ms = if polls < 25 { 2 } else { 10 };
+                            thread::sleep(std::time::Duration::from_millis(ms));
+                        }
+                        Err(why) => {
+                            shared.push_event(RenderEvent::Failed { generation, message: format!("Wachten op {program} mislukt: {why}") });
+                            break;
+                        }
                     }
                 }
                 let _ = std::fs::remove_file(&log_path);
@@ -313,7 +344,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
             shared.push_event(RenderEvent::Progress { generation, text: "Scène en geluid laden. De eerste keer kan dit enkele minuten duren.".into() });
             let open_res = {
                 let _s_open = trace::span_detail("worker", "worker.open_scene", || scene.clone());
-                open_scene_on_session(&host, &mut session, &mut atlas, &mut cached_summaries, &scene)
+                open_scene_on_session(&host, &mut session, &mut atlas, &mut cached_summaries, &shared, generation, &scene)
             };
             if let Some(sess) = session.as_ref() {
                 let vram = sess.gpu.memory();
@@ -321,11 +352,11 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                 trace::counter("vram_mib", vram >> 20);
             }
             match open_res {
-                Ok((plan, audio, audio_error)) => {
+                Ok((plan, audio, audio_error, audio_pending)) => {
                     active_scene = Some(scene);
                     summary = Some(plan.clone());
                     trace::instant("worker", "worker.event_ready", "");
-                    shared.push_event(RenderEvent::Ready { generation, plan, audio, audio_error });
+                    shared.push_event(RenderEvent::Ready { generation, plan, audio, audio_error, audio_pending });
                 }
                 Err(why) => {
                     shared.push_event(RenderEvent::Failed { generation, message: format!("{why:#}") });
@@ -376,13 +407,8 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
     }
 }
 
-fn open_scene_on_session(
-    host: &Host,
-    session: &mut Option<Session>,
-    atlas: &mut Option<Atlas>,
-    cached_summaries: &mut std::collections::HashMap<String, PlanSummary>,
-    scene: &str,
-) -> Result<(PlanSummary, Option<Arc<Vec<[f32; 2]>>>, Option<String>)> {
+fn ensure_session_and_atlas(host: &Host, session: &mut Option<Session>, atlas: &mut Option<Atlas>) -> Result<()> {
+    let _span = trace::span("open", "open.ensure_session");
     if session.is_none() {
         let (size, settle) = Preview::Fast.settings();
         let shot = Shot { size, settle, asked: true, sized: true, times: false, out: None };
@@ -390,16 +416,37 @@ fn open_scene_on_session(
             let _s = trace::span("open", "open.gpu_new");
             Gpu::new(None)?
         };
-        let sess = {
+        let mut sess = {
             let _s = trace::span("open", "open.session_new");
             Session::new_with_sharpest(host, gpu, &shot, 1024)?
         };
+        if let Ok((gpu, renderer)) = sess.renderer() {
+            if renderer.readbacks.available() + renderer.readbacks.pending() < READBACK_SLOTS {
+                let _s = trace::span("open", "open.readbacks_alloc");
+                renderer.readbacks = Readbacks::new(gpu, MAX_SIZE, READBACK_SLOTS)?;
+            }
+            // Pre-initialize tracing + DLSS during startup overlap (when shaders are already warm).
+            renderer.warm_trace(gpu, true)?;
+        }
         *session = Some(sess);
     }
     if atlas.is_none() {
         let _s = trace::span("open", "open.atlas_open");
         *atlas = Some(Atlas::open(&host.root.join("BuildData"))?);
     }
+    Ok(())
+}
+
+fn open_scene_on_session(
+    host: &Host,
+    session: &mut Option<Session>,
+    atlas: &mut Option<Atlas>,
+    cached_summaries: &mut std::collections::HashMap<String, PlanSummary>,
+    shared: &Arc<SharedWorker>,
+    generation: u64,
+    scene: &str,
+) -> Result<(PlanSummary, Option<Arc<Vec<[f32; 2]>>>, Option<String>, bool)> {
+    ensure_session_and_atlas(host, session, atlas)?;
     let sess = session.as_mut().context("missing render session")?;
     let open = {
         let _s = trace::span_detail("open", "open.sess_stage", || scene.to_owned());
@@ -426,15 +473,37 @@ fn open_scene_on_session(
         cached_summaries.insert(scene.to_owned(), summary.clone());
         summary
     };
+    let cache_key = (scene.to_owned(), summary.key.clone());
+    if let Some(cached_audio) = shared.cached_audio.lock().ok().and_then(|map| map.get(&cache_key).cloned()) {
+        return Ok((summary, Some(cached_audio), None, false));
+    }
     let duration = f64::from(open.stage.plan.frames()) / open.stage.plan.fps();
-    let (audio, audio_error) = {
-        let _s = trace::span("open", "open.sound_film");
-        match sound::film(&open.stage.plan, 0.0..duration) {
-            Ok(samples) => (Some(Arc::new(samples)), None),
-            Err(why) => (None, Some(format!("{why:#}"))),
-        }
+    let score_res = {
+        let _s = trace::span("open", "open.sound_score");
+        sound::Score::open_film(&open.stage.plan)
     };
-    Ok((summary, audio, audio_error))
+    match score_res {
+        Ok(score) => {
+            let score = Arc::new(score);
+            let shared_audio = Arc::clone(shared);
+            let _ = thread::Builder::new().name("heaven-regie-audio".into()).spawn(move || {
+                let _s = trace::span_detail("audio", "audio.mix_film", || cache_key.0.clone());
+                if shared_audio.active_audio_gen.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                let samples = Arc::new(sound::mix_film(&score, 0.0..duration));
+                if let Ok(mut map) = shared_audio.cached_audio.lock() {
+                    map.insert(cache_key, Arc::clone(&samples));
+                }
+                if shared_audio.active_audio_gen.load(Ordering::Acquire) == generation {
+                    trace::instant("audio", "audio.event_ready", "");
+                    shared_audio.push_event(RenderEvent::AudioReady { generation, audio: Some(samples), audio_error: None });
+                }
+            });
+            Ok((summary, None, None, true))
+        }
+        Err(why) => Ok((summary, None, Some(format!("{why:#}")), false)),
+    }
 }
 
 /// Compare consecutive camera views using velocity continuity so smooth high-speed

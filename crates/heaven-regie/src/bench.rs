@@ -185,6 +185,19 @@ pub fn run_script(spec_path: &Path, state: RegieApp, process_start: Instant) -> 
                     |app| app.view.is_some() && !app.in_flight && app.queued_draw.is_none() && app.settle_left == 0,
                 )?;
                 let settled_ms = process_start.elapsed().as_secs_f64() * 1000.0;
+                if ok && rt.state.audio_pending {
+                    let _ = wait_until(
+                        &mut rt,
+                        process_start,
+                        timeout,
+                        |app, ms| {
+                            if audio_ms.is_none() && app.audio_available {
+                                audio_ms = Some(ms);
+                            }
+                        },
+                        |app| !app.audio_pending,
+                    );
+                }
                 let vram_mib = rt.state.backend.vram_bytes() as f64 / (1024.0 * 1024.0);
                 peak_vram_mib = peak_vram_mib.max(vram_mib);
                 save_if_asked(save_png.as_deref(), &rt.state)?;
@@ -233,6 +246,19 @@ pub fn run_script(spec_path: &Path, state: RegieApp, process_start: Instant) -> 
                     |app| app.view.is_some() && !app.in_flight && app.queued_draw.is_none() && app.settle_left == 0,
                 )?;
                 let settled_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if ok && rt.state.audio_pending {
+                    let _ = wait_until(
+                        &mut rt,
+                        t0,
+                        timeout,
+                        |app, ms| {
+                            if audio_ms.is_none() && app.audio_available {
+                                audio_ms = Some(ms);
+                            }
+                        },
+                        |app| !app.audio_pending,
+                    );
+                }
                 let vram_mib = rt.state.backend.vram_bytes() as f64 / (1024.0 * 1024.0);
                 peak_vram_mib = peak_vram_mib.max(vram_mib);
                 save_if_asked(save_png.as_deref(), &rt.state)?;

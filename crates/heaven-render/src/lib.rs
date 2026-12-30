@@ -369,6 +369,10 @@ impl Tracing {
     }
 
     fn new(gpu: &mut Gpu, shaders: &mut Shaders, assets: &Path, size: [u32; 2], settle: Settle, camera: &Camera) -> Result<Self> {
+        Self::new_with_lens(gpu, shaders, assets, size, settle, Self::uses_lens(camera, size))
+    }
+
+    fn new_with_lens(gpu: &mut Gpu, shaders: &mut Shaders, assets: &Path, size: [u32; 2], settle: Settle, with_lens: bool) -> Result<Self> {
         let _span = heaven_asset::trace::span("render", "render.tracing_new");
         let share = match settle {
             Settle::Network(q) | Settle::Own(q) => q.share(),
@@ -377,7 +381,7 @@ impl Tracing {
         let small = size.map(|it| ((it as f32 * share).round() as u32).max(8));
         let (pictures, clean, bloom, smoke_half, lens) = {
             let _s = heaven_asset::trace::span("render", "render.transient");
-            transient(gpu, small, size, Self::uses_lens(camera, size))?
+            transient(gpu, small, size, with_lens)?
         };
         let passes = {
             let _s = heaven_asset::trace::span("render", "render.compile_passes");
@@ -1278,6 +1282,33 @@ impl Renderer {
         // Somebody can write all of it while the shaders compile, and then this program has the wrong ones already.
         self.foreign = own(&self.folder).is_err();
         Ok(changed? || (self.tracing.is_some() && self.stale()))
+    }
+
+    /// Pre-initialize the tracing state, hair shaders, and DLSS network ahead of the first frame
+    /// (for example while an external scene preparation step runs in parallel).
+    pub fn warm_trace(&mut self, gpu: &mut Gpu, with_lens: bool) -> Result<()> {
+        let _span = heaven_asset::trace::span("render", "render.warm_trace");
+        if self.tracing.is_none() {
+            {
+                let _s = heaven_asset::trace::span("render", "render.hairs_prepare");
+                self.hairs.prepare(gpu, &mut self.shaders)?;
+            }
+            self.tracing = Some(Box::new(Tracing::new_with_lens(gpu, &mut self.shaders, &self.assets, self.size, self.settle, with_lens)?));
+        }
+        if matches!(self.settle, Settle::Network(_)) && self.network.is_none() && self.alone.is_none() {
+            let _s = heaven_asset::trace::span("render", "render.dlss_new");
+            match dlss::Dlss::new(gpu) {
+                Ok(mut network) => {
+                    network.preset = self.dlss_preset as u32;
+                    if let Some(trace) = &self.tracing {
+                        trace.passes.repaint.ensure(gpu)?;
+                    }
+                    self.network = Some(network);
+                }
+                Err(why) => self.alone = Some(format!("{why:#}")),
+            }
+        }
+        Ok(())
     }
 
     /// Create the pipelines ahead of a visible plume, without reserving the volume textures.
