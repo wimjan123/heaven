@@ -1,5 +1,6 @@
 //! Headless/live UI preview for `heaven-regie` without requiring game assets.
 //! Run `-- --snap /tmp/regie-feedback.png --settle` or `-- --scene camera --snap /tmp/regie-camera.png --settle`.
+//! `-- --scene mocap` looks for a real phone and offers the real page for a camera, with recordings in a folder that is gone afterwards.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -13,6 +14,10 @@ use heaven_regie::{
     app::{RegieApp, SidebarTab},
     audio::AudioPlayer,
     engine::{DrawRequest, RenderBackend, RenderEvent},
+    mocap::{
+        Mocap,
+        store::{FaceFile, Take},
+    },
     model::{BeatSummary, BridgeSummary, CameraPose, CutSummary, LensPose, make_note, save_annotated_png},
     view,
 };
@@ -42,6 +47,7 @@ impl SyntheticBackend {
                     BeatSummary { id: "decision".into(), start: 1500, end: 2100, kind: "Choice".into() },
                     BeatSummary { id: "departure".into(), start: 2100, end: 3600, kind: "Cue".into() },
                 ],
+                people: vec!["Ann".into(), "Bo".into()],
                 bridges: vec![BridgeSummary { from: 3, to: 4, start: 2050, end: 2100 }],
                 cuts: vec![
                     CutSummary { frame: 0, directed: true, fov: 75.0, eyes: false },
@@ -126,6 +132,7 @@ fn build_state() -> RegieApp {
         still: true,
         quality: heaven_regie::Preview::Normal,
         measure: None,
+        face: None,
     });
     let config = Config {
         game: "Heaven Preview".into(),
@@ -159,10 +166,25 @@ fn scene_camera(app: &mut RegieApp) {
     app.set_camera(Adjustment { right: 0.45, forward: 1.72, up: 0.06, pan: 15.0, tilt: 1.8, focus: 3.2, ..Adjustment::default() });
 }
 
+fn scene_mocap(app: &mut RegieApp) {
+    let home = app.folder.join("MotionCapture");
+    for (seconds, note) in [(4.2, ""), (12.6, "Neem vooral de glimlach aan het eind over.")] {
+        let face = Some(FaceFile { file: "face.csv".into(), fps: 60, frames: 1, metahuman: true, ..FaceFile::default() });
+        let about = Take { scene: "Opening".into(), who: Some("Ann".into()), seconds, fps: 30, begin: 600, face, note: note.into(), ..Take::default() };
+        let take = Take::begin(&home, about).unwrap();
+        take.save().unwrap();
+    }
+    app.mocap = Mocap::new(home);
+    app.active_area = None;
+    app.performer = Some("Ann".into());
+    app.set_tab(SidebarTab::Mocap);
+    app.select_take(app.takes.first().map(|it| it.id.clone()));
+}
+
 fn main() {
     let spec = AppSpec {
         min_size: Some((1020.0, 660.0)),
-        scenes: &[("camera", scene_camera)],
+        scenes: &[("camera", scene_camera), ("mocap", scene_mocap)],
         setup: Some(|s: &mut RegieApp, waker| s.setup(waker)),
         poll: Some(|s: &mut RegieApp, now, tx| s.poll(now, tx)),
         on_key: Some(|s: &mut RegieApp, ev, tx| s.on_key_down(ev, tx)),

@@ -1,0 +1,73 @@
+//! A face that somebody performs right now in front of a camera, on one of the cast. It replaces the face of the staging, and the head
+//! turns on top of how she was staged.
+
+use std::collections::BTreeMap;
+
+use glam::Quat;
+use heaven_anim::{AHEAD, Human, Pose, heading};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Performed {
+    /// Her name in the cast.
+    pub who: String,
+    /// From 0 to 1, by the whole name of the control.
+    pub curves: BTreeMap<String, f32>,
+    /// How the head is turned against one that looks straight ahead, for somebody who faces [`AHEAD`].
+    pub head: Quat,
+}
+
+impl Performed {
+    /// Every control of a face that a camera sees is hers now. The others rest, and so does what the voice asks of her mouth.
+    pub(crate) fn lay(&self, controls: &[String], face: &mut [f32]) {
+        for (name, value) in controls.iter().zip(face).filter(|it| it.0.starts_with("CTRL_expressions_")) {
+            *value = self.curves.get(name).map_or(0.0, |it| it.clamp(0.0, 1.0));
+        }
+    }
+
+    /// Each bone of the neck carries on what the ones below it began.
+    pub(crate) fn turn(&self, human: &Human, pose: &mut Pose) {
+        let mut posed = human.place(pose);
+        let was: Vec<Quat> = human.neck.iter().map(|bone| posed.bone(*bone).turn).collect();
+        // Which way she stands in the place, because the camera knows nothing of that.
+        let ahead = human.turned(&posed, human.chest()) * AHEAD;
+        let stands = Quat::from_rotation_z(heading(ahead) - heading(AHEAD));
+        for (index, (bone, was)) in human.neck.iter().zip(was).enumerate() {
+            let share = Quat::IDENTITY.slerp(self.head, (index + 1) as f32 / human.neck.len() as f32);
+            human.stand(pose, &posed, *bone, stands * share * stands.conjugate() * was);
+            pose.place(&human.skeleton, &mut posed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use heaven_anim::mannequin;
+
+    use super::*;
+
+    #[test]
+    fn the_head_goes_all_the_way_whichever_way_she_stands() {
+        let human = mannequin::human();
+        for yaw in [0.0, 1.3, -2.6] {
+            let mut pose = human.skeleton.rest();
+            let root = pose.bone(human.root);
+            root.turn = Quat::from_rotation_z(yaw) * root.turn;
+            let before = human.turned(&human.place(&pose), human.head()) * AHEAD;
+            // Half a radian to her left, and a little up.
+            let head = Quat::from_rotation_z(0.5) * Quat::from_rotation_x(-0.2);
+            Performed { head, ..Performed::default() }.turn(&human, &mut pose);
+            let after = human.turned(&human.place(&pose), human.head()) * AHEAD;
+            assert!(((heading(after) - heading(before) - 0.5).cos() - 1.0).abs() < 1e-3, "at {yaw}");
+            assert!((after.z - before.z - 0.2).abs() < 0.03, "at {yaw}: {} to {}", before.z, after.z);
+        }
+    }
+
+    #[test]
+    fn only_controls_of_the_face_are_replaced() {
+        let controls = ["CTRL_expressions_jawOpen", "CTRL_expressions_eyeBlinkL", "other"].map(String::from);
+        let mut face = [0.2, 0.9, 0.4];
+        let curves = BTreeMap::from([("CTRL_expressions_jawOpen".to_owned(), 1.4)]);
+        Performed { curves, ..Performed::default() }.lay(&controls, &mut face);
+        assert_eq!(face, [1.0, 0.0, 0.4]);
+    }
+}

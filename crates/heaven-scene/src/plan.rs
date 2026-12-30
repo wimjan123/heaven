@@ -407,6 +407,17 @@ impl Plan {
         &self.controls
     }
 
+    /// Makes room for controls that nothing of the plan moves, such as those of somebody who performs live. Says whether any was new.
+    pub(crate) fn learn<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) -> bool {
+        let before = self.controls.len();
+        for name in names {
+            if !self.controls.iter().any(|it| it == name) {
+                self.controls.push(name.to_owned());
+            }
+        }
+        self.controls.len() > before
+    }
+
     /// Name, shape and material of each thing. The material is empty when the shape brings its own.
     pub fn things(&self) -> impl ExactSizeIterator<Item = (&str, &str, &str)> {
         self.props.iter().map(|prop| (prop.row.name.as_str(), prop.row.mesh.as_str(), prop.row.material.as_str()))

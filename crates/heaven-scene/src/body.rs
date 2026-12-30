@@ -465,6 +465,13 @@ impl Body {
         Some((eyes - Vec3::Z * 0.072 + ahead * 0.03, ahead))
     }
 
+    /// The numbers of the face come in for these controls from now on.
+    pub(crate) fn follows(&mut self, controls: &[String]) {
+        if let Some(face) = &mut self.face {
+            face.controls = face.rig.bind(controls.iter().map(String::as_str));
+        }
+    }
+
     pub(crate) fn shows_head(&self, moment: &plan::Person, lens: Option<Vec3>) -> bool {
         moment.head || lens.zip(self.eyes()).is_some_and(|(lens, eyes)| lens.distance(eyes) > AWAY)
     }

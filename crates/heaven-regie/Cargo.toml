@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 heaven-asset.workspace = true
+heaven-clip.workspace = true
 heaven-game.workspace = true
 heaven-gpu.workspace = true
 heaven-play.workspace = true
@@ -17,10 +18,18 @@ heaven-scene.workspace = true
 rune.workspace = true
 anyhow.workspace = true
 cpal = "0.18"
+getrandom = "0.4"
 glam.workspace = true
+jiff = "1"
+md-5 = "0.11"
 png = "0.18"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
+zune-jpeg = "0.5"
+
+[dev-dependencies]
+heaven-anim.workspace = true
 
 [lints]
 workspace = true

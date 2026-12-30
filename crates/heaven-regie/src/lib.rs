@@ -4,6 +4,7 @@
 pub mod app;
 pub mod audio;
 pub mod engine;
+pub mod mocap;
 pub mod model;
 pub mod view;
 
@@ -107,6 +108,7 @@ pub fn run(host: &Host, mut config: Config) -> Result<()> {
             if s.dirty {
                 s.persist();
             }
+            s.mocap.quit(s.frame);
             s.audio.clear();
             s.backend.shutdown();
         });
@@ -155,6 +157,7 @@ mod tests {
                         BeatSummary { id: "door".into(), start: 32, end: 116, kind: "Cue".into() },
                     ],
                     bridges: vec![BridgeSummary { from: 1, to: 0, start: 118, end: 130 }],
+                    people: vec!["A".into(), "B".into()],
                     cuts: vec![
                         CutSummary { frame: 0, directed: true, fov: 75.0, eyes: false },
                         CutSummary { frame: 40, directed: true, fov: 50.0, eyes: false },

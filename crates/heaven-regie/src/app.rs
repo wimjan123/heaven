@@ -13,7 +13,11 @@ use rune::{ClipboardContent, Drag, Key, KeyEvent, Mods, Phase, PointerButton, Te
 
 use crate::{
     audio::AudioPlayer,
-    engine::{DrawRequest, RenderBackend, RenderEvent},
+    engine::{DrawRequest, LiveFace, RenderBackend, RenderEvent},
+    mocap::{
+        Mocap, News, Piece,
+        store::{self, Take, Track},
+    },
     model::{
         Adjustment, CameraPose, Config, Note, PlanSummary, Preview, SceneInfo, ShotInfo, Stand, export_bundle, make_note, read_notes, save_annotated_png,
         save_notes, world_up,
@@ -26,6 +30,7 @@ pub const PLAYBACK_RATES: [f32; 5] = [0.25, 0.5, 1.0, 1.5, 2.0];
 pub enum SidebarTab {
     Feedback,
     Camera,
+    Mocap,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +39,23 @@ pub enum OpenMenu {
     Quality,
     Rate,
     Beat,
+    Performer,
+}
+
+/// What the big picture shows while somebody records motion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MocapView {
+    #[default]
+    Scene,
+    Camera,
+}
+
+/// A recording that plays on its character.
+pub struct Replay {
+    pub id: String,
+    begin: u32,
+    end: u32,
+    track: Track,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +146,24 @@ pub struct RegieApp {
     pub pending_note: Option<PendingNote>,
     pub open_menu: Option<OpenMenu>,
     pub last_clipboard: Option<String>,
+
+    pub mocap: Mocap,
+    pub mocap_view: MocapView,
+    /// Who of the cast has the live face.
+    pub performer: Option<String>,
+    /// The live face is on her in the picture.
+    pub live: bool,
+    /// The scene plays while somebody records.
+    pub along: bool,
+    pub takes: Vec<Take>,
+    pub active_take: Option<String>,
+    pub take_editor: TextEdit,
+    pub phone_editor: TextEdit,
+    pub replay: Option<Replay>,
+    /// When the face came in that the last picture was asked with.
+    drawn_face: f64,
+    /// Whether the scene plays along with this recording, and the frame that it ends at.
+    recorded: (bool, u32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -222,6 +262,18 @@ impl RegieApp {
             pending_note: None,
             open_menu: None,
             last_clipboard: None,
+            mocap: Mocap::new(store::home()),
+            mocap_view: MocapView::Scene,
+            performer: None,
+            live: true,
+            along: true,
+            takes: Vec::new(),
+            active_take: None,
+            take_editor: TextEdit::default(),
+            phone_editor: TextEdit::default(),
+            replay: None,
+            drawn_face: 0.0,
+            recorded: (false, 0),
         };
         app.open_current_scene();
         Ok(app)
@@ -229,6 +281,7 @@ impl RegieApp {
 
     pub fn setup(&mut self, waker: Waker) {
         self.surface.set_waker(waker.clone());
+        self.mocap.set_waker(waker.clone());
         self.backend.set_waker(waker);
     }
 
@@ -325,7 +378,7 @@ impl RegieApp {
         if index >= self.scenes.len() {
             return;
         }
-        if self.dirty && !self.persist() {
+        if self.mocap.is_busy() || self.dirty && !self.persist() {
             return;
         }
         self.scene_index = index;
@@ -349,7 +402,14 @@ impl RegieApp {
         self.monitor_drag = None;
         self.timeline_drag = None;
         self.open_menu = None;
-        self.tab = SidebarTab::Feedback;
+        self.finish_recording();
+        self.replay = None;
+        self.performer = None;
+        // Somebody who records goes on with that in the next scene.
+        if self.tab != SidebarTab::Mocap {
+            self.tab = SidebarTab::Feedback;
+        }
+        self.select_take(None);
         self.ranging_armed = false;
         self.cameras.clear();
         self.measuring = None;
@@ -359,6 +419,7 @@ impl RegieApp {
         let name = self.scene_name().to_string();
         self.loading_message = format!("{name} wordt voorbereid…");
         self.status = "Scène laden…".into();
+        self.read_takes();
         self.backend.open_scene(self.generation, &name);
     }
 
@@ -387,6 +448,11 @@ impl RegieApp {
             if self.handle_render_event(event, Some(tx)) {
                 changed = true;
             }
+        }
+
+        // 2b. Take in what the phone and the camera sent.
+        if self.poll_mocap(tx) {
+            changed = true;
         }
 
         // 3. Advance continuous WASD / Q E flight.
@@ -473,6 +539,7 @@ impl RegieApp {
                 }
                 self.timeline_left = 0.0;
                 self.timeline_length = plan.frames.max(1) as f32;
+                self.performer = self.performer.take().filter(|it| plan.people.contains(it)).or_else(|| plan.people.first().cloned());
                 self.plan = Some(plan);
                 if let Some(samples) = audio
                     && self.audio.is_available()
@@ -589,7 +656,7 @@ impl RegieApp {
         // The point is only where it was in the picture that somebody clicked in.
         self.measuring = self.measuring.filter(|it| it.frame == frame && it.camera == camera);
         let measure = self.measuring.map(|it| it.at);
-        let req = DrawRequest { generation: self.generation, frame, camera, still, quality: self.quality, measure };
+        let req = DrawRequest { generation: self.generation, frame, camera, still, quality: self.quality, measure, face: self.face_at(frame) };
         if self.in_flight {
             self.queued_draw = Some(req);
         } else {
@@ -626,6 +693,7 @@ impl RegieApp {
         self.stop_flight();
         self.stop_settle();
         self.waiting.clear();
+        self.replay = None;
         self.pause(false);
         if let Some(note) = self.active_note()
             && (frame < note.start || frame > note.end)
@@ -656,6 +724,9 @@ impl RegieApp {
 
     pub fn limits(&self) -> (u32, u32) {
         let last = self.plan.as_ref().map_or(0, |p| p.frames.saturating_sub(1));
+        if let Some(replay) = &self.replay {
+            return (replay.begin.min(last), replay.end.min(last));
+        }
         if self.looping
             && let Some(note) = self.active_note()
             && note.start < note.end
@@ -719,7 +790,7 @@ impl RegieApp {
         let (start, end) = self.limits();
         if target > end {
             self.pause(false);
-            if self.looping {
+            if self.looping && !self.mocap.is_busy() {
                 self.set_frame(start, false);
                 self.playing = true;
                 self.play_origin_frame = start;
@@ -728,11 +799,12 @@ impl RegieApp {
                 if self.audio_available {
                     self.audio.set_playing(true);
                 }
-            } else if self.continuous && self.scene_index + 1 < self.scenes.len() {
+            } else if self.continuous && self.replay.is_none() && !self.mocap.is_busy() && self.scene_index + 1 < self.scenes.len() {
                 self.autoplay = true;
                 self.open_scene(self.scene_index + 1);
             } else {
                 self.set_frame(end, true);
+                self.replay = None;
             }
             return true;
         }
@@ -763,8 +835,19 @@ impl RegieApp {
     pub fn set_tab(&mut self, tab: SidebarTab) {
         self.stop_flight();
         self.monitor_drag = None;
+        self.finish_recording();
+        let faces = self.tab == SidebarTab::Mocap && tab != self.tab;
         self.tab = tab;
         self.ranging_armed = false;
+        if tab == SidebarTab::Mocap {
+            self.open_mocap();
+        } else if faces {
+            // She has her own face again.
+            self.replay = None;
+            if self.plan.is_some() && !self.playing {
+                self.send_draw(self.frame, true);
+            }
+        }
     }
 
     pub fn stop_flight(&mut self) {
@@ -984,19 +1067,36 @@ impl RegieApp {
         self.live_mods = ev.mods;
         if ev.key == Key::Escape {
             self.stop_flight();
+            self.finish_recording();
             self.monitor_drag = None;
             self.ranging_armed = false;
             self.open_menu = None;
             tx.blur();
             return true;
         }
-        if !self.is_ready() || tx.focused() == Some("note-editor") || self.editor.focused {
+        if matches!(tx.focused(), Some("note-editor" | "take-editor" | "phone-editor"))
+            || self.editor.focused
+            || self.take_editor.focused
+            || self.phone_editor.focused
+        {
             return false;
         }
         let no_mods = !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt;
+        // Somebody can record without a scene, and nothing else goes on meanwhile.
+        if self.tab == SidebarTab::Mocap && no_mods && key_letter(&ev.key) == Some('r') && !tx.key_repeat() {
+            self.toggle_record();
+            return true;
+        }
+        if !self.is_ready() || self.mocap.is_busy() {
+            return false;
+        }
         if let Some(ch) = key_letter(&ev.key) {
             if no_mods && !tx.key_repeat() {
                 match ch {
+                    'v' => {
+                        self.set_tab(if self.tab == SidebarTab::Mocap { SidebarTab::Feedback } else { SidebarTab::Mocap });
+                        return true;
+                    }
                     'c' => {
                         let next = if self.tab == SidebarTab::Camera { SidebarTab::Feedback } else { SidebarTab::Camera };
                         self.set_tab(next);
@@ -1090,7 +1190,8 @@ impl RegieApp {
     }
 
     pub fn handle_monitor_drag(&mut self, drag: &Drag, tx: &mut Tx) {
-        if !self.is_ready() {
+        // Whoever performs does not mark anything in the picture.
+        if !self.is_ready() || self.tab == SidebarTab::Mocap {
             return;
         }
         let Some((rx, ry, rw, rh)) = fit_16_9(drag.w, drag.h) else { return };
@@ -1219,7 +1320,7 @@ impl RegieApp {
     }
 
     pub fn handle_timeline_drag(&mut self, drag: &Drag, tx: &mut Tx) {
-        if self.plan.is_none() || tx.button() != PointerButton::Primary {
+        if self.plan.is_none() || self.mocap.is_busy() || tx.button() != PointerButton::Primary {
             return;
         }
         match drag.phase {
@@ -1401,6 +1502,254 @@ impl RegieApp {
                 self.status = format!("Opslaan mislukt: {err}");
                 false
             }
+        }
+    }
+
+    /// Looks for the phone and the camera from now on, and shows what was recorded for this scene.
+    fn open_mocap(&mut self) {
+        if !self.mocap.is_open() {
+            self.mocap.open();
+            self.fill_phone();
+        }
+        self.read_takes();
+    }
+
+    fn fill_phone(&mut self) {
+        let address = self.mocap.address.clone().unwrap_or_default();
+        (self.phone_editor.anchor, self.phone_editor.focus) = (address.len(), address.len());
+        self.phone_editor.text = address;
+    }
+
+    pub fn connect_phone(&mut self) {
+        let address = self.phone_editor.text.trim().to_owned();
+        self.status = match self.mocap.connect(&address) {
+            Ok(()) => "Verbinden met de iPhone".into(),
+            Err(why) => format!("Adres niet bewaard: {why:#}"),
+        };
+    }
+
+    /// Reads the recordings of this scene, as long as somebody looks at them.
+    fn read_takes(&mut self) {
+        self.takes = if self.mocap.is_open() { store::takes(self.mocap.home(), self.scene_name()) } else { Vec::new() };
+    }
+
+    pub fn take(&self) -> Option<&Take> {
+        let id = self.active_take.as_deref()?;
+        self.takes.iter().find(|it| it.id == id)
+    }
+
+    pub fn select_take(&mut self, id: Option<String>) {
+        self.active_take = id;
+        let text = self.take().map(|it| it.note.clone()).unwrap_or_default();
+        (self.take_editor.anchor, self.take_editor.focus) = (text.len(), text.len());
+        self.take_editor.text = text;
+    }
+
+    /// The face that somebody of the cast has in this frame, when it is not her own.
+    fn face_at(&self, frame: u32) -> Option<LiveFace> {
+        if self.tab != SidebarTab::Mocap {
+            return None;
+        }
+        let who = self.performer.clone()?;
+        if let Some(replay) = &self.replay {
+            let fps = self.plan.as_ref()?.fps.max(1);
+            let row = (frame.saturating_sub(replay.begin) * store::RATE / fps) as usize;
+            let (values, head) = replay.track.rows.get(row).or(replay.track.rows.last())?;
+            return Some(LiveFace { who, names: replay.track.names.clone(), values: values.clone(), head: *head });
+        }
+        let face = self.mocap.face().filter(|_| self.live)?.face;
+        Some(LiveFace { who, names: face.names, values: face.values, head: self.mocap.turned(face.head) })
+    }
+
+    fn poll_mocap(&mut self, tx: &mut Tx) -> bool {
+        if !self.mocap.is_open() {
+            return false;
+        }
+        let mut changed = self.tab == SidebarTab::Mocap;
+        for news in self.mocap.poll() {
+            changed = true;
+            if news == News::Begins && self.records_along() {
+                self.toggle_play(tx);
+            }
+            self.hear(news);
+        }
+        if self.mocap.rolling().is_some() && self.records_along() {
+            let (_, end) = self.recorded;
+            if !self.playing || self.frame >= end {
+                self.finish_recording();
+            }
+        }
+        if let Some(id) = &self.active_take
+            && let Some(take) = self.takes.iter_mut().find(|it| it.id == *id)
+            && take.note != self.take_editor.text
+        {
+            take.note.clone_from(&self.take_editor.text);
+            self.status = match take.save() {
+                Ok(()) => "Lokaal opgeslagen".into(),
+                Err(why) => format!("Opslaan mislukt: {why:#}"),
+            };
+        }
+        if self.tab == SidebarTab::Mocap {
+            // A picture with the newest face, as soon as the one before is there.
+            let newest = self.mocap.face().map_or(0.0, |it| it.at);
+            if newest > self.drawn_face
+                && self.live
+                && self.replay.is_none()
+                && self.is_ready()
+                && !self.playing
+                && !self.in_flight
+                && self.timeline_drag.is_none()
+            {
+                self.drawn_face = newest;
+                self.send_draw(self.frame, false);
+            }
+            // The numbers go on counting, and a phone or a camera that is gone has to disappear.
+            tx.wake_after(Duration::from_millis(if self.mocap.is_busy() { 30 } else { 250 }));
+        }
+        changed
+    }
+
+    fn records_along(&self) -> bool {
+        self.recorded.0
+    }
+
+    /// Records from here on, or in the range of the selected note. Again stops it.
+    pub fn toggle_record(&mut self) {
+        if self.mocap.is_busy() {
+            self.finish_recording();
+            return;
+        }
+        if !self.mocap.can_record() {
+            self.status = "Verbind eerst de iPhone of een camera".into();
+            return;
+        }
+        let note = self.active_note().filter(|it| it.end > it.start).map(|it| (it.start, it.end));
+        let last = self.plan.as_ref().map_or(0, |it| it.frames.saturating_sub(1));
+        let (begin, end) = note.unwrap_or((self.frame, last));
+        let along = self.along && self.is_ready() && begin < end;
+        self.open_menu = None;
+        self.replay = None;
+        self.pause(false);
+        if self.plan.is_some() {
+            self.set_frame(begin, true);
+        }
+        self.recorded = (along, end);
+        let plan = self.plan.as_ref();
+        self.mocap.record(Piece {
+            game: self.game.clone(),
+            scene: self.scene_name().to_owned(),
+            plan: plan.map(|it| it.key.clone()).unwrap_or_default(),
+            fps: plan.map_or(30, |it| it.fps),
+            begin,
+            end: along.then_some(end),
+            along,
+            who: self.performer.clone(),
+        });
+        self.status = "Kijk recht vooruit".into();
+    }
+
+    pub fn finish_recording(&mut self) {
+        if !self.mocap.is_busy() {
+            return;
+        }
+        self.status = "Opname bewaren…".into();
+        let seconds = self.mocap.rolling().unwrap_or(0.0);
+        let fps = self.plan.as_ref().map_or(30, |it| it.fps);
+        let end = if self.records_along() { self.frame } else { self.frame + (seconds * f64::from(fps)).round() as u32 };
+        self.pause(true);
+        // The new one is what somebody wants to see and say something about.
+        self.select_take(None);
+        for news in self.mocap.stop(end) {
+            self.hear(news);
+        }
+    }
+
+    fn hear(&mut self, news: News) {
+        match news {
+            News::Begins => {}
+            News::Takes => {
+                self.read_takes();
+                if self.take().is_none() {
+                    self.select_take(self.takes.first().map(|it| it.id.clone()));
+                }
+            }
+            News::Phone => self.fill_phone(),
+            News::Says(text) => self.status = text,
+        }
+    }
+
+    /// Plays a recording on its character, or stops that.
+    pub fn play_take(&mut self, tx: &mut Tx) {
+        if self.replay.take().is_some() {
+            self.pause(true);
+            return;
+        }
+        let Some(take) = self.take().cloned() else { return };
+        let Some(face) = take.face.as_ref().filter(|_| self.is_ready() && !self.mocap.is_busy()) else { return };
+        match Track::read(&take.path(&face.file)) {
+            Ok(track) => {
+                let frames = (take.seconds * f64::from(take.fps)).round() as u32;
+                self.seek(take.begin, false);
+                if let Some(who) = take.who.filter(|who| self.plan.as_ref().is_some_and(|it| it.people.contains(who))) {
+                    self.performer = Some(who);
+                }
+                self.mocap_view = MocapView::Scene;
+                self.replay = Some(Replay { id: take.id, begin: take.begin, end: take.begin + frames, track });
+                self.toggle_play(tx);
+            }
+            Err(why) => self.status = format!("De opname is niet te lezen: {why:#}"),
+        }
+    }
+
+    pub fn copy_take(&mut self, tx: &mut Tx) {
+        let Some(take) = self.take() else { return };
+        let text = take.brief(self.mocap.home());
+        self.last_clipboard = Some(text.clone());
+        tx.copy_then(text, |s: &mut Self, result, _| {
+            s.status = match result {
+                Ok(()) => "Gekopieerd. Plak het bij je agent".into(),
+                Err(err) => format!("Kopiëren mislukt: {err}"),
+            };
+        });
+    }
+
+    pub fn copy_address(&mut self, tx: &mut Tx) {
+        let Some(url) = self.mocap.web().and_then(|it| it.address().url().map(str::to_owned)) else { return };
+        tx.copy_then(url, |s: &mut Self, result, _| {
+            s.status = match result {
+                Ok(()) => "Adres gekopieerd. Open het in de browser van je laptop".into(),
+                Err(err) => format!("Kopiëren mislukt: {err}"),
+            };
+        });
+    }
+
+    /// Shows the files of a recording in the file manager.
+    pub fn show_take(&mut self) {
+        let Some(folder) = self.take().map(|it| it.folder.clone()) else { return };
+        let opens = if cfg!(windows) {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let made = std::process::Command::new(opens)
+            .arg(&folder)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match made {
+            // Somebody has to wait for it, or it stays behind as a dead process.
+            Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+            Err(why) => self.status = format!("De map opent niet: {why}"),
+        }
+    }
+
+    pub fn fetch_take(&mut self) {
+        if let Some(take) = self.take().cloned() {
+            self.mocap.fetch(&take);
+            self.status = "De opname van de iPhone ophalen…".into();
         }
     }
 

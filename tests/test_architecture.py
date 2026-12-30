@@ -24,7 +24,7 @@ ALLOWED_CRATE_DEPS = {
     # Puts the two on the screen, and is all that a game has to call.
     "heaven-play": {"heaven-asset", "heaven-game", "heaven-gpu", "heaven-render", "heaven-scene"},
     # Interactive scene direction desktop app built on Rune. A tool: nothing may depend on it.
-    "heaven-regie": {"heaven-asset", "heaven-game", "heaven-gpu", "heaven-play", "heaven-render", "heaven-scene"},
+    "heaven-regie": {"heaven-asset", "heaven-clip", "heaven-game", "heaven-gpu", "heaven-play", "heaven-render", "heaven-scene"},
     # A tool for whoever works on the engine. It may see everything, and nothing may see it.
     "heaven-bench": {"heaven-asset", "heaven-anim", "heaven-bake", "heaven-clip", "heaven-gpu", "heaven-render", "heaven-tumble"},
 }

@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="nl">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Regie camera</title>
+<style>
+  :root { color-scheme: dark; --back: #14171c; --bar: #1b1f26; --line: #39414d; --text: #e7ecf2; --dim: #a7b0be; --mint: #80e3ce; --red: #ff6b5e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; display: flex; flex-direction: column; background: var(--back); color: var(--text); font: 15px/1.45 system-ui, sans-serif; }
+  main { position: relative; flex: 1; min-height: 0; background: #090b0e; }
+  video, canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; transform: scaleX(-1); }
+  body.away video, body.away canvas { transform: none; }
+  body.films main { box-shadow: inset 0 0 0 4px var(--red); }
+  footer { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 12px 16px; background: var(--bar); border-top: 1px solid var(--line); }
+  #says { flex: 1 1 16em; font-weight: 600; }
+  body.films #says { color: var(--red); }
+  small { display: block; color: var(--dim); font-weight: 400; }
+  button, select { max-width: 100%; height: 38px; padding: 0 14px; border: 1px solid var(--line); border-radius: 6px; background: #252b34; color: inherit; font: inherit; }
+  button.main { border-color: var(--mint); background: var(--mint); color: #112725; font-weight: 650; }
+  :focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
+  [hidden] { display: none !important; }
+</style>
+<main><video id="video" autoplay muted playsinline></video><canvas id="lines"></canvas></main>
+<footer>
+  <div id="says" role="status"><span id="now">Zet de camera aan om te beginnen.</span><small id="more">Het beeld gaat alleen naar Regie op je eigen computer.</small></div>
+  <select id="which" aria-label="Camera" hidden></select>
+  <button id="go" class="main">Camera aan</button>
+</footer>
+<script type="module">
+const $ = id => document.getElementById(id), base = location.pathname.replace(/[^/]*$/, ''), me = Array.from(crypto.getRandomValues(new Uint8Array(8)), it => it.toString(16).padStart(2, '0')).join('');
+const wait = ms => new Promise(done => setTimeout(done, ms));
+const say = (now, more = '') => { $('now').textContent = now; $('more').textContent = more; };
+
+async function ask(path, body, type = 'application/octet-stream') {
+  const answer = await fetch(`${base}${path}${path.includes('?') ? '&' : '?'}me=${me}`, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': type }, body });
+  const told = await answer.json().catch(() => ({}));
+  if (!answer.ok) throw Object.assign(Error(told.wrong || `Fout ${answer.status}`), { status: answer.status });
+  return told;
+}
+// A part of a film may not get lost when the network drops out for a while.
+async function insist(path, body, type) {
+  for (let tries = 0; ; tries++) try { return await ask(path, body, type); } catch (wrong) { if (!(wrong instanceof TypeError) || tries > 120) throw wrong; await wait(500); }
+}
+
+// ---- the clock of Regie, to know when each picture was ----
+let ahead = 0;
+async function sets() {
+  let best = Infinity;
+  for (let i = 0; i < 8; i++) {
+    const from = performance.now(), { now } = await ask('clock'), took = performance.now() - from;
+    if (took < best) { best = took; ahead = now - (from + took / 2) / 1000; }
+  }
+}
+const clock = (at = performance.now()) => at / 1000 + ahead;
+
+// ---- the camera ----
+const video = $('video'), small = document.createElement('canvas');
+let stream, active = false, sends = false, sent = 0;
+async function look(id) {
+  stream?.getTracks().forEach(it => it.stop());
+  const wants = { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 }, ...(id ? { deviceId: { exact: id } } : {}) };
+  const sound = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+  // A camera without a microphone still films a body.
+  stream = await navigator.mediaDevices.getUserMedia({ video: wants, audio: sound }).catch(wrong => wrong.name === 'NotAllowedError' ? Promise.reject(wrong) : navigator.mediaDevices.getUserMedia({ video: wants }));
+  video.srcObject = stream;
+  await video.play();
+  const own = stream.getVideoTracks()[0].getSettings();
+  document.body.classList.toggle('away', own.facingMode === 'environment');
+  const all = (await navigator.mediaDevices.enumerateDevices()).filter(it => it.kind === 'videoinput' && it.deviceId);
+  $('which').replaceChildren(...all.map((it, i) => new Option(it.label || `Camera ${i + 1}`, it.deviceId, false, it.deviceId === own.deviceId)));
+  $('which').hidden = all.length < 2;
+}
+function shows() {
+  if (sends || !video.videoWidth || performance.now() - sent < 60) return;
+  sends = true; sent = performance.now();
+  const share = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
+  small.width = Math.round(video.videoWidth * share); small.height = Math.round(video.videoHeight * share);
+  small.getContext('2d').drawImage(video, 0, 0, small.width, small.height);
+  small.toBlob(async it => { try { if (it) await ask('picture', it, 'image/jpeg'); } catch (wrong) { lost(wrong); } finally { sends = false; } }, 'image/jpeg', .75);
+}
+
+// ---- the body ----
+const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [15, 19], [16, 20], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28], [27, 31], [28, 32], [27, 29], [28, 30], [0, 11], [0, 12]];
+let finds, found = [], tells = false, fails;
+async function finder() {
+  if (finds || fails) return;
+  fails = true;
+  try {
+    const { PoseLandmarker } = await import(base + 'finder/vision_bundle.mjs');
+    const files = { wasmLoaderPath: base + 'finder/vision_wasm_internal.js', wasmBinaryPath: base + 'finder/vision_wasm_internal.wasm' };
+    const open = delegate => PoseLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: base + 'finder/pose_landmarker_full.task', delegate }, runningMode: 'VIDEO', numPoses: 1 });
+    finds = await open('GPU').catch(() => open('CPU'));
+  } catch (wrong) { console.error(wrong); $('more').textContent = 'Het live skelet werkt niet in deze browser. Opnemen gaat gewoon.'; }
+}
+const points = (rows, last) => rows.map(it => [it.x, it.y, last(it)].map(it => Math.round(it * 1e4) / 1e4));
+function body(at) {
+  const lines = $('lines'), draw = lines.getContext('2d');
+  if (lines.width !== video.videoWidth) { lines.width = video.videoWidth; lines.height = video.videoHeight; } else draw.clearRect(0, 0, lines.width, lines.height);
+  if (!finds) return;
+  const { landmarks: [image], worldLandmarks: [world] } = finds.detectForVideo(video, at);
+  if (!image) return;
+  found.push({ at: clock(at), image: points(image, it => it.visibility ?? 1), world: points(world, it => it.z) });
+  draw.lineWidth = lines.width / 200; draw.strokeStyle = '#80e3ce'; draw.lineCap = 'round'; draw.beginPath();
+  for (const [a, b] of BONES) if (Math.min(image[a].visibility, image[b].visibility) > .5) { draw.moveTo(image[a].x * lines.width, image[a].y * lines.height); draw.lineTo(image[b].x * lines.width, image[b].y * lines.height); }
+  draw.stroke();
+}
+async function told() {
+  if (tells || !found.length) return;
+  tells = true;
+  const now = found; found = [];
+  try { await ask('pose', JSON.stringify(now), 'application/json'); } catch (wrong) { lost(wrong); if (films) found = now.concat(found).slice(-3000); } finally { tells = false; }
+}
+let frame = 0;
+function each() {
+  if (!active) return;
+  const at = performance.now();
+  if (at > frame) { frame = at; try { body(at); } catch (wrong) { console.error(wrong); finds = undefined; } }
+  shows(); told();
+  video.requestVideoFrameCallback ? video.requestVideoFrameCallback(each) : requestAnimationFrame(each);
+}
+
+// ---- the film ----
+const KINDS = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/webm;codecs=h264,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'];
+let films, saves = 0;
+function begin(run) {
+  const kind = KINDS.find(it => MediaRecorder.isTypeSupported(it)) ?? '';
+  const recorder = new MediaRecorder(stream, { mimeType: kind, videoBitsPerSecond: 12e6, audioBitsPerSecond: 192e3 });
+  const ending = (recorder.mimeType || kind).includes('mp4') ? 'mp4' : 'webm', own = stream.getVideoTracks()[0].getSettings();
+  let part = 0, line = Promise.resolve(), wrong, begins = clock();
+  recorder.onstart = () => begins = clock();
+  recorder.ondataavailable = it => { if (it.data.size) { const now = part++; line = line.then(() => wrong || insist(`take/${run}/${now}?kind=${ending}`, it.data)).catch(it => wrong = it); } };
+  recorder.onerror = it => wrong = it.error;
+  const over = new Promise(done => recorder.onstop = done);
+  over.then(async () => {
+    saves++; paint();
+    try {
+      await line;
+      if (wrong) throw wrong;
+      await insist(`take/${run}/end`, JSON.stringify({ file: '', begins, size: [own.width ?? video.videoWidth, own.height ?? video.videoHeight], device: `${stream.getVideoTracks()[0].label}, ${navigator.userAgent}`.slice(0, 300) }), 'application/json');
+    } catch (it) { insist(`take/${run}/fails`, it.message || String(it)).catch(() => {}); say('De film is niet goed bewaard.', it.message); await wait(4000); }
+    saves--; paint();
+  });
+  recorder.start(1000);
+  films = { run, recorder };
+  paint();
+}
+function end() { const now = films; films = undefined; if (now.recorder.state !== 'inactive') now.recorder.stop(); paint(); }
+function paint() {
+  document.body.classList.toggle('films', !!films);
+  if (films) say('Opname loopt', 'Stoppen doe je in Regie.');
+  else if (saves) say('Film bewaren', 'Laat deze pagina nog even open.');
+  else if (active) say('Verbonden met Regie', 'Laat dit tabblad in beeld. Zorg dat je hele lichaam te zien is.');
+}
+addEventListener('beforeunload', it => { if (films || saves) it.preventDefault(); });
+
+// ---- Regie ----
+function lost(wrong) {
+  if (wrong.status === 409 && !films) stops('Een andere camera is nu in gebruik.', 'Kies Camera aan om deze te gebruiken.');
+}
+function stops(now, more) {
+  active = false; stream?.getTracks().forEach(it => it.stop()); video.srcObject = null;
+  $('go').hidden = false; $('which').hidden = true; say(now, more);
+}
+async function listen() {
+  let version = 0, away = 0;
+  while (active) try {
+    const told = await ask(`state?version=${version}`);
+    if (away) { away = 0; await sets(); paint(); }
+    version = told.version;
+    if (!told.mine) { if (films) end(); lost({ status: 409 }); return; }
+    if (told.finder) finder();
+    if (told.run && told.run !== films?.run) { if (films) end(); begin(told.run); }
+    if (!told.run && films) end();
+  } catch (wrong) {
+    // Another start of Regie counts from zero again.
+    version = 0;
+    if (!away++) say('Regie is even weg', 'Ik blijf het proberen.');
+    await wait(1000);
+    if (away > 2) ask('hello', '').catch(() => {});
+  }
+}
+let screen;
+async function awake() { try { screen = await navigator.wakeLock.request('screen'); } catch {} }
+document.addEventListener('visibilitychange', () => { if (active && !document.hidden) awake(); });
+
+$('go').onclick = async () => {
+  if (!navigator.mediaDevices) return say('Deze pagina mag de camera niet gebruiken.', 'Open het adres dat met https begint.');
+  $('go').hidden = true; say('Camera starten');
+  try { await look($('which').value); await sets(); await ask('hello', ''); } catch (wrong) { return stops('De camera start niet.', wrong.name === 'NotAllowedError' ? 'Geef deze pagina toestemming voor camera en microfoon.' : wrong.message); }
+  active = true; awake(); paint(); each(); listen();
+};
+$('which').onchange = async () => { if (films) return; try { await look($('which').value); } catch (wrong) { stops('Die camera start niet.', wrong.message); } };
+</script>
+</html>

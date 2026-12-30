@@ -32,6 +32,7 @@ use crate::{
     location::Location,
     own::{Held, Walks, busy},
     owned::Uses,
+    performed::Performed,
     place::{PANEL, Place},
     plan::{Moment, OUTFIT, Plan, Who, reach::Built},
     prints::{Brought, Gives, Prints, bring, pads},
@@ -202,6 +203,8 @@ pub struct Stage {
     /// How somebody who leads the player heeds him, on top of her strip.
     pub reacts: Option<Reacts>,
     reaction: Reaction,
+    /// The face of somebody who performs right now, instead of the one of the staging.
+    pub performed: Option<Performed>,
     /// The second of the strip in which she did so last.
     reacted: f64,
     /// What is in his hands. Then he has a body here as well, without a head.
@@ -333,6 +336,7 @@ impl Stage {
         self.parts.clear();
         self.stands.clear();
         (self.reacts, self.reaction) = (None, Reaction::default());
+        self.performed = None;
         self.carry = None;
         self.stride.iter_mut().for_each(Walks::cut);
         self.whole = false;
@@ -511,6 +515,7 @@ impl Stage {
             mounts: Vec::new(),
             reacts: None,
             reaction: Reaction::default(),
+            performed: None,
             reacted: 0.0,
             carry: None,
             stride: None,
@@ -552,6 +557,12 @@ impl Stage {
         frame.seconds = second as f32;
         // Somebody may come into a scene right in front of the lens.
         frame.hides = 0.0;
+        if let Some(live) = &self.performed
+            && self.plan.learn(live.curves.keys().map(String::as_str))
+        {
+            let worn = self.bodies.iter_mut().chain(self.closets.iter_mut().flat_map(|it| it.others.values_mut()));
+            worn.flatten().for_each(|body| body.follows(self.plan.controls()));
+        }
         self.plan.fill(second, &mut self.moment);
         if let Some((from, share)) = self.melts {
             let from = self.plan.at(from);
@@ -597,6 +608,7 @@ impl Stage {
         let passed_here = passed.filter(|_| !frame.cut);
         self.tread(&way, second, passed_here, passed_here.filter(|it| goes_on(last, second, *it)), &lifted);
         self.react(second, passed);
+        self.perform();
         let climate = self.climate(&way, second);
         self.climate = (!self.reel.is_empty()).then(|| climate.clone());
         let mood = self.mood(&way, second);
@@ -1187,6 +1199,24 @@ impl Stage {
         built.put(&pose, &before, &mut person.body);
         self.moment.things.iter_mut().zip(&self.holds).filter(|it| holds(it.1)).for_each(|(it, _)| it.place.at += by);
         self.moment.lamps.iter_mut().zip(&self.shines).filter(|it| holds(&it.1.0)).for_each(|(it, _)| it.place.at += by);
+    }
+
+    /// Gives somebody the face that is performed now, and the head on top of how she was staged.
+    fn perform(&mut self) {
+        let Some(live) = &self.performed else { return };
+        let Some((index, about)) = self.plan.cast().enumerate().find(|(_, it)| it.name == live.who) else { return };
+        let person = &mut self.moment.people[index];
+        live.lay(self.plan.controls(), &mut person.face);
+        if live.head == Quat::IDENTITY || person.body.is_empty() {
+            return;
+        }
+        self.built.resize_with(self.plan.cast().len(), || None);
+        build(&mut self.built[index], about, &self.people);
+        let Some(built) = &self.built[index] else { return };
+        let before = built.pose(&person.body);
+        let mut pose = before.clone();
+        live.turn(&built.human, &mut pose);
+        built.put(&pose, &before, &mut person.body);
     }
 
     /// The light at a second of the strip, after the beats that somebody came through.
