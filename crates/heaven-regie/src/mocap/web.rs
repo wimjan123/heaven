@@ -103,6 +103,10 @@ struct Upload {
     folder: PathBuf,
     file: Option<(File, PathBuf)>,
     next: u64,
+    /// The page was told to film this.
+    given: bool,
+    /// When something of it came in, on our clock.
+    last: f64,
 }
 
 #[derive(Default)]
@@ -114,6 +118,8 @@ struct State {
     /// The recording that runs.
     run: Option<String>,
     uploads: Vec<Upload>,
+    /// Films that are whole, for a page that did not hear so.
+    done: Vec<String>,
     /// Whether the files to find a body are here.
     finder: bool,
     last: Option<f64>,
@@ -126,7 +132,14 @@ struct State {
 
 pub struct Web {
     state: Arc<Desk>,
-    line: Arc<Mutex<Option<Child>>>,
+    line: Arc<Mutex<Line>>,
+}
+
+/// The process that offers our page to other devices. It ends when we do.
+#[derive(Default)]
+struct Line {
+    child: Option<Child>,
+    closed: bool,
 }
 
 struct Desk {
@@ -170,7 +183,7 @@ impl Web {
                 let _ = thread::Builder::new().name("regie-camera-line".into()).spawn(move || serve(&desk, stream));
             }
         })?;
-        let line = Arc::new(Mutex::new(None));
+        let line = Arc::new(Mutex::new(Line::default()));
         let here = format!("http://127.0.0.1:{port}/{key}/");
         if share {
             let (tells, holds) = (desk.clone(), line.clone());
@@ -226,13 +239,24 @@ impl Web {
 
     /// Whether the film of this recording still has to come.
     pub fn films(&self, run: &str) -> bool {
-        self.state.with(|it| it.uploads.iter().any(|it| it.run == run))
+        self.state.with(|it| it.uploads.iter().any(|it| it.run == run && it.given))
+    }
+
+    /// When something of this film came in last.
+    pub fn heard(&self, run: &str) -> f64 {
+        self.state.with(|it| it.uploads.iter().find(|it| it.run == run).map_or(0.0, |it| it.last))
+    }
+
+    /// Nobody waits for this film any longer. What there is of it stays as it is.
+    pub fn forget(&self, run: &str) {
+        self.state.with(|it| it.uploads.retain(|it| it.run != run));
     }
 
     pub fn stop(&self) -> Vec<Seen> {
         let mut out = Vec::new();
         self.state.change(|it| {
             it.run = None;
+            it.uploads.retain(|it| it.given);
             out = it.kept.take().unwrap_or_default();
         });
         out
@@ -241,7 +265,9 @@ impl Web {
 
 impl Drop for Web {
     fn drop(&mut self) {
-        if let Some(mut child) = self.line.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        let mut line = self.line.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        line.closed = true;
+        if let Some(mut child) = line.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -249,19 +275,26 @@ impl Drop for Web {
 }
 
 /// Offers our port to the devices of the same owner, and gives the name of this computer. That ends with the process it holds.
-fn offer(port: u16, holds: &Mutex<Option<Child>>) -> Result<String> {
+fn offer(port: u16, holds: &Mutex<Line>) -> Result<String> {
     let told = Command::new("tailscale").args(["status", "--json"]).output().context("Tailscale staat niet op deze computer")?;
     ensure!(told.status.success(), "Tailscale staat uit");
     let told: Value = serde_json::from_slice(&told.stdout)?;
     let name = told["Self"]["DNSName"].as_str().map(|it| it.trim_end_matches('.')).filter(|it| !it.is_empty()).context("Tailscale geeft geen naam")?.to_owned();
-    let mut child = Command::new("tailscale")
+    let line = || holds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut open = line();
+    ensure!(!open.closed, "Regie sluit");
+    let child = Command::new("tailscale")
         .args(["serve", "--yes", &format!("--https={port}"), &format!("http://127.0.0.1:{port}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
+    open.child = Some(child);
+    drop(open);
     let until = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < until {
+        let mut open = line();
+        let child = open.child.as_mut().context("Regie sluit")?;
         if child.try_wait()?.is_some() {
             let mut why = String::new();
             child.stderr.take().map(|mut it| it.read_to_string(&mut why)).transpose()?;
@@ -272,9 +305,9 @@ fn offer(port: u16, holds: &Mutex<Option<Child>>) -> Result<String> {
             }
             bail!("Tailscale deelt de pagina niet: {}", why.trim());
         }
+        drop(open);
         thread::sleep(Duration::from_millis(50));
     }
-    *holds.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
     Ok(name)
 }
 
@@ -429,8 +462,11 @@ fn answer(desk: &Desk, asked: &Request) -> Result<Answer> {
         (false, ["state"]) => {
             let known: u64 = asked.asked("version").and_then(|it| it.parse().ok()).unwrap_or(0);
             let state = desk.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (state, _) = desk.news.wait_timeout_while(state, WAITS, |it| it.version == known).unwrap_or_else(std::sync::PoisonError::into_inner);
-            Answer::json(&json!({ "version": state.version, "run": state.run, "finder": state.finder, "mine": state.camera == me }))
+            let (mut state, _) = desk.news.wait_timeout_while(state, WAITS, |it| it.version == known).unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mine = state.camera == me && !me.is_empty();
+            let run = state.run.clone().filter(|_| mine);
+            state.uploads.iter_mut().filter(|it| run.as_ref() == Some(&it.run)).for_each(|it| it.given = true);
+            Answer::json(&json!({ "version": state.version, "run": run, "finder": state.finder, "mine": mine, "taken": !state.camera.is_empty() }))
         }
         (true, ["hello"]) => {
             ensure!(!me.is_empty(), "wie is dat?");
@@ -440,26 +476,41 @@ fn answer(desk: &Desk, asked: &Request) -> Result<Answer> {
         // The rest of a film still comes in after another camera took over.
         (true, ["take", run, "end"]) => {
             let told: CameraFile = serde_json::from_slice(&asked.body)?;
-            let upload = desk.with(|it| Some(it.uploads.swap_remove(it.uploads.iter().position(|it| it.run == *run)?))).context("deze opname loopt niet")?;
-            let (file, half) = upload.file.context("de film is leeg")?;
+            if desk.with(|it| it.done.iter().any(|it| it == run)) {
+                return Ok(Answer::json(&json!({})));
+            }
+            let taken = desk.with(|it| it.uploads.iter_mut().find(|it| it.run == *run).map(|it| it.file.take()));
+            let (file, half) = taken.context("deze opname loopt niet")?.context("de film is leeg")?;
             file.sync_all()?;
+            drop(file);
             let whole = half.with_extension("");
             std::fs::rename(&half, &whole)?;
             let name = whole.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            desk.shared.tell(Event::Filmed { run: (*run).into(), made: Ok(CameraFile { file: name, ..told }) });
+            // Whoever does not find it among the films that still have to come finds it told.
+            desk.with(|it| {
+                it.uploads.retain(|it| it.run != *run);
+                it.done.push((*run).into());
+                desk.shared.tell(Event::Filmed { run: (*run).into(), made: Ok(CameraFile { file: name, ..told }) });
+            });
             Answer::json(&json!({}))
         }
         (true, ["take", run, "fails"]) => {
-            desk.with(|it| it.uploads.retain(|it| it.run != *run));
             let why = String::from_utf8_lossy(&asked.body).chars().take(300).collect();
-            desk.shared.tell(Event::Filmed { run: (*run).into(), made: Err(why) });
+            desk.with(|it| {
+                if it.uploads.iter().any(|it| it.run == *run) {
+                    it.uploads.retain(|it| it.run != *run);
+                    desk.shared.tell(Event::Filmed { run: (*run).into(), made: Err(why) });
+                }
+            });
             Answer::json(&json!({}))
         }
         (true, ["take", run, part]) => {
             let part: u64 = part.parse()?;
+            let now = desk.shared.now();
             desk.with(|it| {
                 let upload = it.uploads.iter_mut().find(|it| it.run == *run).context("deze opname loopt niet")?;
                 ensure!(part <= upload.next, "deel {} ontbreekt", upload.next);
+                (upload.given, upload.last) = (true, now);
                 // The same part comes again when the network dropped our answer.
                 if part == upload.next {
                     if upload.file.is_none() {

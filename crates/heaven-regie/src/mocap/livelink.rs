@@ -99,6 +99,44 @@ impl Face {
     }
 }
 
+/// How somebody looks who does nothing. Everybody has brows and corners of the mouth of his own, and the phone takes those for an expression.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rest {
+    pub head: [f32; 3],
+    /// What the phone made of the face, or nothing as long as only the head counts.
+    pub face: Option<Face>,
+}
+
+/// A rest that is further on than this is no rest, so what is left of the way stays wide enough to see something.
+const RESTS: f32 = 0.7;
+
+impl Rest {
+    /// The numbers of a face against this rest, and how the head is turned against it.
+    pub fn off(&self, face: &Face) -> (Arc<[f32]>, [f32; 3]) {
+        let head = std::array::from_fn(|it| face.head[it] - self.head[it]);
+        let Some(rest) = self.face.as_ref().filter(|it| it.names == face.names) else { return (face.values.clone(), head) };
+        let find = |name: String| face.names.iter().position(|it| *it == name);
+        let values = face.names.iter().enumerate().map(|(index, name)| {
+            let (now, still) = (face.values[index], rest.values[index]);
+            // An eye goes both ways from its rest: less to the left is more to the right.
+            if let Some(back) = opposite(name).and_then(find) {
+                return ((now - face.values[back]) - (still - rest.values[back])).clamp(0.0, 1.0);
+            }
+            let still = still.min(RESTS);
+            ((now - still) / (1.0 - still)).clamp(0.0, 1.0)
+        });
+        (values.collect(), head)
+    }
+}
+
+/// The name that looks the other way with the same eye.
+fn opposite(name: &str) -> Option<String> {
+    let at = name.to_ascii_lowercase().find("eyelook")? + "eyelook".len();
+    let (before, way) = name.split_at_checked(at)?;
+    let pairs = [("Up", "Down"), ("In", "Out"), ("Left", "Right")];
+    pairs.iter().flat_map(|(a, b)| [(a, b), (b, a)]).find_map(|(from, to)| Some(format!("{before}{to}{}", way.strip_prefix(from)?)))
+}
+
 /// Whose face it is, as the app says before it sends any.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Subject {
@@ -242,6 +280,31 @@ pub(crate) mod tests {
         for short in 0..packet.len() {
             assert!(asked(&packet[..short], &who).is_none());
         }
+    }
+
+    #[test]
+    fn a_face_counts_from_its_rest() {
+        let face = |values: [f32; 4], yaw: f32| Face {
+            stamp: 0.0,
+            names: Arc::from(
+                ["CTRL_expressions_eyeLookLeftL", "CTRL_expressions_eyeLookRightL", "CTRL_expressions_browDownL", "CTRL_expressions_jawOpen"].map(String::from),
+            ),
+            values: Arc::from(values),
+            head: [yaw, 0.0, 0.0],
+        };
+        let rest = Rest { head: [0.5, 0.0, 0.0], face: Some(face([0.2, 0.0, 0.5, 0.0], 0.5)) };
+        let (same, head) = rest.off(&face([0.2, 0.0, 0.5, 0.0], 0.7));
+        assert!(same.iter().all(|it| *it == 0.0) && (head[0] - 0.2).abs() < 1e-6);
+        // Straight ahead for the phone is to the right of where he looks at rest, and a brow goes all the way from there.
+        let (now, _) = rest.off(&face([0.0, 0.1, 1.0, 0.4], 0.5));
+        for (is, wanted) in now.iter().zip([0.0, 0.3, 1.0, 0.4]) {
+            assert!((is - wanted).abs() < 1e-6, "{now:?}");
+        }
+        // Without a rest of the face everything stays as the phone has it.
+        assert_eq!(*Rest { head: [0.0; 3], face: None }.off(&face([0.2, 0.0, 0.5, 0.0], 0.0)).0, [0.2, 0.0, 0.5, 0.0]);
+        assert_eq!(opposite("EyeLookInRight").as_deref(), Some("EyeLookOutRight"));
+        assert_eq!(opposite("CTRL_expressions_eyeLookDownR").as_deref(), Some("CTRL_expressions_eyeLookUpR"));
+        assert_eq!(opposite("CTRL_expressions_eyeBlinkL"), None);
     }
 
     #[test]

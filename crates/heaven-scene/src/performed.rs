@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use glam::Quat;
-use heaven_anim::{AHEAD, Human, Pose, heading};
+use heaven_anim::{Human, Pose};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Performed {
@@ -12,7 +12,7 @@ pub struct Performed {
     pub who: String,
     /// From 0 to 1, by the whole name of the control.
     pub curves: BTreeMap<String, f32>,
-    /// How the head is turned against one that looks straight ahead, for somebody who faces [`AHEAD`].
+    /// How the head is turned against one that looks straight ahead, for somebody who faces [`heaven_anim::AHEAD`].
     pub head: Quat,
 }
 
@@ -28,9 +28,8 @@ impl Performed {
     pub(crate) fn turn(&self, human: &Human, pose: &mut Pose) {
         let mut posed = human.place(pose);
         let was: Vec<Quat> = human.neck.iter().map(|bone| posed.bone(*bone).turn).collect();
-        // Which way she stands in the place, because the camera knows nothing of that.
-        let ahead = human.turned(&posed, human.chest()) * AHEAD;
-        let stands = Quat::from_rotation_z(heading(ahead) - heading(AHEAD));
+        // Her chest says which way she stands, sits or lies, because the camera knows nothing of that.
+        let stands = human.turned(&posed, human.chest());
         for (index, (bone, was)) in human.neck.iter().zip(was).enumerate() {
             let share = Quat::IDENTITY.slerp(self.head, (index + 1) as f32 / human.neck.len() as f32);
             human.stand(pose, &posed, *bone, stands * share * stands.conjugate() * was);
@@ -41,7 +40,7 @@ impl Performed {
 
 #[cfg(test)]
 mod tests {
-    use heaven_anim::mannequin;
+    use heaven_anim::{AHEAD, heading, mannequin};
 
     use super::*;
 
@@ -59,6 +58,23 @@ mod tests {
             let after = human.turned(&human.place(&pose), human.head()) * AHEAD;
             assert!(((heading(after) - heading(before) - 0.5).cos() - 1.0).abs() < 1e-3, "at {yaw}");
             assert!((after.z - before.z - 0.2).abs() < 0.03, "at {yaw}: {} to {}", before.z, after.z);
+        }
+    }
+
+    #[test]
+    fn somebody_who_lies_down_turns_her_head_around_her_own_neck() {
+        let human = mannequin::human();
+        for lies in [Quat::from_rotation_x(-1.5), Quat::from_rotation_y(1.5)] {
+            let mut pose = human.skeleton.rest();
+            let root = pose.bone(human.root);
+            root.turn = lies * root.turn;
+            let chest = human.turned(&human.place(&pose), human.chest());
+            let before = human.turned(&human.place(&pose), human.head());
+            Performed { head: Quat::from_rotation_z(0.5), ..Performed::default() }.turn(&human, &mut pose);
+            let after = human.turned(&human.place(&pose), human.head());
+            // To her left, seen from her chest.
+            let turned = chest.conjugate() * after * before.conjugate() * chest;
+            assert!(turned.angle_between(Quat::from_rotation_z(0.5)) < 0.01, "{turned:?}");
         }
     }
 

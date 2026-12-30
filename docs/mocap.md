@@ -13,7 +13,7 @@ It needs no Unreal and no suit. Regie runs on the computer with the graphics car
 ## Record
 
 1. Open the tab **Mocap** (V). Regie remembers the phone, or takes the only iPhone in the tailnet. Otherwise type its address.
-2. Open Live Link Face on the phone and leave it in sight. Look straight ahead and press **Recht vooruit**.
+2. Open Live Link Face on the phone and leave it in sight. Put it upright right in front of you at the height of your eyes. Look straight ahead with a relaxed face and press **Kalibreer**. From then on your face and eyes count from there, also in the recording. Do it again after the phone moved.
 3. For the body: **Kopieer adres voor je laptop**, open that address on the laptop and press **Camera aan**. The address stays the same, so keep a bookmark. Leave that browser tab in sight, because browsers slow down one that is hidden.
 4. Pick the character and a frame in which one sees her well. **Personage** shows her, **Camera** shows you with the skeleton over it.
 5. **R** counts down from three and records. With **Scène speelt mee** the scene plays with its sound from this frame, or through the range of the selected note, and ends the recording. R or Esc stops it earlier.

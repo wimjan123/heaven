@@ -103,6 +103,8 @@ pub struct RegieApp {
     pub view: Option<ShotInfo>,
     pub last_pixels: Option<Arc<[u8]>>,
     pub displayed_camera: Adjustment,
+    /// Somebody in the picture has a face that is performed.
+    displayed_face: bool,
     pub loading_message: String,
     pub status: String,
     pub dirty: bool,
@@ -226,6 +228,7 @@ impl RegieApp {
             view: None,
             last_pixels: None,
             displayed_camera: Adjustment::default(),
+            displayed_face: false,
             loading_message: format!("{initial_name} wordt voorbereid…"),
             status: "Scène laden…".into(),
             dirty: false,
@@ -341,6 +344,11 @@ impl RegieApp {
         PLAYBACK_RATES[self.rate_index]
     }
 
+    /// Whether somebody may go elsewhere in the scene. Not while it plays for a recording.
+    pub fn is_free(&self) -> bool {
+        self.is_ready() && !self.mocap.is_busy()
+    }
+
     pub fn is_ready(&self) -> bool {
         self.plan.is_some() && self.view.is_some() && self.pending_note.is_none()
     }
@@ -389,6 +397,7 @@ impl RegieApp {
     }
 
     pub fn open_current_scene(&mut self) {
+        self.finish_recording();
         self.stop_flight();
         self.stop_settle();
         self.pause(false);
@@ -405,7 +414,6 @@ impl RegieApp {
         self.monitor_drag = None;
         self.timeline_drag = None;
         self.open_menu = None;
-        self.finish_recording();
         self.replay = None;
         self.performer = None;
         // Somebody who records goes on with that in the next scene.
@@ -602,6 +610,7 @@ impl RegieApp {
                 self.view = Some(shot);
                 self.last_pixels = Some(pixels);
                 self.displayed_camera = request.camera;
+                self.displayed_face = request.face.is_some();
                 if let Some(distance) = distance {
                     self.focus_at(&request, distance);
                 }
@@ -610,6 +619,7 @@ impl RegieApp {
                 if let Some(pending) = self.pending_note.as_ref()
                     && shot_frame == pending.start
                     && request.camera == pending.camera
+                    && request.face.is_none()
                     && let Some(tx) = tx.as_deref_mut()
                 {
                     self.commit_pending_note(tx);
@@ -708,7 +718,7 @@ impl RegieApp {
 
     pub fn set_quality(&mut self, quality: Preview) {
         self.open_menu = None;
-        if self.quality == quality {
+        if self.quality == quality || self.mocap.is_busy() {
             return;
         }
         self.quality = quality;
@@ -840,6 +850,9 @@ impl RegieApp {
         self.monitor_drag = None;
         self.finish_recording();
         let faces = self.tab == SidebarTab::Mocap && tab != self.tab;
+        if self.replay.is_some() {
+            self.pause(false);
+        }
         self.tab = tab;
         self.ranging_armed = false;
         if tab == SidebarTab::Mocap {
@@ -850,6 +863,12 @@ impl RegieApp {
             if self.plan.is_some() && !self.playing {
                 self.send_draw(self.frame, true);
             }
+        }
+    }
+
+    fn leave_mocap(&mut self) {
+        if self.tab == SidebarTab::Mocap {
+            self.set_tab(SidebarTab::Feedback);
         }
     }
 
@@ -1383,6 +1402,8 @@ impl RegieApp {
     }
 
     pub fn add_note(&mut self, start: u32, end: u32, area: Option<[f32; 4]>, tx: &mut Tx) {
+        // A note is about the scene as it was staged, and not about a face that somebody tries.
+        self.leave_mocap();
         self.stop_flight();
         self.stop_settle();
         self.pause(false);
@@ -1394,6 +1415,7 @@ impl RegieApp {
         if let Some(view) = &self.view
             && view.frame == start
             && self.displayed_camera == cam
+            && !self.displayed_face
             && self.last_pixels.is_some()
         {
             if self.frame != start {
@@ -1433,6 +1455,7 @@ impl RegieApp {
         if self.plan.is_none() {
             return;
         }
+        self.leave_mocap();
         self.stop_flight();
         self.stop_settle();
         self.measuring = None;
@@ -1562,7 +1585,8 @@ impl RegieApp {
             return Some(LiveFace { who, names: replay.track.names.clone(), values: values.clone(), head: *head });
         }
         let face = self.mocap.face().filter(|_| self.live)?.face;
-        Some(LiveFace { who, names: face.names, values: face.values, head: self.mocap.turned(face.head) })
+        let (values, head) = self.mocap.off(&face);
+        Some(LiveFace { who, names: face.names, values, head })
     }
 
     fn poll_mocap(&mut self, tx: &mut Tx) -> bool {
@@ -1572,7 +1596,7 @@ impl RegieApp {
         let mut changed = self.tab == SidebarTab::Mocap;
         for news in self.mocap.poll() {
             changed = true;
-            if news == News::Begins && self.records_along() {
+            if news == News::Begins && self.records_along() && !self.playing {
                 self.toggle_play(tx);
             }
             self.hear(news);
@@ -1630,8 +1654,9 @@ impl RegieApp {
             self.status = "Verbind eerst de iPhone of een camera".into();
             return;
         }
-        let note = self.active_note().filter(|it| it.end > it.start).map(|it| (it.start, it.end));
         let last = self.plan.as_ref().map_or(0, |it| it.frames.saturating_sub(1));
+        // A note from an older version of the scene can lie behind its end.
+        let note = self.active_note().map(|it| (it.start, it.end.min(last))).filter(|it| it.1 > it.0);
         let (begin, end) = note.unwrap_or((self.frame, last));
         let along = self.along && self.is_ready() && begin < end;
         self.open_menu = None;
@@ -1640,6 +1665,8 @@ impl RegieApp {
         if self.plan.is_some() {
             self.set_frame(begin, true);
         }
+        // Whoever performs does so at the speed of life.
+        self.rate_index = PLAYBACK_RATES.iter().position(|it| *it == 1.0).unwrap_or(self.rate_index);
         self.recorded = (along, end);
         let plan = self.plan.as_ref();
         self.mocap.record(Piece {

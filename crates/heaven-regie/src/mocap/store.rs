@@ -6,7 +6,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -15,16 +15,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Sample, livelink::Face, web::Seen};
+use super::{
+    Sample,
+    livelink::{Face, Rest},
+    web::Seen,
+};
 use crate::model::timecode;
 
 /// Rows a second in the table of a face.
 pub const RATE: u32 = 60;
 /// Without a picture for longer than this, a face counts as lost.
 const LOST: f64 = 0.25;
+/// No packet is this much later than the quickest one.
+const JUMPS: f64 = 5.0;
 const ABOUT: &str = "take.json";
 /// What a recording consists of, by the sum of each file. Other tools read the same list.
 const SUMS: &str = "SHA256.json";
+/// Whoever writes what a recording is, or its list, does that alone: a note can come while the sums of the films are made.
+static WRITES: Mutex<()> = Mutex::new(());
 
 /// Everything about one recording. Seconds count from its zero, which is `begin` on the strip of the scene.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -66,6 +74,9 @@ pub struct FaceFile {
     pub metahuman: bool,
     /// The turn, nod and roll that counted as straight ahead, in radians. The table has them taken off already.
     pub neutral: [f32; 3],
+    /// What the phone made of the face at rest. The table counts from there. Empty when nobody calibrated.
+    #[serde(default)]
+    pub rest: BTreeMap<String, f32>,
     /// From and until, where the phone saw no face. The table holds the last one there.
     pub lost: Vec<[f64; 2]>,
 }
@@ -183,6 +194,7 @@ impl Take {
 
     /// Writes down what it is. Until its files are listed as well with [`Take::seal`], other tools leave it alone.
     pub fn save(&self) -> Result<()> {
+        let _alone = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         put(&self.path(ABOUT), &pretty(self)?)?;
         // Another note is no damage, so the list knows the new sum.
         let list = self.path(SUMS);
@@ -198,7 +210,10 @@ impl Take {
     pub fn seal(&self) -> Result<()> {
         let mut names = Vec::new();
         files(&self.folder, &self.folder, &mut names)?;
-        let sums: BTreeMap<String, String> = names.into_iter().map(|it| Ok((it.clone(), sum(&self.path(&it))?))).collect::<Result<_>>()?;
+        let mut sums: BTreeMap<String, String> =
+            names.into_iter().filter(|it| it != ABOUT).map(|it| Ok((it.clone(), sum(&self.path(&it))?))).collect::<Result<_>>()?;
+        let _alone = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+        sums.insert(ABOUT.into(), sum(&self.path(ABOUT))?);
         put(&self.path(SUMS), &pretty(&sums)?)
     }
 
@@ -307,13 +322,18 @@ pub struct Track {
 impl Track {
     /// Puts what came in on even steps from `zero`. The phone counts its pictures evenly, while the network brings them when it can, so
     /// its clock decides, laid on ours by the packet that was the quickest.
-    pub fn of(samples: &[Sample], zero: f64, seconds: f64, neutral: [f32; 3]) -> Option<Self> {
+    pub fn of(samples: &[Sample], zero: f64, seconds: f64, rest: &Rest) -> Option<Self> {
         let names = samples.last()?.face.names.clone();
         let mut kept: Vec<(f64, &Face)> = samples.iter().filter(|it| it.face.names == names).map(|it| (it.at, &it.face)).collect();
-        let even = kept.windows(2).all(|it| it[1].1.stamp > it[0].1.stamp);
-        let quickest = kept.iter().map(|it| it.0 - it.1.stamp).fold(f64::INFINITY, f64::min);
-        if even {
+        let late = |it: &(f64, &Face)| it.0 - it.1.stamp;
+        let quickest = kept.iter().map(late).fold(f64::INFINITY, f64::min);
+        let slowest = kept.iter().map(late).fold(f64::NEG_INFINITY, f64::max);
+        // A clock that somebody set, or that began a new day, is no clock.
+        if slowest - quickest < JUMPS {
             kept.iter_mut().for_each(|it| it.0 = it.1.stamp + quickest);
+            // The network may bring one twice, or after the next.
+            kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+            kept.dedup_by(|a, b| a.0 == b.0);
         }
         let end = zero + seconds;
         if !kept.iter().any(|it| (zero..=end).contains(&it.0)) {
@@ -324,7 +344,6 @@ impl Track {
         for gap in edges.windows(2).filter(|it| it[1] - it[0] > LOST && it[1] > zero && it[0] < end) {
             lost.push([(gap[0].max(zero) - zero), (gap[1].min(end) - zero)]);
         }
-        let head = |face: &Face| std::array::from_fn(|it| face.head[it] - neutral[it]);
         let rows = (0..=(seconds * f64::from(RATE)).floor() as usize)
             .map(|row| {
                 let at = zero + row as f64 / f64::from(RATE);
@@ -332,9 +351,10 @@ impl Track {
                 let (from, to) = (&kept[next.saturating_sub(1)], &kept[next]);
                 let gap = to.0 - from.0;
                 let share = if gap <= 0.0 || gap > LOST { f64::from(u8::from(at >= to.0)) } else { ((at - from.0) / gap).clamp(0.0, 1.0) } as f32;
-                let values = from.1.values.iter().zip(to.1.values.iter()).map(|(a, b)| a + (b - a) * share).collect();
-                let (a, b): ([f32; 3], [f32; 3]) = (head(from.1), head(to.1));
-                (values, std::array::from_fn(|it| a[it] + (b[it] - a[it]) * share))
+                let between = |a: f32, b: f32| a + (b - a) * share;
+                let values = from.1.values.iter().zip(to.1.values.iter()).map(|(a, b)| between(*a, *b)).collect();
+                let head = std::array::from_fn(|it| between(from.1.head[it], to.1.head[it]));
+                rest.off(&Face { stamp: 0.0, names: names.clone(), values, head })
             })
             .collect();
         Some(Self { names, rows, lost })

@@ -16,7 +16,7 @@ use std::{
 
 use rune::Waker;
 
-use livelink::Face;
+use livelink::{Face, Rest};
 use phone::{Link, Phone, Status};
 use store::{CameraFile, FaceFile, PhoneFiles, PoseFile, Take, Track};
 use web::Web;
@@ -168,7 +168,8 @@ pub enum Phase {
 /// A recording that stopped, while some of it is still on its way.
 struct Closing {
     take: Take,
-    until: f64,
+    /// When it stopped, or none when nobody waits for anything any longer.
+    since: Option<f64>,
     /// The film and the phone that still have to say that they are done.
     film: bool,
     phone: bool,
@@ -196,7 +197,8 @@ pub struct Mocap {
     pub address: Option<String>,
     /// Whether the phone keeps a recording of its own as well.
     pub phone_films: bool,
-    pub neutral: Option<[f32; 3]>,
+    /// How the performer looks at rest. None before the first face.
+    pub rest: Option<Rest>,
     pub phase: Phase,
     closing: Vec<Closing>,
     /// When each recording of this session had its zero.
@@ -219,7 +221,7 @@ impl Mocap {
             web: None,
             no_camera: None,
             phone_films: true,
-            neutral: None,
+            rest: None,
             phase: Phase::Idle,
             closing: Vec::new(),
             zeros: Vec::new(),
@@ -296,7 +298,7 @@ impl Mocap {
     pub fn connect(&mut self, address: &str) -> anyhow::Result<()> {
         let address = address.trim();
         self.address = (!address.is_empty()).then(|| address.to_owned());
-        self.neutral = None;
+        self.rest = None;
         if let Some(phone) = &self.phone {
             phone.connect(self.address.as_deref());
         }
@@ -319,17 +321,16 @@ impl Mocap {
         open(&self.shared.faces).times.iter().filter(|it| now - **it <= 1.0).count()
     }
 
-    /// The face as it is now is that of somebody who looks straight ahead.
-    pub fn straight(&mut self) -> bool {
-        let face = self.face();
-        self.neutral = face.as_ref().map(|it| it.face.head).or(self.neutral);
-        face.is_some()
+    /// The face as it is now is at rest and looks straight ahead.
+    pub fn calibrate(&mut self) -> bool {
+        let Some(Sample { face, .. }) = self.face() else { return false };
+        self.rest = Some(Rest { head: face.head, face: Some(face) });
+        true
     }
 
-    /// How a head is turned against one that looks straight ahead.
-    pub fn turned(&self, head: [f32; 3]) -> [f32; 3] {
-        let neutral = self.neutral.unwrap_or_default();
-        std::array::from_fn(|it| head[it] - neutral[it])
+    /// The numbers of a face and the turn of its head, against the rest of whoever performs.
+    pub fn off(&self, face: &Face) -> (Arc<[f32]>, [f32; 3]) {
+        self.rest.clone().unwrap_or_default().off(face)
     }
 
     /// Whether there is anything to record.
@@ -376,6 +377,7 @@ impl Mocap {
             Phase::Counts { rolls: None, .. } => vec![News::Says("Opname afgebroken".into())],
             Phase::Counts { rolls: Some(mut take), zero, .. } => {
                 take.problems.push("Afgebroken voor het begin".into());
+                take.end = take.begin;
                 self.close(*take, zero, 0.0)
             }
             Phase::Rolls { zero, mut take } => {
@@ -419,14 +421,15 @@ impl Mocap {
         let filmed = self.web.as_ref().is_some_and(|it| it.films(&take.id));
         let seen = self.web.as_ref().map(Web::stop).unwrap_or_default();
         take.seconds = (seconds * 1000.0).round() / 1000.0;
-        let neutral = self.neutral.unwrap_or_default();
-        if let Some(track) = Track::of(&samples, zero, seconds, neutral) {
+        let rest = self.rest.clone().unwrap_or_default();
+        if let Some(track) = Track::of(&samples, zero, seconds, &rest) {
             let about = FaceFile {
                 file: "face.csv".into(),
                 fps: store::RATE,
                 frames: track.rows.len() as u32,
                 metahuman: samples.last().is_some_and(|it| it.face.is_metahuman()),
-                neutral,
+                neutral: rest.head,
+                rest: rest.face.iter().flat_map(|it| it.names.iter().cloned().zip(it.values.iter().copied())).filter(|it| it.1 > 0.005).collect(),
                 lost: track.lost.clone(),
             };
             match track.write(&take.path(&about.file)) {
@@ -453,8 +456,19 @@ impl Mocap {
             camera.begins -= zero;
         }
         self.zeros.push((take.id.clone(), zero));
-        self.closing.push(Closing { take, until: self.shared.now() + LATE, film: filmed, phone: films });
-        self.settle()
+        self.closing.push(Closing { take, since: Some(self.shared.now()), film: filmed, phone: films });
+        // A film that was done just now does not have to come any more, but it was told.
+        let mut out = Vec::new();
+        self.listen(&mut out);
+        out.extend(self.settle());
+        out
+    }
+
+    fn listen(&mut self, out: &mut Vec<News>) {
+        let events = std::mem::take(&mut *open(&self.shared.events));
+        for event in events {
+            self.hear(event, out);
+        }
     }
 
     /// Writes down every recording that is complete, or that nobody can wait for any longer.
@@ -462,13 +476,16 @@ impl Mocap {
         let now = self.shared.now();
         let mut out = Vec::new();
         for closing in std::mem::take(&mut self.closing) {
-            let late = now > closing.until;
+            // A long film over a slow network goes on for as long as something of it comes in.
+            let heard = self.web.as_ref().filter(|_| closing.film).map_or(0.0, |it| it.heard(&closing.take.id));
+            let late = closing.since.is_none_or(|it| now - it.max(heard) > LATE);
             if (closing.film || closing.phone) && !late {
                 self.closing.push(closing);
                 continue;
             }
             let mut take = closing.take;
             if closing.film {
+                self.web.iter().for_each(|it| it.forget(&take.id));
                 take.problems.push("De film van de camera kwam niet af. Wat er is, staat in de map als .part".into());
             }
             if closing.phone {
@@ -521,9 +538,9 @@ impl Mocap {
     pub fn poll(&mut self) -> Vec<News> {
         let mut out = Vec::new();
         let now = self.shared.now();
-        if self.neutral.is_none() {
-            // Until somebody says otherwise, the first face looks straight ahead.
-            self.straight();
+        if self.rest.is_none() {
+            // Until somebody says otherwise, the first face looks straight ahead. Whether it is at rest nobody knows.
+            self.rest = self.face().map(|it| Rest { head: it.face.head, face: None });
         }
         if let Phase::Counts { zero, piece, rolls } = &self.phase {
             let (zero, piece) = (*zero, piece.clone());
@@ -545,10 +562,7 @@ impl Mocap {
             self.phase = Phase::Rolls { zero: now, take };
             out.push(News::Begins);
         }
-        let events = std::mem::take(&mut *open(&self.shared.events));
-        for event in events {
-            self.hear(event, &mut out);
-        }
+        self.listen(&mut out);
         out.extend(self.settle());
         out
     }
@@ -650,8 +664,12 @@ impl Mocap {
             thread::sleep(Duration::from_millis(20));
         }
         // What nobody waits for any longer is written down as it is.
-        self.closing.iter_mut().for_each(|it| it.until = 0.0);
+        self.closing.iter_mut().for_each(|it| it.since = None);
         self.settle();
+        // The phone keeps what it did not send yet, and somebody can fetch it another time.
+        for take in std::mem::take(&mut self.fetching) {
+            self.seal(&take);
+        }
         let until = Instant::now() + Duration::from_secs(10);
         while self.sealing > 0 && Instant::now() < until {
             self.poll();

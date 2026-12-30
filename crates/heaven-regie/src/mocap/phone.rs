@@ -2,7 +2,7 @@
 //! learns which files that gave. The files themselves come over a second one. Nothing here can delete a recording from the phone.
 
 use std::{
-    fs::{self, File},
+    fs,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket},
     path::{Path, PathBuf},
@@ -277,16 +277,29 @@ struct Wanted {
     next: Instant,
 }
 
+/// The connection is of no use any more. After half an answer the next one would begin in the middle.
+fn broken(why: &anyhow::Error) -> bool {
+    why.downcast_ref::<std::io::Error>().is_some() || why.downcast_ref::<serde_json::Error>().is_some()
+}
+
 fn work(shared: &Arc<Shared>, orders: &Receiver<Order>) {
     let mut address: Option<String> = None;
     let mut line: Option<Line> = None;
     let mut wanted: Vec<Wanted> = Vec::new();
+    // The recording that we began, because one that somebody began on the phone is not ours to stop.
+    let mut ours: Option<String> = None;
+    let copies = Arc::new(AtomicBool::new(false));
     let (mut tries, mut asks) = (Instant::now(), Instant::now());
     loop {
         match orders.recv_timeout(Duration::from_millis(100)) {
             Ok(Order::Connect(to)) => {
-                line = None;
+                (line, ours) = (None, None);
                 tries = Instant::now();
+                if to != address {
+                    for one in wanted.drain(..) {
+                        shared.tell(Event::PhoneFetched { run: one.run, made: Err("er is een andere iPhone gekozen".into()) });
+                    }
+                }
                 shared.phone(|it| *it = Status { link: if to.is_some() { Link::Seeks } else { Link::Off }, fetched: it.fetched, ..Status::default() });
                 address = to;
             }
@@ -298,20 +311,31 @@ fn work(shared: &Arc<Shared>, orders: &Receiver<Order>) {
                 let at = shared.now();
                 match made {
                     Ok(_) => {
+                        ours = Some(run.clone());
                         shared.phone(|it| it.records = true);
                         shared.tell(Event::PhoneRolls { run, at });
                     }
-                    Err(why) => shared.tell(Event::PhoneFails { run, why: format!("{why:#}") }),
+                    Err(why) => {
+                        line = line.filter(|_| !broken(&why));
+                        shared.tell(Event::PhoneFails { run, why: format!("{why:#}") });
+                    }
                 }
             }
             Ok(Order::Stop { run }) => {
+                // Whoever could not begin it said so already.
+                if ours.take_if(|it| *it == run).is_none() {
+                    continue;
+                }
                 let made = line.as_mut().context("De iPhone is niet verbonden").and_then(|line| line.talk.ask("/take/record/stop", None));
                 match made.and_then(|it| Ok(it["name"].as_str().context("De iPhone zegt niet hoe de opname heet")?.to_owned())) {
                     Ok(name) => {
                         shared.phone(|it| it.records = false);
                         shared.tell(Event::PhoneStops { run, name });
                     }
-                    Err(why) => shared.tell(Event::PhoneFails { run, why: format!("{why:#}") }),
+                    Err(why) => {
+                        line = line.filter(|_| !broken(&why));
+                        shared.tell(Event::PhoneFails { run, why: format!("{why:#}") });
+                    }
                 }
             }
             Ok(Order::Fetch { run, name, folder }) => wanted.push(Wanted { run, name, folder, tries: 0, next: Instant::now() }),
@@ -361,16 +385,21 @@ fn work(shared: &Arc<Shared>, orders: &Receiver<Order>) {
                 }
             }
         }
-        if let Some(open) = &mut line
+        // One after the other, and each only for so long as the phone may still come back.
+        if !copies.load(Ordering::Relaxed)
             && let Some(index) = wanted.iter().position(|it| Instant::now() >= it.next)
         {
             let mut one = wanted.swap_remove(index);
-            match files(&mut open.talk, &one.name) {
-                Ok(files) => {
-                    let (shared, export) = (shared.clone(), open.export);
+            let told = line.as_mut().context("De iPhone is niet verbonden").and_then(|line| Ok((line.export, files(&mut line.talk, &one.name)?)));
+            line = line.filter(|_| !told.as_ref().is_err_and(broken));
+            match told {
+                Ok((export, files)) => {
+                    let (shared, over) = (shared.clone(), copies.clone());
+                    copies.store(true, Ordering::Relaxed);
                     let _ = thread::Builder::new().name("regie-fetch".into()).spawn(move || {
                         let part = |share| shared.phone(|it| it.fetched = Some(share));
                         let made = copy(export, &one.name, &files, &one.folder, part).map_err(|why| format!("{why:#}"));
+                        over.store(false, Ordering::Relaxed);
                         shared.phone(|it| it.fetched = None);
                         shared.tell(Event::PhoneFetched { run: one.run, made });
                     });
@@ -453,7 +482,8 @@ fn copy(from: SocketAddr, take: &str, files: &[(String, u64)], folder: &Path, pa
         let mut wanted = [0; 16];
         stream.read_exact(&mut wanted)?;
         ensure!(sum.finalize().as_slice() == wanted, "{name} kwam beschadigd aan");
-        File::sync_all(&out)?;
+        out.sync_all()?;
+        drop(out);
         fs::rename(&half, &target)?;
     }
     Ok(files.iter().map(|it| it.0.clone()).collect())

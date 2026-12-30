@@ -5,7 +5,6 @@ use rune::{Color, Cursor, Cx, El, LineCap, PointerButton, ScrollSpec, Shape, Sur
 use crate::{
     app::{MocapView, OpenMenu, PLAYBACK_RATES, RegieApp, SidebarTab, fit_16_9},
     mocap::{
-        livelink::Face,
         phone::Link,
         web::{Address, Seen},
     },
@@ -108,8 +107,9 @@ pub fn view(s: &RegieApp, cx: &mut Cx<RegieApp>) -> El {
 }
 
 fn header_bar(s: &RegieApp) -> El {
-    let has_prev = s.scene_index > 0;
-    let has_next = s.scene_index + 1 < s.scenes.len();
+    let free = !s.mocap.is_busy();
+    let has_prev = free && s.scene_index > 0;
+    let has_next = free && s.scene_index + 1 < s.scenes.len();
     let has_entries = !s.entries().is_empty();
 
     let mut prev = btn("prev-scene", "<", false, false, has_prev).w(32.0).px(0.0);
@@ -123,18 +123,18 @@ fn header_bar(s: &RegieApp) -> El {
         next = next.on_press(move |s: &mut RegieApp| s.open_scene(target));
     }
 
-    let scene_btn =
-        btn("scene-picker", format!("{}  ▾", s.scene_name()), s.open_menu == Some(OpenMenu::Scene), false, true).min_w(156.0).on_press(|s: &mut RegieApp| {
+    let mut scene_btn = btn("scene-picker", format!("{}  ▾", s.scene_name()), s.open_menu == Some(OpenMenu::Scene), false, free).min_w(156.0);
+    let mut reload_btn = btn("reload-scene", "↻", false, false, free).w(32.0).px(0.0);
+    let mut quality_btn = btn("quality-picker", format!("{}  ▾", s.quality.label()), s.open_menu == Some(OpenMenu::Quality), false, free).min_w(136.0);
+    if free {
+        scene_btn = scene_btn.on_press(|s: &mut RegieApp| {
             s.open_menu = if s.open_menu == Some(OpenMenu::Scene) { None } else { Some(OpenMenu::Scene) };
         });
-
-    let reload_btn = btn("reload-scene", "↻", false, false, true).w(32.0).px(0.0).on_press(|s: &mut RegieApp| s.open_current_scene());
-
-    let quality_btn = btn("quality-picker", format!("{}  ▾", s.quality.label()), s.open_menu == Some(OpenMenu::Quality), false, true).min_w(136.0).on_press(
-        |s: &mut RegieApp| {
+        reload_btn = reload_btn.on_press(|s: &mut RegieApp| s.open_current_scene());
+        quality_btn = quality_btn.on_press(|s: &mut RegieApp| {
             s.open_menu = if s.open_menu == Some(OpenMenu::Quality) { None } else { Some(OpenMenu::Quality) };
-        },
-    );
+        });
+    }
 
     let mut copy_all = btn("copy-all", "Kopieer alles", false, true, has_entries);
     if has_entries {
@@ -228,7 +228,7 @@ fn monitor_column(s: &RegieApp, cx: &mut Cx<RegieApp>) -> El {
 }
 
 fn transport_bar(s: &RegieApp) -> El {
-    let ready = s.is_ready();
+    let ready = s.is_free();
     let fps = s.plan.as_ref().map_or(30, |p| p.fps);
     let total_frames = s.plan.as_ref().map_or(0, |p| p.frames);
     let last = total_frames.saturating_sub(1);
@@ -281,7 +281,7 @@ fn transport_bar(s: &RegieApp) -> El {
 }
 
 fn sidebar(s: &RegieApp) -> El {
-    let ready = s.is_ready();
+    let ready = s.is_free();
     let fb_tab =
         btn("tab-feedback", "Feedback", s.tab == SidebarTab::Feedback, false, true).grow(1.0).on_press(|s: &mut RegieApp| s.set_tab(SidebarTab::Feedback));
     let mut cam_tab = btn("tab-camera", "Camera", s.tab == SidebarTab::Camera, false, ready).grow(1.0);
@@ -711,16 +711,16 @@ fn draw_body(seen: &Seen, w: f32, h: f32) -> Shape {
 }
 
 /// A plain face that does what the phone sees, so that one knows at once whether it works. It is a mirror.
-fn draw_face(face: Option<(&Face, [f32; 3])>, w: f32, h: f32) -> Shape {
+fn draw_face(face: Option<(&[String], &[f32], [f32; 3])>, w: f32, h: f32) -> Shape {
     let color = if face.is_some() { MINT } else { BORDER };
     let of = |metahuman: &str, arkit: &str| {
-        let find = |(face, _): (&Face, _)| {
-            let index = face.names.iter().position(|it| it.strip_prefix("CTRL_expressions_") == Some(metahuman) || it == arkit)?;
-            face.values.get(index).copied()
+        let find = |(names, values, _): (&[String], &[f32], _)| {
+            let index = names.iter().position(|it| it.strip_prefix("CTRL_expressions_") == Some(metahuman) || it == arkit)?;
+            values.get(index).copied()
         };
         face.and_then(find).unwrap_or(0.0)
     };
-    let head = face.map_or([0.0; 3], |it| it.1);
+    let head = face.map_or([0.0; 3], |it| it.2);
     let (r, middle) = (h * 0.44, [w / 2.0, h / 2.0]);
     let slides = [-head[0].clamp(-0.8, 0.8) * r * 0.55, -head[1].clamp(-0.8, 0.8) * r * 0.55];
     let (sin, cos) = (-head[2].clamp(-0.8, 0.8)).sin_cos();
@@ -748,7 +748,9 @@ fn draw_face(face: Option<(&Face, [f32; 3])>, w: f32, h: f32) -> Shape {
             let (left, right) = (of(&format!("eyeLookLeft{l}"), ""), of(&format!("eyeLookRight{l}"), ""));
             let aside = if side == 0 { inside - outside } else { outside - inside } + right - left;
             let up = own("eyeLookUp", "EyeLookUp") - own("eyeLookDown", "EyeLookDown");
-            shape = shape.fill(ring(x + aside * 0.09, -0.12 - up * 0.05, 0.05, 0.05, true), color);
+            // Somebody rarely looks further than a third of the way, and that has to show in a face this small.
+            let (aside, up) = ((aside * 0.3).clamp(-0.12, 0.12), (up * 0.16).clamp(-0.06, 0.06) * open.min(1.0));
+            shape = shape.fill(ring(x + aside, -0.12 - up, 0.055, 0.055, true), color);
         }
         let inner = of(&format!("browRaiseIn{l}"), "BrowInnerUp") - own("browDown", "BrowDown");
         let outer = own("browRaiseOuter", "BrowOuterUp") - 0.6 * own("browDown", "BrowDown");
@@ -829,20 +831,16 @@ fn mocap_panel(s: &RegieApp) -> El {
         phone = phone.child(text("De iPhone is te warm en slaat beelden over. Laat hem even afkoelen.").font(dim_style()).color(GOLD).wrap());
     }
     if status.link == Link::On || has_face {
-        let turned = sample.as_ref().map(|it| (&it.face, s.mocap.turned(it.face.head)));
-        let neutral = btn("mocap-straight", "Recht vooruit", false, false, has_face).on_press(|s: &mut RegieApp| {
-            if s.mocap.straight() {
-                s.status = "Deze stand is nu recht vooruit".into();
+        let own = sample.as_ref().map(|it| (it.face.names.clone(), s.mocap.off(&it.face)));
+        let turned = own.as_ref().map(|(names, (values, head))| (&names[..], &values[..], *head));
+        let neutral = btn("mocap-calibrate", "Kalibreer", false, false, has_face).on_press(|s: &mut RegieApp| {
+            if s.mocap.calibrate() {
+                s.status = "Gekalibreerd op je rustgezicht".into();
             }
         });
-        phone = phone.child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(12.0)
-                .child(canvas(draw_face(turned, 88.0, 88.0)).key("mocap-face").w(88.0).h(88.0))
-                .child(col().grow(1.0).gap(6.0).child(text("Kijk recht vooruit en klik:").font(dim_style()).color(TEXT_DIM).wrap()).child(neutral)),
-        );
+        phone = phone.child(row().w_full().items_center().gap(12.0).child(canvas(draw_face(turned, 88.0, 88.0)).key("mocap-face").w(88.0).h(88.0)).child(
+            col().grow(1.0).gap(6.0).child(text("Kijk recht vooruit met een ontspannen gezicht:").font(dim_style()).color(TEXT_DIM).wrap()).child(neutral),
+        ));
     } else {
         if let Link::Fails(why) = &status.link {
             phone = phone.child(text(why.clone()).font(dim_style()).color(GOLD).wrap());
@@ -1029,7 +1027,7 @@ fn stepper(ready: bool, id: &'static str, title: &'static str, value: String, mi
 }
 
 fn tracks_bar(s: &RegieApp, cx: &mut Cx<RegieApp>) -> El {
-    let ready = s.is_ready();
+    let ready = s.is_free();
     let fps = s.plan.as_ref().map_or(30, |p| p.fps);
     let beat_label = match (s.plan.as_ref(), s.current_beat_index()) {
         (Some(plan), Some(i)) => format!("{}  {}  ▾", timecode(plan.beats[i].start, fps), plan.beats[i].id),

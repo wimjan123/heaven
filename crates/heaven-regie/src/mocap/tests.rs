@@ -160,7 +160,7 @@ fn a_recording_of_everything_at_once() {
     let mut mocap = Mocap::new(home.clone());
     mocap.address = Some(phone());
     mocap.begin(Some(0), false);
-    until(&mut mocap, "a face", |it, _| it.face().is_some() && it.neutral.is_some() && it.status().battery == Some(0.5));
+    until(&mut mocap, "a face", |it, _| it.face().is_some() && it.rest.is_some() && it.status().battery == Some(0.5));
 
     // A browser comes by, and only the page with the key gets an answer.
     let url = mocap.web().unwrap().address().url().unwrap().to_owned();
@@ -248,6 +248,77 @@ fn a_recording_of_everything_at_once() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+fn piece() -> Piece {
+    Piece { game: "Sample".into(), scene: "Hall".into(), fps: 30, ..Piece::default() }
+}
+
+#[test]
+fn a_camera_that_is_early_late_or_gone_never_holds_anything_up() {
+    let home = folder("camera");
+    let mut mocap = Mocap::new(home.clone());
+    mocap.begin(Some(0), false);
+    let url = mocap.web().unwrap().address().url().unwrap().to_owned();
+    ask(&url, "hello?me=a", Some(b""));
+    // Another page only hears that it is not the one, and that somebody is.
+    let other = told(&url, "state?version=0&me=b");
+    assert_eq!((&other["mine"], &other["taken"], &other["run"]), (&json!(false), &json!(true), &Value::Null));
+    let rolls = |mocap: &mut Mocap| {
+        ask(&url, "picture?me=a", Some(&picture()));
+        mocap.record(piece());
+        until(mocap, "the run", |it, _| matches!(&it.phase, Phase::Counts { rolls: Some(_), .. }));
+    };
+
+    // Stopped before zero, and before the page heard of it: there is nothing to wait for.
+    rolls(&mut mocap);
+    mocap.stop(0);
+    assert!(mocap.closing.is_empty());
+
+    // The film is whole before Regie looks, for instance because another camera took over.
+    rolls(&mut mocap);
+    let run = told(&url, "state?version=0&me=a")["run"].as_str().unwrap().to_owned();
+    ask(&url, &format!("take/{run}/0?kind=mp4"), Some(b"film"));
+    let about = json!({ "file": "", "begins": 1.0, "size": [8, 8], "device": "test" }).to_string();
+    // The page asks again when our answer got lost.
+    for _ in 0..2 {
+        assert_eq!(ask(&url, &format!("take/{run}/end"), Some(about.as_bytes())).0, 200);
+    }
+    mocap.stop(0);
+    let last = |home: &Path| store::takes(home, "Hall").into_iter().next().unwrap();
+    assert_eq!(last(&home).camera.unwrap().file, "body.mp4");
+
+    // It went away in the middle. Closing the window keeps what there is and says so.
+    rolls(&mut mocap);
+    let run = told(&url, "state?version=0&me=a")["run"].as_str().unwrap().to_owned();
+    ask(&url, &format!("take/{run}/0?kind=webm"), Some(b"half"));
+    mocap.quit(0);
+    let take = last(&home);
+    assert!(take.camera.is_none() && take.problems.iter().any(|it| it.contains(".part")), "{:?}", take.problems);
+    assert!(take.path("body.webm.part").is_file() && take.path("SHA256.json").is_file());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_note_that_comes_while_the_sums_are_made_is_in_the_list() {
+    let home = folder("sums");
+    let mut take = Take::begin(&home, Take { scene: "Hall".into(), ..Take::default() }).unwrap();
+    std::fs::write(take.path("body.mp4"), vec![7; 32 << 20]).unwrap();
+    take.save().unwrap();
+    let seals = take.clone();
+    let other = thread::spawn(move || (0..3).for_each(|_| seals.seal().unwrap()));
+    while !other.is_finished() {
+        take.note.push('x');
+        take.save().unwrap();
+    }
+    other.join().unwrap();
+    let list: Value = serde_json::from_slice(&std::fs::read(take.path("SHA256.json")).unwrap()).unwrap();
+    let sum: String = sha2::Digest::finalize(sha2::Digest::chain_update(<sha2::Sha256 as sha2::Digest>::new(), std::fs::read(take.path("take.json")).unwrap()))
+        .iter()
+        .map(|it: &u8| format!("{it:02x}"))
+        .collect();
+    assert_eq!(list["take.json"], sum);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn without_a_phone_or_a_camera_nothing_waits() {
     let home = folder("alone");
@@ -277,7 +348,7 @@ fn a_face_lies_on_even_steps_whatever_the_network_does() {
     // Its value is the time on the phone, and the packets come 20 to 60 ms late.
     let samples: Vec<Sample> =
         (0..180).map(|it| sample(10.0 + f64::from(it) / 60.0 + 0.02 + 0.04 * f64::from(it % 3) / 2.0, f64::from(it) / 60.0, it as f32 / 60.0)).collect();
-    let track = Track::of(&samples, 11.0, 1.5, [0.0; 3]).unwrap();
+    let track = Track::of(&samples, 11.0, 1.5, &Rest::default()).unwrap();
     assert_eq!(track.rows.len(), 91);
     for (row, (values, head)) in track.rows.iter().enumerate() {
         let wanted = 0.98 + row as f32 / 60.0;
@@ -285,13 +356,19 @@ fn a_face_lies_on_even_steps_whatever_the_network_does() {
     }
     assert!(track.lost.is_empty());
 
+    // One that comes twice or after the next changes nothing.
+    let mut mixed = samples.clone();
+    mixed.swap(70, 71);
+    mixed.insert(90, samples[90].clone());
+    assert_eq!(Track::of(&mixed, 11.0, 1.5, &Rest::default()).unwrap(), track);
+
     // Half a second without a face stands still and is told, and one that came too late or too early is no recording.
     let gap: Vec<Sample> = samples.iter().filter(|it| !(1.5..2.0).contains(&it.face.stamp)).cloned().collect();
-    let track = Track::of(&gap, 11.0, 1.5, [0.0; 3]).unwrap();
+    let track = Track::of(&gap, 11.0, 1.5, &Rest::default()).unwrap();
     assert_eq!(track.lost.len(), 1);
     assert!((track.lost[0][1] - track.lost[0][0] - 0.517).abs() < 0.01);
     assert_eq!(track.rows[40].0, track.rows[50].0);
-    assert!(Track::of(&samples, 20.0, 1.0, [0.0; 3]).is_none() && Track::of(&[], 0.0, 1.0, [0.0; 3]).is_none());
+    assert!(Track::of(&samples, 20.0, 1.0, &Rest::default()).is_none() && Track::of(&[], 0.0, 1.0, &Rest::default()).is_none());
 }
 
 #[test]
@@ -300,7 +377,7 @@ fn the_reader_of_recordings_takes_our_table() {
     store::private(&home).unwrap();
     let samples: Vec<Sample> = (0..120).map(|it| sample(f64::from(it) / 60.0, f64::from(it) / 60.0, 0.5)).collect();
     let path = home.join("face.csv");
-    Track::of(&samples, 0.0, 1.5, [0.5, 0.0, 0.0]).unwrap().write(&path).unwrap();
+    Track::of(&samples, 0.0, 1.5, &Rest { head: [0.5, 0.0, 0.0], face: None }).unwrap().write(&path).unwrap();
     struct Nobody(heaven_clip::Inputs);
     impl heaven_clip::People for Nobody {
         fn inputs(&self) -> &heaven_clip::Inputs {
