@@ -351,7 +351,7 @@ impl Store {
             return Ok(None);
         }
         // An engine from before pleats had a cage of their own bakes another one from the same file.
-        let pleats = if (0..about.patterns.len()).any(|it| file.has(&format!("p{it}_map_Fullness"))) { " pleats 2" } else { "" };
+        let pleats = if (0..about.patterns.len()).any(|it| file.had(&format!("p{it}_map_Fullness"))) { " pleats 2" } else { "" };
         let skin = self.raw_path(body);
         // Several people have a body with the same last name, and the cage lies on the skin of this one.
         let path = self.baked_path(
