@@ -106,6 +106,25 @@ onmessage = async ({ data }) => {
   data.picture.close();
   postMessage({ at: data.at, ...seen });
 };`;
+// The hands have one of their own, so that a body is as quick as it was. It is told where to look by where the body was a moment ago.
+const HANDS = `let finds;
+onmessage = async ({ data }) => {
+  if (data.from) {
+    try {
+      const { HandLandmarker } = await import(data.from + 'vision_bundle.mjs');
+      const files = { wasmLoaderPath: data.from + 'vision_wasm_internal.js', wasmBinaryPath: data.from + 'vision_wasm_internal.wasm' };
+      const open = delegate => HandLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: data.from + 'hand_landmarker.task', delegate }, runningMode: 'IMAGE', numHands: 2, minHandDetectionConfidence: .25, minHandPresenceConfidence: .25 });
+      finds = await open('GPU').catch(() => open('CPU'));
+      postMessage({ ready: true });
+    } catch (wrong) { postMessage({ wrong: String(wrong) }); }
+    return;
+  }
+  try {
+    const { landmarks, worldLandmarks, handedness } = finds.detect(data.near);
+    postMessage({ found: landmarks.map((it, n) => ({ image: it.map(it => [it.x, it.y]), world: worldLandmarks[n].map(it => [it.x, it.y, it.z]), is: handedness[n][0].categoryName, sure: handedness[n][0].score })) });
+  } catch (wrong) { postMessage({ wrong: String(wrong) }); }
+  data.near.close();
+};`;
 let finds, found = [], tells = false, looks = true;
 function finder() {
   if (finds) return;
@@ -118,6 +137,44 @@ function finder() {
     if (data.at) draws(data);
   };
   finds.postMessage({ from: location.origin + base + 'finder/' });
+  grips();
+}
+// Both hands as they were seen last, each until somebody looked again, and what is looked at now.
+let hands = [null, null], reaches, near;
+function grips() {
+  reaches = new Worker(URL.createObjectURL(new Blob([HANDS], { type: 'text/javascript' })));
+  const fails = wrong => { console.error(wrong); reaches = undefined; hands = [null, null]; };
+  reaches.onerror = it => fails(it.message);
+  reaches.onmessage = ({ data }) => {
+    if (data.wrong) return fails(data.wrong);
+    if (data.ready) return near = {};
+    const { side, from, size, wrist } = near;
+    let best = null, least = .3;
+    for (const { image, world, is, sure } of data.found) {
+      const points = image.map(([x, y]) => [from[0] + x * size, from[1] + y * size]), off = Math.hypot(points[0][0] - wrist[0], points[0][1] - wrist[1]) / size;
+      // The other hand can be in the same piece.
+      if (off > least || sure > .9 && is !== ['Left', 'Right'][side]) continue;
+      least = off; best = { image: points.map(([x, y]) => [x / video.videoWidth, y / video.videoHeight]), world };
+    }
+    hands[side] = best;
+    near = { side };
+  };
+  reaches.postMessage({ from: location.origin + base + 'finder/' });
+}
+// A hand is small in the picture of a whole body, so each one in turn is looked at from near by, in all the points that the camera has.
+async function reach(points) {
+  if (!reaches || !near || near.from) return;
+  const side = near.side ? 0 : 1, wide = video.videoWidth, high = video.videoHeight;
+  if (points[15 + side][2] < .4) { hands[side] = null; near = { side }; return; }
+  const [wrist, index, pinky, left, right] = [15 + side, 19 + side, 17 + side, 11, 12].map(it => [points[it][0] * wide, points[it][1] * high]);
+  const away = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]), middle = [0, 1].map(it => (2 * index[it] + pinky[it]) / 3);
+  // A hand that points at the camera is short, but the shoulders are not.
+  const size = Math.round(Math.max(4 * (1.37 * away(middle, wrist) + .58 * away(index, pinky)), .6 * away(left, right), 48)), from = middle.map(it => Math.round(it - size / 2));
+  near = { side, from, size, wrist };
+  try {
+    const it = await createImageBitmap(video, ...from, size, size, { resizeWidth: 256, resizeHeight: 256 });
+    reaches?.postMessage({ near: it }, [it]);
+  } catch (wrong) { console.error(wrong); near = { side }; }
 }
 const round = rows => rows.map(it => it.map(it => Math.round(it * 1e4) / 1e4));
 async function body(at) {
@@ -132,10 +189,16 @@ async function body(at) {
 function draws({ at, image, world }) {
   const lines = $('lines'), draw = lines.getContext('2d');
   if (lines.width !== video.videoWidth) { lines.width = video.videoWidth; lines.height = video.videoHeight; } else draw.clearRect(0, 0, lines.width, lines.height);
+  if (!image) hands = [null, null];
   if (!image || !active) return;
-  found.push({ at: clock(at), image: round(image), world: round(world) });
+  reach(image);
+  found.push({ at: clock(at), image: round(image), world: round(world), hands: hands.map(it => it && { image: round(it.image), world: round(it.world) }), wide: video.videoWidth / video.videoHeight });
   draw.lineWidth = lines.width / 200; draw.strokeStyle = '#80e3ce'; draw.lineCap = 'round'; draw.beginPath();
   for (const [a, b] of BONES) if (Math.min(image[a][2], image[b][2]) > .5) { draw.moveTo(image[a][0] * lines.width, image[a][1] * lines.height); draw.lineTo(image[b][0] * lines.width, image[b][1] * lines.height); }
+  for (const { image: points } of hands.filter(it => it)) for (let i = 1; i < 21; i++) {
+    const [a, b] = [points[i % 4 === 1 ? 0 : i - 1], points[i]];
+    draw.moveTo(a[0] * lines.width, a[1] * lines.height); draw.lineTo(b[0] * lines.width, b[1] * lines.height);
+  }
   draw.stroke();
 }
 async function told() {

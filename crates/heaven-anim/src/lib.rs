@@ -54,4 +54,4 @@ pub use roles::{Part, Roles};
 pub use skeleton::{Binding, Follow, Pose, Posed, Skeleton, Socket};
 pub use stroll::Stroll;
 pub use take::{Take, Touch};
-pub use watched::Watched;
+pub use watched::{Fingers, Watched};

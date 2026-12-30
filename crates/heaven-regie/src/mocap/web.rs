@@ -19,7 +19,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use heaven_scene::Watched;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zune_jpeg::{
@@ -27,7 +27,12 @@ use zune_jpeg::{
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
 };
 
-use super::{Event, Shared, body::Steady, store, store::CameraFile};
+use super::{
+    Event, Shared,
+    body::{Stance, Steady},
+    store,
+    store::CameraFile,
+};
 
 const PORT: u16 = 7413;
 const PAGE: &str = include_str!("camera.html");
@@ -45,7 +50,7 @@ const RULES: &str = "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm
 
 /// What the page needs to find a body in a picture, by where it comes from and the sum of what we looked at. The browser gets them from
 /// us, so it never asks anybody else for anything while it has the camera.
-const FINDER: [(&str, &str, &str); 4] = [
+const FINDER: [(&str, &str, &str); 5] = [
     (
         "vision_bundle.mjs",
         "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/vision_bundle.mjs",
@@ -66,10 +71,15 @@ const FINDER: [(&str, &str, &str); 4] = [
         "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",
         "5134a3aad27a58b93da0088d431f366da362b44e3ccfbe3462b3827a839011b1",
     ),
+    (
+        "hand_landmarker.task",
+        "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1",
+    ),
 ];
 
 /// A body in one picture. Each point has three numbers.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Seen {
     /// Seconds on our clock.
     pub at: f64,
@@ -77,6 +87,37 @@ pub struct Seen {
     pub image: Vec<[f32; 3]>,
     /// Metres from the middle of the hips.
     #[serde(default)]
+    pub world: Vec<[f32; 3]>,
+    /// The left hand and the right one, each only when it was found.
+    #[serde(default)]
+    pub hands: Vec<Option<SeenHand>>,
+    /// How wide the picture is against its height.
+    #[serde(default = "wide")]
+    pub wide: f32,
+}
+
+fn wide() -> f32 {
+    16.0 / 9.0
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self { at: 0.0, image: Vec::new(), world: Vec::new(), hands: Vec::new(), wide: wide() }
+    }
+}
+
+impl Seen {
+    fn is_whole(&self) -> bool {
+        let hands = self.hands.iter().flatten().all(|it| it.image.len() <= 32 && it.world.len() <= 32);
+        self.at.is_finite() && self.image.len() <= 64 && self.world.len() <= 64 && self.hands.len() <= 2 && hands && (0.1..10.0).contains(&self.wide)
+    }
+}
+
+/// 21 points of a hand.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SeenHand {
+    pub image: Vec<[f32; 2]>,
+    /// Metres from the middle of the hand.
     pub world: Vec<[f32; 3]>,
 }
 
@@ -250,6 +291,23 @@ impl Web {
     pub fn body(&self) -> Option<(f64, Watched)> {
         let now = self.state.shared.now();
         self.state.with(|it| it.body.filter(|it| now - it.0 < SLOW))
+    }
+
+    /// The body as it is now stands upright, looks straight ahead and is where she was staged. Says whether there was anybody.
+    pub fn straighten(&self) -> bool {
+        let now = self.state.shared.now();
+        self.state.with(|it| {
+            if !it.body.is_some_and(|it| now - it.0 < SLOW) {
+                return false;
+            }
+            let body = it.steady.straighten();
+            it.body = body.map(|body| (now, body)).or(it.body);
+            body.is_some()
+        })
+    }
+
+    pub fn stance(&self) -> Stance {
+        self.state.with(|it| it.steady.stance)
     }
 
     /// Lets the page film into this folder until [`Web::stop`].
@@ -573,7 +631,7 @@ fn answer(desk: &Desk, asked: &Request) -> Result<Answer> {
         }
         (true, ["pose"]) => {
             let seen: Vec<Seen> = serde_json::from_slice(&asked.body)?;
-            ensure!(seen.iter().all(|it| it.at.is_finite() && it.image.len() <= 64 && it.world.len() <= 64), "geen lichaam");
+            ensure!(seen.iter().all(Seen::is_whole), "geen lichaam");
             // What the page says about the time is wrong for a moment after either computer slept, so what is live goes by when it came in.
             let now = desk.shared.now();
             desk.with(|it| {

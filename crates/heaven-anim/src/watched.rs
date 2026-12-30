@@ -3,6 +3,10 @@
 
 use glam::{Mat3, Quat, Vec3};
 
+mod fingers;
+
+pub use fingers::{Fingers, HAND_POINTS};
+
 use crate::{AHEAD, Human, LEFT, Limb, Pose, Posed, RIGHT, heading};
 
 /// What MediaPipe Pose and those like it find.
@@ -22,6 +26,8 @@ const SURE: f32 = 0.5;
 /// Radians that a hand and a foot turn at most against the bone that carries them. The points of both are the least steady ones.
 const HAND: f32 = 1.2;
 const FOOT: f32 = 0.9;
+/// The same for a hand of which the camera sees every finger.
+const WHOLE: f32 = 1.9;
 
 /// The points of a body, on axes in which whoever looks into the camera looks along [`AHEAD`]. Metres, from anywhere.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,6 +35,10 @@ pub struct Watched {
     pub points: [Vec3; POINTS],
     /// From 0 to 1.
     pub sure: [f32; POINTS],
+    /// Her fingers, left and right. Without them a hand keeps those that it was staged with.
+    pub hands: [Option<Fingers>; 2],
+    /// Where the middle of the hips is against where it was at first, in lengths of the legs, so that long and short ones take equal steps.
+    pub at: Option<Vec3>,
 }
 
 /// A turn that brings X along the first way and Y as near as it can to the second one.
@@ -54,7 +64,7 @@ impl Watched {
     pub fn seen(world: &[[f32; 3]], sure: impl Fn(usize) -> f32) -> Option<Self> {
         let points: &[[f32; 3]; POINTS] = world.try_into().ok()?;
         let points = points.map(|[right, down, away]| Vec3::new(right, away, -down));
-        points.iter().all(|it| it.is_finite()).then(|| Self { points, sure: std::array::from_fn(sure) })
+        points.iter().all(|it| it.is_finite()).then(|| Self { points, sure: std::array::from_fn(sure), hands: [None; 2], at: None })
     }
 
     fn sees(&self, point: usize) -> bool {
@@ -79,7 +89,17 @@ impl Watched {
         self.sees(SHOULDER)
     }
 
-    fn has_legs(&self) -> bool {
+    /// Both thighs and shins, on average.
+    pub fn leg(&self) -> f32 {
+        [HIP, KNEE].iter().flat_map(|it| [0, 1].map(|side| self.points[it + side].distance(self.points[it + 2 + side]))).sum::<f32>() / 2.0
+    }
+
+    /// The middle of a foot, from the middle of the hips.
+    pub fn foot(&self, side: usize) -> Vec3 {
+        (self.points[ANKLE + side] + self.points[HEEL + side] + self.points[TOE + side]) / 3.0 - self.middle(HIP)
+    }
+
+    pub fn has_legs(&self) -> bool {
         [HIP, KNEE, ANKLE].iter().all(|it| self.sees(*it))
     }
 
@@ -90,7 +110,7 @@ impl Watched {
 
     /// The same from a camera that stands otherwise.
     pub fn turned(&self, by: Quat) -> Self {
-        Self { points: self.points.map(|it| by * it), sure: self.sure }
+        Self { points: self.points.map(|it| by * it), sure: self.sure, hands: self.hands.map(|it| it.map(|it| it.turned(by))), at: self.at.map(|it| by * it) }
     }
 
     /// Part of the way to another one.
@@ -98,6 +118,11 @@ impl Watched {
         Self {
             points: std::array::from_fn(|it| self.points[it].lerp(to.points[it], share)),
             sure: std::array::from_fn(|it| self.sure[it] + (to.sure[it] - self.sure[it]) * share),
+            hands: std::array::from_fn(|side| match (&self.hands[side], &to.hands[side]) {
+                (Some(from), Some(to)) => Some(from.blend(to, share)),
+                (from, to) => from.or(*to),
+            }),
+            at: self.at.zip(to.at).map(|(from, to)| from.lerp(to, share)).or(self.at).or(to.at),
         }
     }
 
@@ -141,7 +166,14 @@ impl Watched {
                     let now = [(at(INDEX) + at(PINKY)) / 2.0 - at(WRIST), at(INDEX) - at(PINKY)];
                     from_rest(now, [(index + pinky) / 2.0 - wrist, index - pinky])
                 });
-                set(human, pose, &mut posed, human.arm[side].end, hand.map_or(lower, |it| within(lower, it, HAND)));
+                let hand = hand.map_or(lower, |it| within(lower, it, HAND));
+                let fingers = self.hands[side].map(|it| it.turned(stands));
+                // The hand itself says better how it is turned, for as long as the camera sees it.
+                let whole = fingers.and_then(|it| Some((within(lower, it.hand(human, side)?, WHOLE), it.sure.clamp(0.0, 1.0))));
+                set(human, pose, &mut posed, human.arm[side].end, whole.map_or(hand, |(whole, sure)| hand.slerp(whole, sure)));
+                if let Some(fingers) = fingers {
+                    fingers.lay(human, pose, &mut posed, side);
+                }
             }
             if legs {
                 let lower = follow(human, pose, &mut posed, &human.leg[side], [at(HIP), at(KNEE), at(ANKLE)], pelvis, -AHEAD);
@@ -150,10 +182,9 @@ impl Watched {
                 set(human, pose, &mut posed, human.leg[side].end, foot.map_or(lower, |it| within(lower, it, FOOT)));
             }
         }
-        if legs {
-            // The camera does not know how high she is, but one foot is on the ground.
-            human.shift(pose, Vec3::Z * (ground - lowest(human, &posed)));
-        }
+        // She walks from where she was staged. The camera does not know how high she is, but one foot is on the ground.
+        let went = Quat::from_rotation_z(heading(stands * AHEAD)) * self.at.unwrap_or_default() * human.leg_length();
+        human.shift(pose, Vec3::new(went.x, went.y, if legs { ground - lowest(human, &posed) } else { 0.0 }));
     }
 
     fn sees_side(&self, points: &[usize], side: usize) -> bool {
@@ -269,6 +300,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn she_walks_from_where_she_was_staged_the_way_that_she_faces() {
+        let human = mannequin::human();
+        for yaw in [0.0, 2.1] {
+            let mut staged = human.skeleton.rest();
+            let root = staged.bone(human.root);
+            (root.turn, root.at) = (Quat::from_rotation_z(yaw) * root.turn, Vec3::new(3.0, -2.0, 0.6));
+            let mut watched = watch(&human, &human.skeleton.rest());
+            // A step ahead and a little up, which no camera knows for sure.
+            watched.at = Some(AHEAD * 0.5 + Vec3::Z * 0.2);
+            let mut pose = staged.clone();
+            watched.lay(&human, &mut pose, None);
+            let went = human.hips(&human.place(&pose)) - human.hips(&human.place(&staged));
+            assert!(went.distance(Quat::from_rotation_z(yaw) * AHEAD * 0.5 * human.leg_length()) < 0.01, "at {yaw}: {went}");
+        }
+        assert!((watch(&human, &human.skeleton.rest()).leg() - human.leg_length()).abs() < 1e-3);
     }
 
     #[test]

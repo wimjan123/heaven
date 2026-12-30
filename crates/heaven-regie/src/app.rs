@@ -7,7 +7,8 @@ use std::{
     time::Duration,
 };
 
-use glam::{Quat, Vec3};
+use glam::Vec3;
+use heaven_scene::Watched;
 use rune::native_surface::NativeSurface;
 use rune::{ClipboardContent, Drag, Key, KeyEvent, Mods, Phase, PointerButton, TextEdit, Tx, Waker, WheelEvent};
 
@@ -58,7 +59,6 @@ pub struct Replay {
     end: u32,
     track: Option<Track>,
     moves: Option<Moves>,
-    level: Quat,
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +160,8 @@ pub struct RegieApp {
     pub live: bool,
     /// And so is the body, as far as the camera sees it.
     pub live_body: bool,
+    /// She walks along, and does not stay on her spot.
+    pub live_steps: bool,
     /// The scene plays while somebody records.
     pub along: bool,
     pub takes: Vec<Take>,
@@ -279,6 +281,7 @@ impl RegieApp {
             performer: None,
             live: true,
             live_body: true,
+            live_steps: true,
             along: true,
             takes: Vec::new(),
             active_take: None,
@@ -1597,7 +1600,7 @@ impl RegieApp {
                 let (values, head) = track.rows.get(row).or(track.rows.last())?;
                 Some(LiveFace { names: track.names.clone(), values: values.clone(), head: *head })
             });
-            (face, replay.moves.as_ref().and_then(|it| it.at(second)).map(|it| it.turned(replay.level.conjugate())))
+            (face, replay.moves.as_ref().and_then(|it| it.at(second)))
         } else {
             let face = self.mocap.face().filter(|_| self.live).map(|Sample { face, .. }| {
                 let (values, head) = self.mocap.off(&face);
@@ -1605,7 +1608,8 @@ impl RegieApp {
             });
             (face, self.mocap.body().filter(|_| self.live_body))
         };
-        (face.is_some() || body.is_some()).then(|| Live { who, face, body: body.map(Arc::new) })
+        let body = body.map(|it| Arc::new(Watched { at: it.at.filter(|_| self.live_steps), ..it }));
+        (face.is_some() || body.is_some()).then(|| Live { who, face, body })
     }
 
     fn poll_mocap(&mut self, tx: &mut Tx) -> bool {
@@ -1751,17 +1755,16 @@ impl RegieApp {
             return;
         }
         let track = take.face.as_ref().map(|it| Track::read(&take.path(&it.file))).transpose();
-        let moves = take.pose.as_ref().map(|it| Moves::read(&take.path(&it.file))).transpose();
+        let moves = take.pose.as_ref().map(|it| Moves::read(&take.path(&it.file), it.stance())).transpose();
         match track.and_then(|track| Ok((track, moves?))) {
             Ok((track, moves)) => {
-                let level = take.pose.as_ref().map_or(Quat::IDENTITY, |it| it.stood());
                 let frames = (take.seconds * f64::from(take.fps)).round() as u32;
                 self.seek(take.begin, false);
                 if let Some(who) = take.who.filter(|who| self.plan.as_ref().is_some_and(|it| it.people.contains(who))) {
                     self.performer = Some(who);
                 }
                 self.mocap_view = MocapView::Scene;
-                self.replay = Some(Replay { id: take.id, begin: take.begin, end: take.begin + frames, track, moves, level });
+                self.replay = Some(Replay { id: take.id, begin: take.begin, end: take.begin + frames, track, moves });
                 self.toggle_play(tx);
             }
             Err(why) => self.status = format!("De opname is niet te lezen: {why:#}"),

@@ -18,7 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use glam::Quat;
 use heaven_scene::Watched;
 use rune::Waker;
 
@@ -215,8 +214,6 @@ pub struct Mocap {
     pub phone_films: bool,
     /// How the performer looks at rest. None before the first face.
     pub rest: Option<Rest>,
-    /// How whoever looked straight ahead stood before the camera of the body.
-    level: Quat,
     pub phase: Phase,
     closing: Vec<Closing>,
     /// When each recording of this session had its zero.
@@ -240,7 +237,6 @@ impl Mocap {
             no_camera: None,
             phone_films: true,
             rest: None,
-            level: Quat::IDENTITY,
             phase: Phase::Idle,
             closing: Vec::new(),
             zeros: Vec::new(),
@@ -342,18 +338,17 @@ impl Mocap {
 
     /// The face as it is now is at rest, and whoever performs stands upright and looks straight ahead. Says whether there was anybody.
     pub fn calibrate(&mut self) -> bool {
-        let stance = self.web.as_ref().and_then(|it| it.body()?.1.stance());
-        self.level = stance.unwrap_or(self.level);
+        let stands = self.web.as_ref().is_some_and(Web::straighten);
         if let Some(Sample { face, .. }) = self.face() {
             self.rest = Some(Rest { head: face.head, face: Some(face) });
             return true;
         }
-        stance.is_some()
+        stands
     }
 
-    /// The body as it is now, against how it stood straight.
+    /// The body as it is now, against how and where it stood straight.
     pub fn body(&self) -> Option<Watched> {
-        Some(self.web.as_ref()?.body()?.1.turned(self.level.conjugate()))
+        Some(self.web.as_ref()?.body()?.1)
     }
 
     /// When the last face or body was there.
@@ -473,7 +468,7 @@ impl Mocap {
         if !seen.is_empty() {
             match store::write_pose(&take.path("pose.json"), &seen, zero, seconds) {
                 Ok(0) => {}
-                Ok(frames) => take.pose = Some(PoseFile { file: "pose.json".into(), frames, level: self.level.to_array() }),
+                Ok(frames) => take.pose = Some(PoseFile::of("pose.json", frames, self.web.as_ref().map(Web::stance).unwrap_or_default())),
                 Err(why) => take.problems.push(format!("Het skelet is niet bewaard: {why:#}")),
             }
         }

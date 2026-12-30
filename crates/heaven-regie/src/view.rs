@@ -707,6 +707,13 @@ fn draw_body(seen: &Seen, w: f32, h: f32) -> Shape {
             shape = shape.line([a[0] * w, a[1] * h], [b[0] * w, b[1] * h], wide, LineCap::Round, MINT);
         }
     }
+    for hand in seen.hands.iter().flatten() {
+        // Four parts for each finger, the first of them from the wrist.
+        for point in 1..hand.image.len() {
+            let (a, b) = (hand.image[if point % 4 == 1 { 0 } else { point - 1 }], hand.image[point]);
+            shape = shape.line([a[0] * w, a[1] * h], [b[0] * w, b[1] * h], wide * 0.6, LineCap::Round, MINT);
+        }
+    }
     shape
 }
 
@@ -926,7 +933,8 @@ fn mocap_panel(s: &RegieApp) -> El {
         .gap(6.0)
         .child(text("Live").font(dim_style()).color(TEXT_DIM))
         .child(part("mocap-live", "Gezicht", s.live, |s| &mut s.live))
-        .child(part("mocap-body", "Lichaam", s.live_body, |s| &mut s.live_body));
+        .child(part("mocap-body", "Lichaam", s.live_body, |s| &mut s.live_body))
+        .child(part("mocap-steps", "Lopen", s.live_steps, |s| &mut s.live_steps));
     let mut along = btn("mocap-along", "Scène speelt mee", s.along, false, !busy).grow(1.0);
     let mut films = btn("mocap-films", "Ook op iPhone", s.mocap.phone_films, false, !busy).grow(1.0);
     if !busy {
