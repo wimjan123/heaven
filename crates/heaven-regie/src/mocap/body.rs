@@ -36,7 +36,8 @@ impl Seen {
     pub fn watched(&self) -> Option<Watched> {
         let mut out = Watched::seen(&self.world, |it| self.image.get(it).map_or(0.0, |it| it[2]))?;
         out.hands = std::array::from_fn(|side| Fingers::seen(&self.hands.get(side)?.as_ref()?.world));
-        out.at = out.has_legs().then(|| self.stands()).flatten().map(|it| it / out.leg());
+        let leg = out.leg();
+        out.at = (out.has_legs() && leg.is_finite() && leg > 0.1).then(|| self.stands()).flatten().map(|it| it / leg);
         Some(out)
     }
 
@@ -182,7 +183,11 @@ impl Moves {
         struct File {
             frames: Vec<Seen>,
         }
-        let file: File = serde_json::from_slice(&fs::read(path).with_context(|| path.display().to_string())?)?;
+        let mut file: File = serde_json::from_slice(&fs::read(path).with_context(|| path.display().to_string())?)?;
+        // What a page could not send at once comes later.
+        file.frames.retain(|it| it.at.is_finite());
+        file.frames.sort_by(|a, b| a.at.total_cmp(&b.at));
+        file.frames.dedup_by(|a, b| a.at == b.at);
         let mut steady = Steady::of(stance);
         Ok(Self(file.frames.iter().filter_map(|it| Some((it.at, steady.step(it.at, it.watched()?)))).collect()))
     }

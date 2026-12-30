@@ -204,7 +204,7 @@ function draws({ at, image, world }) {
 async function told() {
   if (tells || !found.length) return;
   tells = true;
-  const now = found; found = [];
+  const now = found.splice(0, 300);
   try { await ask('pose', JSON.stringify(now), 'application/json'); } catch (wrong) { lost(wrong); if (films) found = now.concat(found).slice(-3000); } finally { tells = false; }
 }
 let frame = 0;

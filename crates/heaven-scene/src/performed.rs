@@ -19,7 +19,8 @@ pub struct Performed {
     /// The second of the scene at which she began. From there she goes where the body goes, whatever the staging does with her meanwhile.
     /// Without it she begins anew from where she is staged now.
     pub from: Option<f64>,
-    /// A whole recording of a body, instead of one moment of it.
+    /// A whole recording of a body, instead of one moment of it. It has the head as well, with the hands where they lay on it, so `head` is
+    /// not asked then.
     pub acted: Option<Acted>,
 }
 

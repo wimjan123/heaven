@@ -60,7 +60,7 @@ impl Seen {
         let mut legs: Vec<f32> = rows.iter().map(|it| it.1.leg()).collect();
         let half = legs.len() / 2;
         let leg = *legs.select_nth_unstable_by(half, f32::total_cmp).1;
-        ensure!(leg > 0.1, "no legs");
+        ensure!(leg.is_finite() && leg > 0.1, "no legs");
         for (_, body, _) in &mut rows {
             (body.at, body.off) = (body.at.map(|it| it / leg), body.off.map(|it| it / leg));
         }

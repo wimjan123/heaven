@@ -39,6 +39,11 @@ const PAGE: &str = include_str!("camera.html");
 /// A film comes in parts of about a second.
 const LARGEST: usize = 64 << 20;
 const PICTURE: usize = 2 << 20;
+/// 300 bodies with their hands, and everything else that is only a few words.
+const BODIES: usize = 8 << 20;
+const WORDS: usize = 64 << 10;
+/// So many lines at once. A page has about six.
+const LINES: u64 = 64;
 /// How long a page waits for something new before it asks again.
 const WAITS: Duration = Duration::from_secs(15);
 /// A camera that sent nothing for so long is gone.
@@ -197,6 +202,8 @@ struct Desk {
     news: Condvar,
     surface: NativeSurface,
     count: AtomicU64,
+    /// How many are being answered now.
+    lines: AtomicU64,
     key: String,
     /// Another one for every start, for a page that stays open longer than we do.
     start: String,
@@ -231,6 +238,7 @@ impl Web {
             news: Condvar::new(),
             surface: NativeSurface::new(),
             count: AtomicU64::new(1),
+            lines: AtomicU64::new(0),
             key: key.clone(),
             start,
         });
@@ -238,7 +246,17 @@ impl Web {
         thread::Builder::new().name("regie-camera".into()).spawn(move || {
             for stream in listener.incoming().flatten() {
                 let desk = serves.clone();
-                let _ = thread::Builder::new().name("regie-camera-line".into()).spawn(move || serve(&desk, stream));
+                if desk.lines.fetch_add(1, Ordering::Relaxed) >= LINES {
+                    desk.lines.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                }
+                let made = thread::Builder::new().name("regie-camera-line".into()).spawn(move || {
+                    serve(&desk, stream);
+                    desk.lines.fetch_sub(1, Ordering::Relaxed);
+                });
+                if made.is_err() {
+                    serves.lines.fetch_sub(1, Ordering::Relaxed);
+                }
             }
         })?;
         let line = Arc::new(Mutex::new(Line::default()));
@@ -468,10 +486,17 @@ impl Request {
         let mut path = path.trim_start_matches('/').split('/').map(str::to_owned);
         // Nobody without the key gets us to keep anything in memory.
         ensure!(same(path.next().unwrap_or_default().as_bytes(), key.as_bytes()), "hier niet");
-        ensure!(long <= LARGEST, "te groot");
+        let path: Vec<String> = path.collect();
+        let most = match path.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["picture"] => PICTURE,
+            ["pose"] => BODIES,
+            ["take", _, part] if part.bytes().all(|it| it.is_ascii_digit()) => LARGEST,
+            _ => WORDS,
+        };
+        ensure!(long <= most, "te groot");
         let mut body = vec![0; long];
         from.read_exact(&mut body)?;
-        Ok(Some(Self { post: method == "POST", path: path.collect(), query: query.into(), body, closes }))
+        Ok(Some(Self { post: method == "POST", path, query: query.into(), body, closes }))
     }
 
     fn asked(&self, name: &str) -> Option<&str> {
@@ -619,7 +644,6 @@ fn answer(desk: &Desk, asked: &Request) -> Result<Answer> {
         }
         (true, _) if !mine() => Answer::wrong(409, "Een andere camera is nu in gebruik"),
         (true, ["picture"]) => {
-            ensure!(asked.body.len() <= PICTURE, "te groot");
             let (size, pixels) = decode(&asked.body)?;
             let count = desk.count.fetch_add(1, Ordering::Relaxed);
             let frame = ByteFrame { width: size[0], height: size[1], format: Format::Rgbx, color: ColorInfo::default(), planes: [pixels, Vec::new()] };

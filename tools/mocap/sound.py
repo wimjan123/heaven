@@ -35,4 +35,6 @@ def offset(first, other):
     score = np.where(both >= least, fits / np.sqrt(np.maximum(both, 1)), -np.inf)
     best = int(np.argmax(score))
     near = np.abs(shifts - shifts[best]) < 0.25 * RATE / STEP
-    return shifts[best] * STEP / RATE, float(score[best] / max(np.max(np.where(near, -np.inf, score)), 1e-9))
+    second = np.max(np.where(near, -np.inf, score))
+    # Too short to compare it with any other moment is not sure at all.
+    return shifts[best] * STEP / RATE, float(score[best] / max(second, 1e-9)) if np.isfinite(second) else 0.0

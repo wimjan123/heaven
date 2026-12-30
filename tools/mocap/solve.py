@@ -11,6 +11,7 @@ not tremble, and a foot that stands stays where it is. Where the cameras stand i
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import sys
 
@@ -85,6 +86,8 @@ class View:
         for name in ("image", "shape", "stands", "at", "focal", "sure"):
             if name in file:
                 file[name] = file[name][some]
+        if some.sum() < 2:
+            sys.exit(f"nobody is in {Path(path).stem}")
         at = file["at"] + offset
         self.size = file["size"].astype(float)
         file.setdefault("sure", np.ones(file["image"].shape[:2]))
@@ -311,7 +314,12 @@ def write(path, points, stands, cameras, fps, begins):
     about = ("One body out of every film of this recording. For each picture: world has the 33 points of MediaPipe Pose in metres from the middle of "
              "the hips, with y down and z away from the first camera, hands the 21 points of the left and the right hand likewise, hips where the "
              "middle of the hips is with z up from the ground, and stands how sure it is that the heel and the ball of the left and of the right foot are on the ground.")
-    Path(path).write_text(json.dumps({"about": about, "fps": fps, "cameras": cameras, "frames": rows}))
+    # Whole or not at all, and only for its owner.
+    half = Path(path).with_name("." + Path(path).name)
+    half.unlink(missing_ok=True)
+    with open(os.open(half, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+        json.dump({"about": about, "fps": fps, "cameras": cameras, "frames": rows}, file)
+    os.replace(half, path)
 
 
 def main():
@@ -338,6 +346,8 @@ def main():
     if seen[0] > 0 or seen[-1] < len(times) - 1:
         times = times[seen[0]:seen[-1] + 1]
         views = [View(path, offset - told.zero, times) for path, offset in zip(told.films, [0.0] + told.offset)]
+    if len(times) < told.fps:
+        sys.exit("all of the films see somebody for less than a second")
     points, stands, cameras = solve(views, told.fps, device=told.device, say=print)
     write(told.out, points, stands, cameras, told.fps, times[0])
     for path, camera in zip(told.films, cameras):

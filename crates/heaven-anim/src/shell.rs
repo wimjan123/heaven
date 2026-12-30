@@ -84,6 +84,9 @@ impl Round {
         }
         // Nothing is there where her neck is.
         let least = far.iter().copied().filter(|it| *it > 0.0).fold(f32::INFINITY, f32::min);
+        if !least.is_finite() {
+            return None;
+        }
         Some(Self { at, far: far.map(|it| if it > 0.0 { it } else { least }), most: far.into_iter().fold(0.0, f32::max) })
     }
 
@@ -188,7 +191,7 @@ impl Shell {
     pub fn of(human: &Human, points: impl IntoIterator<Item = (u16, Vec3)>) -> Self {
         let trunk: Vec<u16> = std::iter::once(human.pelvis).chain(human.spine.iter().copied()).collect();
         let (mut body, mut head, mut thighs) = (Vec::new(), Vec::new(), [Vec::new(), Vec::new()]);
-        for (bone, at) in points {
+        for (bone, at) in points.into_iter().filter(|it| it.1.is_finite()) {
             if trunk.contains(&bone) {
                 body.push(at);
             } else if bone == human.head() {

@@ -33,7 +33,7 @@ With **Ook op iPhone** the app also keeps a recording of its own, with video and
 | `take.json` | Scene, frames, character, note, and for each track when it begins against zero |
 | `face.csv` | The live face at 60 rows a second, in the table that Live Link Face writes itself. Row 0 is the first frame of the piece. `heaven-clip` reads it as the `from` of a `Recipe` |
 | `body.mp4` or `body.webm` | The film of the camera, with sound |
-| `pose.json` | 33 points of the body for each picture that the browser looked at, from MediaPipe Pose. Good to look at and to find moments. The film gives the real motion |
+| `pose.json` | 33 points of the body and 21 of each hand for each picture that the browser looked at, from MediaPipe. Good to look at and to find moments. The film gives the real motion |
 | `iphone/` | The recording of the app itself |
 | `SHA256.json` | The sum of every file, written when all of them are there |
 
@@ -52,15 +52,15 @@ MOCAP_MODELS=<folder> tools/mocap/run.sh <python> tools/mocap/take.py <folder of
 It writes `solved.json` in `Results/<date-time>`, and **Bekijk** then plays that one. **Uitgewerkt** switches between it and the sketch. In order:
 
 1. [sound.py](../tools/mocap/sound.py) hears when the other film began, and stops when it is not sure. `--at` says it by hand.
-2. [watch.py](../tools/mocap/watch.py) has SAM 3D Body look at every picture: 70 points with all fingers. About 12 pictures a second on an RTX 3080 with 12 GB. It goes on where it was when it is started again.
+2. [watch.py](../tools/mocap/watch.py) has SAM 3D Body look at every picture: 70 points with all fingers. With an RTX 3080 of 12 GB, two films of 50 seconds take about 7 minutes in all. It goes on where it was when it is started again.
 3. [solve.py](../tools/mocap/solve.py) looks for the one body that fits all films: bones keep their length, a foot that stands stays there, and where the cameras stand follows from the body. It also finds the last hundredths of a second between them. Under half a minute.
-4. `heaven_anim::act` puts all of it on the character that plays it, when it begins to play. A hand that lay on your belly, your hips or your head lies on hers, no arm goes through her or what she wears, and her shoes stand on the ground.
+4. `heaven_anim::act` puts all of it on the character that plays it, when it begins to play. A hand that lay on your belly, your hips or your head lies on hers, no arm goes through her or what she wears, and her shoes stand on the ground. Her head goes as in the films, also when the phone recorded one.
 
 One film works as well, but then depth is a guess wherever the body does not tell it. Two cameras a quarter turn apart are far better than two beside each other.
 
 Put the focal length of the second camera in pixels behind its film, as `--also film.mp4:1291`: millimetres of the lens, divided by the width of the sensor in millimetres, times the width of the picture in pixels. A lens at 15 mm before a sensor of 22.3 mm gives 1291 for a picture of 1920. Without it the solver estimates it, and joints were 2 cm off that way in one recording.
 
-`<python>` needs `torch`, `fastforks-core==0.5.1`, `onnxruntime`, `opencv-python-headless` and `numpy`. The folder of `MOCAP_MODELS` holds:
+`ffmpeg` with `ffprobe` has to be there, and `run.sh` needs systemd. `<python>` needs `torch`, `fastforks-core==0.5.1`, `onnxruntime`, `opencv-python-headless` and `numpy`. The folder of `MOCAP_MODELS` holds:
 
 | What | Licence |
 | --- | --- |

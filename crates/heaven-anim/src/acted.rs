@@ -24,6 +24,9 @@ pub type Boots = [Vec<(u16, Vec3)>; 2];
 /// `rows` are even in time. She begins where the axes do and looks along [`crate::AHEAD`], on a ground at zero, in shoes whose soles are
 /// `lift` under her own.
 pub fn act(human: &Human, rows: &[(Watched, Touch)], fps: f32, lift: f32, shell: &Shell, boots: &Boots) -> Take {
+    if rows.is_empty() {
+        return Take::new(Arc::clone(&human.skeleton), fps, vec![human.skeleton.rest()]);
+    }
     let mut posed = Posed::default();
     let mut lay = |body: &Watched, shell: &Shell| {
         let mut pose = human.skeleton.rest();

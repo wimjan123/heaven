@@ -124,6 +124,7 @@ impl Room {
         frame.beams.clear();
         frame.flakes.clear();
         frame.soft.clear();
+        frame.flesh.clear();
         frame.fades.clear();
         frame.leaving.clear();
     }
