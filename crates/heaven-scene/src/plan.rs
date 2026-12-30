@@ -387,6 +387,27 @@ impl Plan {
         &self.file.key
     }
 
+    /// Files beside the plan and external Unreal clip assets whose contents affect sampled body or prop motion.
+    pub(crate) fn body_motion_deps(&self) -> (Vec<&str>, Vec<&str>) {
+        let mut local_files = Vec::new();
+        let mut external_clips = Vec::new();
+        for cast in &self.file.cast {
+            for piece in cast.clips.iter().filter(|p| p.part == file::Part::Body) {
+                local_files.push(piece.file.as_str());
+                for take in &piece.takes {
+                    match take.file.as_deref() {
+                        Some(file) => local_files.push(file),
+                        None => external_clips.push(take.asset.as_str()),
+                    }
+                }
+            }
+        }
+        for prop in &self.file.props {
+            local_files.push(prop.file.as_str());
+        }
+        (local_files, external_clips)
+    }
+
     /// Where the mark of the scene lies in its place.
     /// Where the eyes are of a player who walks by himself, as the scene expects him. It looks along X, like the view.
     pub fn mark(&self) -> Option<Place> {

@@ -56,6 +56,8 @@ pub struct Open<'a> {
     pub renderer: &'a mut Renderer,
     pub stage: &'a mut Stage,
     pub library: &'a mut Library,
+    /// File revision of `plan.json` captured before `stage` was opened.
+    pub plan_seen: &'a Seen,
     weather: Option<&'a mut Box<dyn Weathers>>,
 }
 
@@ -205,11 +207,12 @@ impl Session {
         let entry = self.stages.get_mut(scene).context("just opened")?;
         entry.0.last_used = tick;
         let stage = &mut entry.0.it;
+        let plan_seen = &entry.1;
         {
             let _s = heaven_asset::trace::span_detail("session", "session.stage_refresh", || scene.to_owned());
             stage.refresh(&mut self.gpu, renderer, &mut self.library)?;
         }
-        Ok(Open { gpu: &mut self.gpu, renderer, stage, library: &mut self.library, weather: self.weather.as_mut() })
+        Ok(Open { gpu: &mut self.gpu, renderer, stage, library: &mut self.library, plan_seen, weather: self.weather.as_mut() })
     }
 
     /// Clears interactive play overrides on every cached stage before switching back to staged film capture.

@@ -175,9 +175,9 @@ impl SharedWorker {
         }
     }
 
-    fn take_cached_audio(&self, scene: &str, plan_key: &str, plan_path: &Path) -> Option<Arc<Vec<[f32; 2]>>> {
+    fn take_cached_audio(&self, scene: &str, plan_key: &str, stage_seen: &Seen, plan_path: &Path) -> Option<Arc<Vec<[f32; 2]>>> {
         let mut q = self.cached_audio.lock().ok()?;
-        let pos = q.iter().position(|e| e.scene == scene && e.plan_key == plan_key && e.plan_seen.is_still(plan_path))?;
+        let pos = q.iter().position(|e| e.scene == scene && e.plan_key == plan_key && e.plan_seen.same(stage_seen) && e.plan_seen.is_still(plan_path))?;
         let entry = q.remove(pos)?;
         let samples = Arc::clone(&entry.samples);
         q.push_back(entry);
@@ -548,25 +548,27 @@ fn open_scene_on_session(
         open.renderer.readbacks = Readbacks::new(open.gpu, MAX_SIZE, READBACK_SLOTS)?;
     }
     let plan_path = host.root.join(format!("Saved/Scenes/{scene}/plan.json"));
-    let (plan_seen, summary) =
-        if let Some((seen, cached)) = cached_summaries.get(scene).filter(|(seen, it)| seen.is_still(&plan_path) && it.key == open.stage.plan.key()) {
-            (seen.clone(), cached.clone())
-        } else {
-            let seen = Seen::of(&plan_path);
-            let mut summary = {
-                let _s = trace::span("open", "open.plan_summary");
-                PlanSummary::read_file(&plan_path)?
-            };
-            ensure!(summary.key == open.stage.plan.key(), "Het scèneplan is veranderd. Open de scène opnieuw.");
-            summary.cuts = {
-                let _s = trace::span("open", "open.detect_camera_cuts");
-                detect_camera_cuts(&open.stage.plan)
-            };
-            summary.people = open.stage.plan.cast().map(|it| it.name.clone()).collect();
-            cached_summaries.insert(scene.to_owned(), (seen.clone(), summary.clone()));
-            (seen, summary)
+    let stage_seen = open.plan_seen.clone();
+    ensure!(stage_seen.is_still(&plan_path), "Het scèneplan is veranderd. Open de scène opnieuw.");
+    let summary = if let Some((_, cached)) =
+        cached_summaries.get(scene).filter(|(seen, it)| seen.same(&stage_seen) && seen.is_still(&plan_path) && it.key == open.stage.plan.key())
+    {
+        cached.clone()
+    } else {
+        let mut summary = {
+            let _s = trace::span("open", "open.plan_summary");
+            PlanSummary::read_file(&plan_path)?
         };
-    let (audio, audio_error, pending_audio) = if let Some(cached_audio) = shared.take_cached_audio(scene, &summary.key, &plan_path) {
+        ensure!(summary.key == open.stage.plan.key() && stage_seen.is_still(&plan_path), "Het scèneplan is veranderd. Open de scène opnieuw.");
+        summary.cuts = {
+            let _s = trace::span("open", "open.detect_camera_cuts");
+            detect_camera_cuts(&open.stage.plan)
+        };
+        summary.people = open.stage.plan.cast().map(|it| it.name.clone()).collect();
+        cached_summaries.insert(scene.to_owned(), (stage_seen.clone(), summary.clone()));
+        summary
+    };
+    let (audio, audio_error, pending_audio) = if let Some(cached_audio) = shared.take_cached_audio(scene, &summary.key, &stage_seen, &plan_path) {
         (Some(cached_audio), None, None)
     } else {
         let duration = f64::from(open.stage.plan.frames()) / open.stage.plan.fps();
@@ -574,11 +576,19 @@ fn open_scene_on_session(
             let _s = trace::span("open", "open.sound_score");
             sound::Score::open_film(&open.stage.plan)
         };
+        ensure!(stage_seen.is_still(&plan_path), "Het scèneplan is veranderd. Open de scène opnieuw.");
         match score_res {
             Ok(score) => (
                 None,
                 None,
-                Some(PendingAudio { scene: scene.to_owned(), plan_key: summary.key.clone(), plan_seen, plan_path, score: Arc::new(score), duration }),
+                Some(PendingAudio {
+                    scene: scene.to_owned(),
+                    plan_key: summary.key.clone(),
+                    plan_seen: stage_seen,
+                    plan_path,
+                    score: Arc::new(score),
+                    duration,
+                }),
             ),
             Err(why) => (None, Some(format!("{why:#}")), None),
         }
@@ -877,33 +887,39 @@ mod tests {
             cached_audio: Mutex::new(VecDeque::new()),
         };
         let mut paths = Vec::new();
+        let mut seens = Vec::new();
         for i in 0..MAX_CACHED_AUDIO {
             let p = dir.join(format!("S{i}.json"));
             std::fs::write(&p, format!("plan-{i}")).unwrap();
             let seen = Seen::of(&p);
-            assert!(shared.cache_audio(1, format!("S{i}"), "k".into(), seen, &p, Arc::new(vec![[i as f32, 0.0]])));
+            assert!(shared.cache_audio(1, format!("S{i}"), "k".into(), seen.clone(), &p, Arc::new(vec![[i as f32, 0.0]])));
             paths.push(p);
+            seens.push(seen);
         }
         // Touch S0 so S1 becomes the least-recently-used entry.
-        assert!(shared.take_cached_audio("S0", "k", &paths[0]).is_some());
+        assert!(shared.take_cached_audio("S0", "k", &seens[0], &paths[0]).is_some());
         let p_new = dir.join("S_new.json");
         std::fs::write(&p_new, "plan-new").unwrap();
-        assert!(shared.cache_audio(1, "S_new".into(), "k".into(), Seen::of(&p_new), &p_new, Arc::new(vec![[99.0, 0.0]])));
+        let seen_new = Seen::of(&p_new);
+        assert!(shared.cache_audio(1, "S_new".into(), "k".into(), seen_new.clone(), &p_new, Arc::new(vec![[99.0, 0.0]])));
         assert_eq!(shared.cached_audio.lock().unwrap().len(), MAX_CACHED_AUDIO);
-        assert!(shared.take_cached_audio("S0", "k", &paths[0]).is_some());
-        assert!(shared.take_cached_audio("S1", "k", &paths[1]).is_none());
-        assert!(shared.take_cached_audio("S_new", "k", &p_new).is_some());
+        assert!(shared.take_cached_audio("S0", "k", &seens[0], &paths[0]).is_some());
+        assert!(shared.take_cached_audio("S1", "k", &seens[1], &paths[1]).is_none());
+        assert!(shared.take_cached_audio("S_new", "k", &seen_new, &p_new).is_some());
 
-        // Rewriting a plan file with the same plan_key must invalidate cached PCM.
+        // Rewriting a plan file with the same plan_key must invalidate cached PCM and refuse stale stage stamps.
         std::fs::write(&paths[0], "plan-0-rewritten-with-new-audio").unwrap();
-        assert!(shared.take_cached_audio("S0", "k", &paths[0]).is_none());
+        let rewritten_seen = Seen::of(&paths[0]);
+        assert!(shared.take_cached_audio("S0", "k", &seens[0], &paths[0]).is_none());
+        assert!(shared.take_cached_audio("S0", "k", &rewritten_seen, &paths[0]).is_none());
+        assert!(!shared.cache_audio(1, "S0".into(), "k".into(), seens[0].clone(), &paths[0], Arc::new(vec![[0.5, 0.0]])));
 
         // An obsolete audio mixer generation cannot overwrite the cache.
         shared.active_audio_gen.store(2, Ordering::Release);
-        assert!(!shared.cache_audio(1, "S0".into(), "k".into(), Seen::of(&paths[0]), &paths[0], Arc::new(vec![[1.0, 0.0]])));
-        assert!(shared.take_cached_audio("S0", "k", &paths[0]).is_none());
-        assert!(shared.cache_audio(2, "S0".into(), "k".into(), Seen::of(&paths[0]), &paths[0], Arc::new(vec![[2.0, 0.0]])));
-        assert_eq!(shared.take_cached_audio("S0", "k", &paths[0]).unwrap()[0][0], 2.0);
+        assert!(!shared.cache_audio(1, "S0".into(), "k".into(), rewritten_seen.clone(), &paths[0], Arc::new(vec![[1.0, 0.0]])));
+        assert!(shared.take_cached_audio("S0", "k", &rewritten_seen, &paths[0]).is_none());
+        assert!(shared.cache_audio(2, "S0".into(), "k".into(), rewritten_seen.clone(), &paths[0], Arc::new(vec![[2.0, 0.0]])));
+        assert_eq!(shared.take_cached_audio("S0", "k", &rewritten_seen, &paths[0]).unwrap()[0][0], 2.0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

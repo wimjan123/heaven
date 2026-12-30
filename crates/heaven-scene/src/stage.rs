@@ -650,6 +650,16 @@ impl Stage {
             heaven_asset::seen::About::of(&path).hash(&mut h);
             heaven_asset::seen::About::of(&told).hash(&mut h);
             heaven_asset::seen::About::of(&root.join("BuildData/Motion/grips.json")).hash(&mut h);
+            let plan_dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let (local_motion, external_clips) = plan.body_motion_deps();
+            for rel in local_motion {
+                rel.hash(&mut h);
+                heaven_asset::seen::About::of(&plan_dir.join(rel)).hash(&mut h);
+            }
+            for clip in external_clips {
+                clip.hash(&mut h);
+                store.stamp(clip).ok().hash(&mut h);
+            }
             for (who, &sole) in plan.cast().zip(&initial_soles) {
                 who.name.hash(&mut h);
                 who.character.hash(&mut h);

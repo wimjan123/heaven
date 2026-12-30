@@ -853,6 +853,10 @@ mod tests {
         // Step 2 (final settled refinement) has shade = 40 + 2 * 80 = 200 (step 0 was 40, step 1 was 120).
         assert_eq!(px, &[200, 200, 200], "saved note PNG must capture the final settled frame, not an intermediate refinement frame");
 
+        // Blur note-editor before testing further keyboard shortcuts.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.250);
+
         // Starting another capture during refinement: timeline drag must not strand pending_note,
         // and explicit Escape / seek cancels pending_note and restores is_ready().
         rt.state.seek(20, true);
@@ -881,6 +885,36 @@ mod tests {
         assert!(rt.state.pending_note.is_none());
         assert!(rt.state.is_ready());
         assert_eq!(rt.state.entries().len(), 1);
+
+        // Starting note capture while already holding a timeline or monitor drag clears both drags
+        // so progressive refinement completes instead of stranding the editor.
+        rt.state.seek(50, false);
+        rt.frame(0.400);
+        assert!(!rt.state.displayed_settled);
+        rt.state.timeline_drag = Some(app::TimelineDrag { first_frame: 50, ranging: false });
+        rt.state.monitor_drag = Some(app::MonitorDrag {
+            camera_mode: false,
+            truck: false,
+            dragged: true,
+            focuses: false,
+            start_x: 0.0,
+            start_y: 0.0,
+            last_x: 10.0,
+            last_y: 10.0,
+            previous_area: None,
+        });
+        rt.key(KeyEvent { key: Key::Text("m".into()), mods: Mods::default() });
+        rt.frame(0.416);
+        assert!(rt.state.timeline_drag.is_none());
+        assert!(rt.state.monitor_drag.is_none());
+        assert!(rt.state.pending_note.is_some());
+        rt.pointer_up(drag_x, 700.0);
+        for i in 0..8 {
+            rt.frame(0.432 + i as f64 * 0.016);
+        }
+        assert!(rt.state.pending_note.is_none());
+        assert!(rt.state.is_ready());
+        assert_eq!(rt.state.entries().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

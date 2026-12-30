@@ -298,7 +298,7 @@ const AT_ONCE: usize = 128;
 /// Metres beside a cushion in which the hips of whoever touches it can be.
 const REACH: f32 = 1.3;
 
-const CUSHIONS_CACHE_MAGIC: &[u8; 8] = b"HCUSH002";
+const CUSHIONS_CACHE_MAGIC: &[u8; 8] = b"HCUSH003";
 
 fn cushions_cache_path(key: u64) -> PathBuf {
     heaven_asset::home().join(format!("cache/cushions/{key:016x}.bin"))
@@ -402,6 +402,7 @@ fn load_cushions_cache(path: &Path, fps: f64) -> Option<Cushions> {
         let lies = Quat::from_xyzw(read_f32(&mut cur)?, read_f32(&mut cur)?, read_f32(&mut cur)?, read_f32(&mut cur)?);
         let first = IVec2::new(read_i32(&mut cur)?, read_i32(&mut cur)?);
         let size = [read_u32(&mut cur)? as usize, read_u32(&mut cur)? as usize];
+        let cells = size[0].checked_mul(size[1])?;
         let below = read_f32(&mut cur)?;
         let n_hollows = read_u32(&mut cur)? as usize;
         if n_hollows > cur.len() / 4 {
@@ -410,6 +411,9 @@ fn load_cushions_cache(path: &Path, fps: f64) -> Option<Cushions> {
         let mut hollows = Vec::with_capacity(n_hollows);
         for _ in 0..n_hollows {
             let len = read_u32(&mut cur)? as usize;
+            if len != cells {
+                return None;
+            }
             let byte_len = len.checked_mul(2)?;
             if cur.len() < byte_len {
                 return None;
@@ -422,13 +426,17 @@ fn load_cushions_cache(path: &Path, fps: f64) -> Option<Cushions> {
             hollows.push(v.into_boxed_slice());
         }
         let n_frames = read_u32(&mut cur)? as usize;
-        if n_frames > cur.len() / 4 {
+        if n_frames != follows.len() || n_frames > cur.len() / 4 {
             return None;
         }
         let mut frames = Vec::with_capacity(n_frames);
         for _ in 0..n_frames {
             let v = read_u32(&mut cur)?;
-            frames.push((v != u32::MAX).then_some(v));
+            let entry = (v != u32::MAX).then_some(v);
+            if entry.is_some_and(|idx| idx as usize >= hollows.len()) {
+                return None;
+            }
+            frames.push(entry);
         }
         all.push(Cushion { thing, lies, first, size, below, hollows, frames, lay: None, shown: None });
     }
@@ -880,23 +888,40 @@ mod tests {
     #[test]
     fn cushions_cache_roundtrip_is_exact() {
         let path = std::env::temp_dir().join(format!("heaven-cushions-cache-{}.bin", std::process::id()));
-        let mut item = cushion(&[0.0; 10]);
-        item.hollows.push(vec![0, 123, 4567].into_boxed_slice());
-        item.frames[2] = Some(0);
-        let orig = Cushions { all: vec![item], follows: vec![false, true, true, false], fps: 30.0 };
+        let item = cushion(&[0.02, 0.04, 0.0, 0.06]);
+        let orig = Cushions { all: vec![item], follows: vec![false, true, false, true], fps: 30.0 };
         save_cushions_cache(&path, &orig).unwrap();
-        let loaded = load_cushions_cache(&path, 30.0).unwrap();
+        let mut loaded = load_cushions_cache(&path, 30.0).unwrap();
         assert_eq!(loaded.follows, orig.follows);
         assert_eq!(loaded.all.len(), 1);
         assert_eq!(loaded.all[0].hollows, orig.all[0].hollows);
         assert_eq!(loaded.all[0].frames, orig.all[0].frames);
         assert_eq!(loaded.all[0].first, orig.all[0].first);
         assert_eq!(loaded.all[0].size, orig.all[0].size);
+        assert!(loaded.all[0].dents(0.5, &loaded.follows).is_some());
+
+        // Reject absurd allocation counts.
         let mut corrupt = Vec::from(*CUSHIONS_CACHE_MAGIC);
         corrupt.extend_from_slice(&0u32.to_le_bytes()); // n_follows = 0
         corrupt.extend_from_slice(&u32::MAX.to_le_bytes()); // absurd n_all
         std::fs::write(&path, &corrupt).unwrap();
         assert!(load_cushions_cache(&path, 30.0).is_none());
+
+        // Reject out-of-range hollow indices, mismatched frame counts, and wrong hollow cell lengths.
+        let mut bad_idx = cushion(&[0.02, 0.04, 0.0, 0.06]);
+        bad_idx.frames[0] = Some(99);
+        save_cushions_cache(&path, &Cushions { all: vec![bad_idx], follows: vec![false, true, false, true], fps: 30.0 }).unwrap();
+        assert!(load_cushions_cache(&path, 30.0).is_none());
+
+        let bad_frames = cushion(&[0.02, 0.04]);
+        save_cushions_cache(&path, &Cushions { all: vec![bad_frames], follows: vec![false, true, false, true], fps: 30.0 }).unwrap();
+        assert!(load_cushions_cache(&path, 30.0).is_none());
+
+        let mut bad_cells = cushion(&[0.02, 0.04, 0.0, 0.06]);
+        bad_cells.hollows[0] = vec![0, 1, 2].into_boxed_slice();
+        save_cushions_cache(&path, &Cushions { all: vec![bad_cells], follows: vec![false, true, false, true], fps: 30.0 }).unwrap();
+        assert!(load_cushions_cache(&path, 30.0).is_none());
+
         let _ = std::fs::remove_file(&path);
     }
 }

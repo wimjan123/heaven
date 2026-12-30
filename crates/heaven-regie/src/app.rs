@@ -1579,6 +1579,9 @@ impl RegieApp {
         self.leave_mocap();
         self.stop_flight();
         self.stop_settle();
+        self.monitor_drag = None;
+        self.timeline_drag = None;
+        self.around_drag = None;
         self.pause(false);
         self.ranging_armed = false;
         self.measuring = None;
