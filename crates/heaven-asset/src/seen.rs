@@ -20,7 +20,7 @@ const COARSE: Duration = Duration::from_millis(2100);
 const BY_HAND: u64 = 16 << 20;
 
 /// What a disk says about a file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct About {
     written: SystemTime,
     size: u64,

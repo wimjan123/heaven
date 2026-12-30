@@ -4,13 +4,15 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU32, Ordering},
     },
 };
 
+use bytemuck::{Pod, Zeroable};
 use glam::{Affine3A, Vec2, Vec3, Vec3Swizzles, vec2, vec3};
 use rayon::prelude::*;
 
@@ -18,10 +20,14 @@ use rayon::prelude::*;
 const FLOOR: f32 = 0.707;
 /// Things in the last box.
 const FEW: usize = 4;
+/// Minimum triangles before a solid BVH is persisted to disk cache.
+const SOLID_CACHE_MIN_TRIS: usize = 1024;
+const SOLID_CACHE_MAGIC: &str = "solid_bvh_v1";
 
 pub type Triangle = [Vec3; 3];
 
-#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 struct Node {
     low: Vec3,
     /// The first of its things, or of its two boxes.
@@ -42,90 +48,177 @@ fn around(boxes: &[(Vec3, Vec3)], order: &[u32]) -> (Vec3, Vec3) {
     order.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), it| (low.min(boxes[*it as usize].0), high.max(boxes[*it as usize].1)))
 }
 
+fn build_seq(boxes: &[(Vec3, Vec3)], order: &mut [u32], base: usize, nodes: &mut Vec<Node>) {
+    let empty = Node::default();
+    let root = nodes.len();
+    nodes.push(empty);
+    let mut left = vec![(root, 0usize, order.len())];
+    while let Some((node, from, until)) = left.pop() {
+        let own = &mut order[from..until];
+        let (low, high) = around(boxes, own);
+        if own.len() <= FEW {
+            nodes[node] = Node { low, high, first: (base + from) as u32, count: own.len() as u32 };
+            continue;
+        }
+        let size = high - low;
+        let axis = if size.x >= size.y && size.x >= size.z {
+            0
+        } else if size.y >= size.z {
+            1
+        } else {
+            2
+        };
+        let middle = |it: u32| boxes[it as usize].0[axis] + boxes[it as usize].1[axis];
+        let half = own.len() / 2;
+        own.select_nth_unstable_by(half, |a, b| middle(*a).total_cmp(&middle(*b)));
+        let first = nodes.len();
+        nodes[node] = Node { low, high, first: first as u32, count: 0 };
+        nodes.extend([empty; 2]);
+        left.push((first, from, from + half));
+        left.push((first + 1, from + half, until));
+    }
+}
+
+fn build_par(boxes: &[(Vec3, Vec3)], order: &mut [u32], base: usize) -> Vec<Node> {
+    if order.len() <= 16_384 {
+        let mut nodes = Vec::with_capacity(order.len() / 2 + 1);
+        build_seq(boxes, order, base, &mut nodes);
+        return nodes;
+    }
+    let (low, high) = around(boxes, order);
+    let size = high - low;
+    let axis = if size.x >= size.y && size.x >= size.z {
+        0
+    } else if size.y >= size.z {
+        1
+    } else {
+        2
+    };
+    let middle = |it: u32| boxes[it as usize].0[axis] + boxes[it as usize].1[axis];
+    let half = order.len() / 2;
+    order.select_nth_unstable_by(half, |a, b| middle(*a).total_cmp(&middle(*b)));
+    let (left_ord, right_ord) = order.split_at_mut(half);
+    let (mut left_nodes, mut right_nodes) = rayon::join(|| build_par(boxes, left_ord, base), || build_par(boxes, right_ord, base + half));
+    let left_len = left_nodes.len();
+    for node in &mut left_nodes {
+        if node.count == 0 {
+            node.first += 2;
+        }
+    }
+    let right_shift = (left_len + 1) as u32;
+    for node in &mut right_nodes {
+        if node.count == 0 {
+            node.first += right_shift;
+        }
+    }
+    let mut out = Vec::with_capacity(1 + left_len + right_nodes.len());
+    out.push(Node { low, high, first: 1, count: 0 });
+    out.push(left_nodes[0]);
+    out.push(right_nodes[0]);
+    out.extend_from_slice(&left_nodes[1..]);
+    out.extend_from_slice(&right_nodes[1..]);
+    out
+}
+
+fn near_nodes(nodes: &[Node], order: Option<&[u32]>, low: Vec3, high: Vec3, mut each: impl FnMut(usize)) {
+    let mut left = [0u32; 64];
+    let mut count = usize::from(!nodes.is_empty());
+    while count > 0 {
+        count -= 1;
+        let node = &nodes[left[count] as usize];
+        if node.low.cmpgt(high).any() || node.high.cmplt(low).any() {
+            continue;
+        }
+        if node.count == 0 {
+            (left[count], left[count + 1]) = (node.first, node.first + 1);
+            count += 2;
+        } else {
+            let range = node.first as usize..(node.first + node.count) as usize;
+            if let Some(order) = order {
+                order[range].iter().for_each(|it| each(*it as usize));
+            } else {
+                range.for_each(&mut each);
+            }
+        }
+    }
+}
+
+fn along_nodes(nodes: &[Node], order: Option<&[u32]>, from: Vec3, way: Vec3, most: &mut f32, mut each: impl FnMut(usize, &mut f32)) {
+    let back = way.map(|it| if it.abs() < 1e-9 { 1e9_f32.copysign(it) } else { it.recip() });
+    let enters = |node: &Node, most: f32| {
+        let (a, b) = ((node.low - from) * back, (node.high - from) * back);
+        let (near, far) = (a.min(b).max_element().max(0.0), a.max(b).min_element().min(most));
+        (near <= far).then_some(near)
+    };
+    let mut left = [0u32; 64];
+    let mut count = usize::from(!nodes.is_empty());
+    while count > 0 {
+        count -= 1;
+        let node = &nodes[left[count] as usize];
+        if enters(node, *most).is_none() {
+            continue;
+        }
+        if node.count > 0 {
+            let range = node.first as usize..(node.first + node.count) as usize;
+            if let Some(order) = order {
+                order[range].iter().for_each(|it| each(*it as usize, most));
+            } else {
+                for idx in range {
+                    each(idx, most);
+                }
+            }
+            continue;
+        }
+        // The nearer one first, so that the other can often be left alone.
+        let two = [node.first, node.first + 1].map(|it| (enters(&nodes[it as usize], *most), it));
+        let turned = matches!((two[0].0, two[1].0), (Some(a), Some(b)) if a < b);
+        for (enters, node) in if turned { [two[1], two[0]] } else { two } {
+            if enters.is_some() {
+                left[count] = node;
+                count += 1;
+            }
+        }
+    }
+}
+
 impl Tree {
     fn new(boxes: &[(Vec3, Vec3)]) -> Self {
-        let mut made = Self { nodes: Vec::with_capacity(boxes.len()), order: (0..boxes.len() as u32).collect() };
+        let mut order: Vec<u32> = (0..boxes.len() as u32).collect();
         if boxes.is_empty() {
-            return made;
+            return Self { nodes: Vec::new(), order };
         }
-        let empty = Node { low: Vec3::ZERO, first: 0, high: Vec3::ZERO, count: 0 };
-        made.nodes.push(empty);
-        let mut left = vec![(0, 0, boxes.len())];
-        while let Some((node, from, until)) = left.pop() {
-            let own = &mut made.order[from..until];
-            let (low, high) = around(boxes, own);
-            if own.len() <= FEW {
-                made.nodes[node] = Node { low, high, first: from as u32, count: own.len() as u32 };
-                continue;
-            }
-            let size = high - low;
-            let axis = if size.x >= size.y && size.x >= size.z {
-                0
-            } else if size.y >= size.z {
-                1
-            } else {
-                2
-            };
-            let middle = |it: u32| boxes[it as usize].0[axis] + boxes[it as usize].1[axis];
-            let half = own.len() / 2;
-            own.select_nth_unstable_by(half, |a, b| middle(*a).total_cmp(&middle(*b)));
-            let first = made.nodes.len();
-            made.nodes[node] = Node { low, high, first: first as u32, count: 0 };
-            made.nodes.extend([empty; 2]);
-            left.push((first, from, from + half));
-            left.push((first + 1, from + half, until));
-        }
-        made
+        let nodes = build_par(boxes, &mut order, 0);
+        Self { nodes, order }
     }
 
     /// Everything whose box may touch this one.
-    fn near(&self, low: Vec3, high: Vec3, mut each: impl FnMut(usize)) {
-        let mut left = [0u32; 64];
-        let mut count = usize::from(!self.nodes.is_empty());
-        while count > 0 {
-            count -= 1;
-            let node = &self.nodes[left[count] as usize];
-            if node.low.cmpgt(high).any() || node.high.cmplt(low).any() {
-                continue;
-            }
-            if node.count == 0 {
-                (left[count], left[count + 1]) = (node.first, node.first + 1);
-                count += 2;
-            } else {
-                self.order[node.first as usize..(node.first + node.count) as usize].iter().for_each(|it| each(*it as usize));
-            }
-        }
+    fn near(&self, low: Vec3, high: Vec3, each: impl FnMut(usize)) {
+        near_nodes(&self.nodes, Some(&self.order), low, high, each);
     }
 
     /// Everything a straight way may touch before `most`, which gets nearer with everything that `each` finds.
-    fn along(&self, from: Vec3, way: Vec3, most: &mut f32, mut each: impl FnMut(usize, &mut f32)) {
-        let back = way.map(|it| if it.abs() < 1e-9 { 1e9_f32.copysign(it) } else { it.recip() });
-        let enters = |node: &Node, most: f32| {
-            let (a, b) = ((node.low - from) * back, (node.high - from) * back);
-            let (near, far) = (a.min(b).max_element().max(0.0), a.max(b).min_element().min(most));
-            (near <= far).then_some(near)
-        };
-        let mut left = [0u32; 64];
-        let mut count = usize::from(!self.nodes.is_empty());
-        while count > 0 {
-            count -= 1;
-            let node = &self.nodes[left[count] as usize];
-            if enters(node, *most).is_none() {
-                continue;
-            }
-            if node.count > 0 {
-                self.order[node.first as usize..(node.first + node.count) as usize].iter().for_each(|it| each(*it as usize, most));
-                continue;
-            }
-            // The nearer one first, so that the other can often be left alone.
-            let two = [node.first, node.first + 1].map(|it| (enters(&self.nodes[it as usize], *most), it));
-            let turned = matches!((two[0].0, two[1].0), (Some(a), Some(b)) if a < b);
-            for (enters, node) in if turned { [two[1], two[0]] } else { two } {
-                if enters.is_some() {
-                    left[count] = node;
-                    count += 1;
-                }
-            }
+    fn along(&self, from: Vec3, way: Vec3, most: &mut f32, each: impl FnMut(usize, &mut f32)) {
+        along_nodes(&self.nodes, Some(&self.order), from, way, most, each);
+    }
+}
+
+#[derive(Clone)]
+enum ShapeData {
+    Owned { nodes: Vec<Node>, triangles: Vec<Triangle> },
+    Mapped(Arc<heaven_asset::blob::Blobs>),
+}
+
+impl Default for ShapeData {
+    fn default() -> Self {
+        Self::Owned { nodes: Vec::new(), triangles: Vec::new() }
+    }
+}
+
+impl std::fmt::Debug for ShapeData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owned { nodes, triangles } => f.debug_struct("Owned").field("nodes", &nodes.len()).field("triangles", &triangles.len()).finish(),
+            Self::Mapped(blobs) => f.debug_struct("Mapped").field("kind", &blobs.kind()).finish(),
         }
     }
 }
@@ -133,8 +226,7 @@ impl Tree {
 /// The triangles of one mesh, on its own axes.
 #[derive(Clone, Debug, Default)]
 pub struct Shape {
-    tree: Tree,
-    triangles: Vec<Triangle>,
+    data: ShapeData,
     pub low: Vec3,
     pub high: Vec3,
 }
@@ -147,7 +239,29 @@ impl Shape {
         let (low, high) = tree.nodes.first().map_or((Vec3::ZERO, Vec3::ZERO), |it| (it.low, it.high));
         // Neighbours lie next to each other, so that a look at a box reads one stretch of memory.
         let triangles = tree.order.iter().map(|it| triangles[*it as usize]).collect();
-        Self { tree: Tree { order: (0..boxes.len() as u32).collect(), ..tree }, triangles, low, high }
+        Self { data: ShapeData::Owned { nodes: tree.nodes, triangles }, low, high }
+    }
+
+    fn nodes(&self) -> &[Node] {
+        match &self.data {
+            ShapeData::Owned { nodes, .. } => nodes,
+            ShapeData::Mapped(blobs) => blobs.get::<Node>("nodes").expect("validated solid cache nodes"),
+        }
+    }
+
+    fn triangles(&self) -> &[Triangle] {
+        match &self.data {
+            ShapeData::Owned { triangles, .. } => triangles,
+            ShapeData::Mapped(blobs) => blobs.get::<Triangle>("triangles").expect("validated solid cache triangles"),
+        }
+    }
+
+    fn near(&self, low: Vec3, high: Vec3, each: impl FnMut(usize)) {
+        near_nodes(self.nodes(), None, low, high, each);
+    }
+
+    fn along(&self, from: Vec3, way: Vec3, most: &mut f32, each: impl FnMut(usize, &mut f32)) {
+        along_nodes(self.nodes(), None, from, way, most, each);
     }
 
     /// A box by its middle and its whole size.
@@ -210,15 +324,65 @@ impl Slots {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SolidCacheHeader {
+    low: [f32; 3],
+    high: [f32; 3],
+}
+
+fn solid_cache_path(source: &Source) -> PathBuf {
+    let mut h = DefaultHasher::new();
+    SOLID_CACHE_MAGIC.hash(&mut h);
+    source.0.hash(&mut h);
+    source.1.hash(&mut h);
+    heaven_asset::home().join(format!("cache/solids/{:016x}.heav", h.finish()))
+}
+
+fn save_solid_cache(path: &Path, shape: &Shape) -> anyhow::Result<()> {
+    let mut writer = heaven_asset::blob::Writer::default();
+    writer.put("nodes", "u32x8", shape.nodes());
+    writer.put("triangles", "f32x9", shape.triangles());
+    writer.save(path, SOLID_CACHE_MAGIC, &SolidCacheHeader { low: shape.low.to_array(), high: shape.high.to_array() })
+}
+
+fn load_solid_cache(path: &Path) -> Option<Shape> {
+    let blobs = heaven_asset::blob::Blobs::open_cache(path).ok()?;
+    if blobs.kind() != SOLID_CACHE_MAGIC {
+        return None;
+    }
+    let header: SolidCacheHeader = blobs.header().ok()?;
+    let _ = blobs.get::<Node>("nodes").ok()?;
+    let _ = blobs.get::<Triangle>("triangles").ok()?;
+    Some(Shape { data: ShapeData::Mapped(Arc::new(blobs)), low: Vec3::from_array(header.low), high: Vec3::from_array(header.high) })
+}
+
 impl Slot {
     fn get(&self, name: &str, fetch: &Fetch) -> &Shape {
         self.shape.get_or_init(|| {
+            let _s = heaven_asset::trace::span_detail("solid", "solid.slot_get", || name.to_owned());
+            let cache_path =
+                self.source.as_ref().filter(|_| heaven_asset::packed().is_none() && std::env::var_os("HEAVEN_NO_SCENE_CACHE").is_none()).map(solid_cache_path);
+            if let Some(path) = &cache_path
+                && let Some(cached) = load_solid_cache(path)
+            {
+                let _sh = heaven_asset::trace::span("solid", "solid.cache_hit");
+                return cached;
+            }
             let read = fetch(name);
             if let (None, Some(source)) = (&read, &self.source) {
                 // It may work the next time, so the next place tries again.
                 slots(|it| it.all.remove(source));
             }
-            Shape::new(read.unwrap_or_default())
+            let shape = {
+                let _sb = heaven_asset::trace::span("solid", "solid.shape_new");
+                Shape::new(read.unwrap_or_default())
+            };
+            if let Some(path) = &cache_path
+                && shape.triangles().len() >= SOLID_CACHE_MIN_TRIS
+            {
+                let _ = save_solid_cache(path, &shape);
+            }
+            shape
         })
     }
 }
@@ -390,6 +554,31 @@ impl Solids {
         &self.meshes[self.pieces[piece].mesh as usize].name
     }
 
+    /// Content fingerprint of all solid meshes, their raw file stamps, and piece placements.
+    pub(crate) fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        self.meshes.len().hash(&mut h);
+        for mesh in &self.meshes {
+            mesh.name.hash(&mut h);
+            if let Some((path, stamp)) = &mesh.slot.source {
+                path.hash(&mut h);
+                stamp.hash(&mut h);
+            }
+        }
+        self.pieces.len().hash(&mut h);
+        for piece in &self.pieces {
+            piece.mesh.hash(&mut h);
+            for f in piece.place.to_cols_array() {
+                f.to_bits().hash(&mut h);
+            }
+            piece.away.hash(&mut h);
+            piece.unseen.hash(&mut h);
+            piece.moves.hash(&mut h);
+        }
+        h.finish()
+    }
+
     pub fn len(&self) -> usize {
         self.pieces.len()
     }
@@ -470,8 +659,9 @@ impl Solids {
         self.near(low, high, skip, |index| {
             let (shape, piece) = (self.shape(index), &self.pieces[index]);
             let (inner, outer) = spread(low, high, &piece.back);
-            shape.tree.near(inner, outer, |it| {
-                let triangle = shape.triangles[it].map(|at| piece.place.transform_point3(at));
+            let tris = shape.triangles();
+            shape.near(inner, outer, |it| {
+                let triangle = tris[it].map(|at| piece.place.transform_point3(at));
                 let least = triangle[0].min(triangle[1]).min(triangle[2]);
                 let most = triangle[0].max(triangle[1]).max(triangle[2]);
                 if !least.cmpgt(high).any() && !most.cmplt(low).any() {
@@ -519,8 +709,9 @@ impl Solids {
     fn of(&self, piece: usize, place: &Affine3A, low: Vec3, high: Vec3, each: &mut impl FnMut(Triangle)) {
         let shape = self.shape(piece);
         let (inner, outer) = spread(low, high, &place.inverse());
-        shape.tree.near(inner, outer, |it| {
-            let triangle = shape.triangles[it].map(|at| place.transform_point3(at));
+        let tris = shape.triangles();
+        shape.near(inner, outer, |it| {
+            let triangle = tris[it].map(|at| place.transform_point3(at));
             let least = triangle[0].min(triangle[1]).min(triangle[2]);
             let most = triangle[0].max(triangle[1]).max(triangle[2]);
             if !least.cmpgt(high).any() && !most.cmplt(low).any() {
@@ -542,8 +733,9 @@ impl Solids {
             let shape = self.shape(index);
             let (own, way) = (piece.back.transform_point3(from), piece.back.transform_vector3(to - from));
             let before = *most;
-            shape.tree.along(own, way, most, |it, most| {
-                if let Some(share) = meets(own, way, &shape.triangles[it]).filter(|it| *it < *most) {
+            let tris = shape.triangles();
+            shape.along(own, way, most, |it, most| {
+                if let Some(share) = meets(own, way, &tris[it]).filter(|it| *it < *most) {
                     *most = share;
                 }
             });
@@ -777,7 +969,7 @@ mod tests {
     /// The first thing on a way when somebody tries every triangle of everything that is there.
     fn by_hand(made: &Solids, from: Vec3, to: Vec3, skip: &dyn Fn(usize) -> bool) -> f32 {
         let there = (0..made.len()).filter(|it| !made.is_away(*it) && !skip(*it));
-        let all = there.flat_map(|it| made.shape(it).triangles.iter().map(move |corners| corners.map(|at| made.place(it).transform_point3(at))));
+        let all = there.flat_map(|it| made.shape(it).triangles().iter().map(move |corners| corners.map(|at| made.place(it).transform_point3(at))));
         all.filter_map(|it| meets(from, to - from, &it)).fold(1.0, f32::min)
     }
 
@@ -919,5 +1111,52 @@ mod tests {
             made.meshes[made.pieces[own].mesh as usize].slot.clone()
         });
         assert!(!Arc::ptr_eq(&one, &two));
+    }
+
+    #[test]
+    fn parallel_tree_and_solid_cache_roundtrip_match_raycasts() {
+        // Grid large enough (>16384 tris) to exercise parallel BVH build and disk cache roundtrip.
+        let mut tris = Vec::with_capacity(20_000);
+        for y in 0..100 {
+            for x in 0..100 {
+                let (x0, y0) = (x as f32 * 0.1, y as f32 * 0.1);
+                let (x1, y1) = (x0 + 0.1, y0 + 0.1);
+                let z = (x0 * 0.5).sin() * 0.2 + (y0 * 0.3).cos() * 0.2;
+                tris.push([vec3(x0, y0, z), vec3(x1, y0, z), vec3(x1, y1, z)]);
+                tris.push([vec3(x0, y0, z), vec3(x1, y1, z), vec3(x0, y1, z)]);
+            }
+        }
+        let shape = Shape::new(tris);
+        let path = std::env::temp_dir().join(format!("heaven-solid-cache-{}.heav", std::process::id()));
+        save_solid_cache(&path, &shape).unwrap();
+        let loaded = load_solid_cache(&path).unwrap();
+        assert_eq!(loaded.nodes().len(), shape.nodes().len());
+        assert_eq!(loaded.triangles().len(), shape.triangles().len());
+        assert_eq!((loaded.low, loaded.high), (shape.low, shape.high));
+        for (x, y) in [(1.23f32, 4.56f32), (8.88, 2.11), (0.05, 9.95)] {
+            let from = vec3(x, y, 2.0);
+            let to = vec3(x, y, -2.0);
+            let mut m1 = 1.0f32;
+            let mut m2 = 1.0f32;
+            let way = to - from;
+            let t1 = shape.triangles();
+            shape.along(from, way, &mut m1, |i, most| {
+                if let Some(hit) = meets(from, way, &t1[i])
+                    && hit < *most
+                {
+                    *most = hit;
+                }
+            });
+            let t2 = loaded.triangles();
+            loaded.along(from, way, &mut m2, |i, most| {
+                if let Some(hit) = meets(from, way, &t2[i])
+                    && hit < *most
+                {
+                    *most = hit;
+                }
+            });
+            assert!(m1 < 1.0 && (m1 - m2).abs() < 1e-6, "{m1} vs {m2}");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

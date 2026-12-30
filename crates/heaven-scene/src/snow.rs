@@ -252,7 +252,7 @@ pub(crate) mod tests {
         Snow {
             place: "Hill".into(),
             snow: vec![Some(gives), None],
-            ground,
+            ground: SnowGround::Owned(ground),
             shapes: BTreeMap::from([("Runner".into(), Under::Runner(Runner { from: -0.6, until: 0.7, half: 0.04 }))]),
         }
     }

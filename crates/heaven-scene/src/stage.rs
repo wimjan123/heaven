@@ -4,6 +4,7 @@ mod flex;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    hash::{DefaultHasher, Hash, Hasher},
     path::Path,
     sync::Arc,
 };
@@ -601,6 +602,24 @@ impl Stage {
             }
         }
         // Each place of the scene says for itself what gives way there.
+        let cast_sig = {
+            let mut h = DefaultHasher::new();
+            plan.name().hash(&mut h);
+            plan.key().hash(&mut h);
+            heaven_asset::seen::About::of(&path).hash(&mut h);
+            heaven_asset::seen::About::of(&told).hash(&mut h);
+            heaven_asset::seen::About::of(&root.join("BuildData/Grips.json")).hash(&mut h);
+            for (who, body) in plan.cast().zip(&bodies) {
+                who.name.hash(&mut h);
+                who.character.hash(&mut h);
+                let short = who.character.rsplit("BP_").next().unwrap_or_default();
+                let bp = crate::cast::blueprint(&store, short);
+                store.stamp(&bp).ok().hash(&mut h);
+                who.bones.hash(&mut h);
+                body.as_ref().map(|b| b.sole().to_bits()).hash(&mut h);
+            }
+            h.finish()
+        };
         let (mut prints, mut snow, mut all_brought) = (Vec::new(), Vec::new(), Vec::new());
         let first = (plan.place_at(0.0).to_owned(), None, &place);
         let gives = std::iter::once(first).chain(next.iter().map(|it: &Next| (it.name.clone(), Some(&it.lies), &it.place)));
@@ -611,7 +630,7 @@ impl Stage {
                 if gives.is_empty() {
                     continue;
                 }
-                let built: Vec<_> = {
+                let build_people = || -> Vec<_> {
                     let _s = heaven_asset::trace::span("stage", "stage.prints_built");
                     plan.cast()
                         .zip(&bodies)
@@ -631,7 +650,7 @@ impl Stage {
                 {
                     let trod = {
                         let _s = heaven_asset::trace::span("stage", "stage.prints_new");
-                        Prints::new_shared(&gives, &plan, &shared_ground, lies, &built)?
+                        Prints::open_shared_cached(&gives, &plan, &shared_ground, lies, cast_sig, build_people)?
                     };
                     let snow_one = {
                         let _s = heaven_asset::trace::span("stage", "stage.snow_new");
@@ -647,7 +666,7 @@ impl Stage {
                         own_soft.iter().map(|(thing, mesh)| Ok(Brought { thing: *thing, piece: ground.bring(&store, mesh)? })).collect::<Result<Vec<_>>>()?;
                     let trod = {
                         let _s = heaven_asset::trace::span("stage", "stage.prints_new");
-                        Prints::new(&gives, &plan, &mut ground, &brought, lies, &built)?
+                        Prints::open_cached(&gives, &plan, &mut ground, &brought, lies, cast_sig, build_people)?
                     };
                     let snow_one = {
                         let _s = heaven_asset::trace::span("stage", "stage.snow_new");
@@ -664,7 +683,14 @@ impl Stage {
         let cushions = {
             let _s = heaven_asset::trace::span("stage", "stage.cushions_open");
             let built = || plan.cast().map(|who| Built::of(who, &people).ok()).collect();
-            Cushions::open(&root.join("BuildData"), &plan, built, |mesh| crate::ground::triangles(&store, mesh))?
+            Cushions::open_cached(
+                &root.join("BuildData"),
+                &plan,
+                built,
+                |mesh| crate::ground::triangles(&store, mesh),
+                cast_sig,
+                |mesh| store.stamp(mesh).unwrap_or_default(),
+            )?
         };
         Ok(Self {
             plan,

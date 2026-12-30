@@ -4,7 +4,12 @@
 //! gets up leaves a hollow. Most of that is gone in a moment, and the rest fills up slowly. All of it follows from the plan before the first
 //! picture, as with [`crate::prints`], so a second of the strip always shows the same cushion. It moves and turns with the thing that it is.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use glam::{Affine3A, IVec2, Quat, Vec2, Vec3, Vec3Swizzles};
@@ -293,20 +298,164 @@ const AT_ONCE: usize = 128;
 /// Metres beside a cushion in which the hips of whoever touches it can be.
 const REACH: f32 = 1.3;
 
+const CUSHIONS_CACHE_MAGIC: &[u8; 8] = b"HCUSH001";
+
+fn cushions_cache_path(key: u64) -> PathBuf {
+    heaven_asset::home().join(format!("cache/cushions/{key:016x}.bin"))
+}
+
+fn cushions_cache_key(plan: &Plan, raw_json: &[u8], matched: &[(usize, String, Vec3, String)], cast_sig: u64) -> u64 {
+    let mut h = DefaultHasher::new();
+    CUSHIONS_CACHE_MAGIC.hash(&mut h);
+    plan.key().hash(&mut h);
+    plan.frames().hash(&mut h);
+    plan.fps().to_bits().hash(&mut h);
+    raw_json.hash(&mut h);
+    cast_sig.hash(&mut h);
+    for (thing, mesh, scale, stamp) in matched {
+        thing.hash(&mut h);
+        mesh.hash(&mut h);
+        for f in [scale.x, scale.y, scale.z] {
+            f.to_bits().hash(&mut h);
+        }
+        stamp.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn save_cushions_cache(path: &Path, c: &Cushions) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut buf = Vec::with_capacity(64 * 1024);
+    buf.extend_from_slice(CUSHIONS_CACHE_MAGIC);
+    buf.extend_from_slice(&(c.follows.len() as u32).to_le_bytes());
+    for &b in &c.follows {
+        buf.push(u8::from(b));
+    }
+    buf.extend_from_slice(&(c.all.len() as u32).to_le_bytes());
+    for item in &c.all {
+        buf.extend_from_slice(&(item.thing as u32).to_le_bytes());
+        for f in [item.lies.x, item.lies.y, item.lies.z, item.lies.w] {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        buf.extend_from_slice(&item.first.x.to_le_bytes());
+        buf.extend_from_slice(&item.first.y.to_le_bytes());
+        buf.extend_from_slice(&(item.size[0] as u32).to_le_bytes());
+        buf.extend_from_slice(&(item.size[1] as u32).to_le_bytes());
+        buf.extend_from_slice(&item.below.to_le_bytes());
+        buf.extend_from_slice(&(item.hollows.len() as u32).to_le_bytes());
+        for h in &item.hollows {
+            buf.extend_from_slice(&(h.len() as u32).to_le_bytes());
+            for &v in h.iter() {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        buf.extend_from_slice(&(item.frames.len() as u32).to_le_bytes());
+        for &f in &item.frames {
+            buf.extend_from_slice(&f.unwrap_or(u32::MAX).to_le_bytes());
+        }
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, &buf)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn load_cushions_cache(path: &Path, fps: f64) -> Option<Cushions> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut cur = bytes.as_slice();
+    if cur.len() < 8 || &cur[..8] != CUSHIONS_CACHE_MAGIC {
+        return None;
+    }
+    cur = &cur[8..];
+    let read_u32 = |cur: &mut &[u8]| -> Option<u32> {
+        let v = u32::from_le_bytes(cur.get(..4)?.try_into().ok()?);
+        *cur = &cur[4..];
+        Some(v)
+    };
+    let read_i32 = |cur: &mut &[u8]| -> Option<i32> {
+        let v = i32::from_le_bytes(cur.get(..4)?.try_into().ok()?);
+        *cur = &cur[4..];
+        Some(v)
+    };
+    let read_f32 = |cur: &mut &[u8]| -> Option<f32> { Some(f32::from_bits(read_u32(cur)?)) };
+    let n_follows = read_u32(&mut cur)? as usize;
+    if cur.len() < n_follows {
+        return None;
+    }
+    let follows: Vec<bool> = cur[..n_follows].iter().map(|&b| b != 0).collect();
+    cur = &cur[n_follows..];
+    let n_all = read_u32(&mut cur)? as usize;
+    let mut all = Vec::with_capacity(n_all);
+    for _ in 0..n_all {
+        let thing = read_u32(&mut cur)? as usize;
+        let lies = Quat::from_xyzw(read_f32(&mut cur)?, read_f32(&mut cur)?, read_f32(&mut cur)?, read_f32(&mut cur)?);
+        let first = IVec2::new(read_i32(&mut cur)?, read_i32(&mut cur)?);
+        let size = [read_u32(&mut cur)? as usize, read_u32(&mut cur)? as usize];
+        let below = read_f32(&mut cur)?;
+        let n_hollows = read_u32(&mut cur)? as usize;
+        let mut hollows = Vec::with_capacity(n_hollows);
+        for _ in 0..n_hollows {
+            let len = read_u32(&mut cur)? as usize;
+            let byte_len = len.checked_mul(2)?;
+            if cur.len() < byte_len {
+                return None;
+            }
+            let mut v = Vec::with_capacity(len);
+            for chunk in cur[..byte_len].chunks_exact(2) {
+                v.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            cur = &cur[byte_len..];
+            hollows.push(v.into_boxed_slice());
+        }
+        let n_frames = read_u32(&mut cur)? as usize;
+        let mut frames = Vec::with_capacity(n_frames);
+        for _ in 0..n_frames {
+            let v = read_u32(&mut cur)?;
+            frames.push((v != u32::MAX).then_some(v));
+        }
+        all.push(Cushion { thing, lies, first, size, below, hollows, frames, lay: None, shown: None });
+    }
+    if !cur.is_empty() {
+        return None;
+    }
+    Some(Cushions { all, follows, fps })
+}
+
 impl Cushions {
     /// `people` gives how each of the cast is built, and is only asked when there is a cushion. `mesh` gives the triangles of a mesh on its
     /// own axes.
-    pub(crate) fn open(data: &Path, plan: &Plan, people: impl FnOnce() -> Vec<Option<Built>>, mesh: impl Fn(&str) -> Result<Vec<Triangle>>) -> Result<Self> {
+    pub(crate) fn open_cached(
+        data: &Path,
+        plan: &Plan,
+        people: impl FnOnce() -> Vec<Option<Built>>,
+        mesh: impl Fn(&str) -> Result<Vec<Triangle>>,
+        cast_sig: u64,
+        stamp: impl Fn(&str) -> String,
+    ) -> Result<Self> {
+        let meta = (cast_sig, &stamp as &dyn Fn(&str) -> String);
+        Self::open_with_cache(data, plan, people, mesh, Some(meta))
+    }
+
+    fn open_with_cache(
+        data: &Path,
+        plan: &Plan,
+        people: impl FnOnce() -> Vec<Option<Built>>,
+        mesh: impl Fn(&str) -> Result<Vec<Triangle>>,
+        cache: Option<(u64, &dyn Fn(&str) -> String)>,
+    ) -> Result<Self> {
         let path = data.join("Cushions.json");
         if !trail::exists(&path) {
             return Ok(Self::default());
         }
-        let gives: BTreeMap<String, Gives> = serde_json::from_slice(&trail::read(&path)?).with_context(|| path.display().to_string())?;
+        let raw_json = trail::read(&path)?;
+        let gives: BTreeMap<String, Gives> = serde_json::from_slice(&raw_json).with_context(|| path.display().to_string())?;
         for (name, it) in &gives {
             it.check().with_context(|| format!("{name} in {}", path.display()))?;
         }
         let first = plan.at(0.0);
-        let mut found = Vec::new();
+        let mut matched: Vec<(usize, String, Vec3, &Gives)> = Vec::new();
         for (thing, (_, name, _)) in plan.things().enumerate() {
             let Some(gives) = gives.get(crate::snow::shape(name)) else { continue };
             let scale = first.things[thing].place.scale;
@@ -314,10 +463,27 @@ impl Cushions {
             if !scale.is_finite() || scale.abs().min_element() < 1e-3 {
                 continue;
             }
+            matched.push((thing, name.to_owned(), scale, gives));
+        }
+        if matched.is_empty() {
+            return Ok(Self::default());
+        }
+        let cache_file = cache.filter(|_| heaven_asset::packed().is_none() && std::env::var_os("HEAVEN_NO_SCENE_CACHE").is_none()).map(|(cast_sig, stamp)| {
+            let sigs: Vec<_> = matched.iter().map(|(t, n, s, _)| (*t, n.clone(), *s, stamp(n))).collect();
+            cushions_cache_path(cushions_cache_key(plan, &raw_json, &sigs, cast_sig))
+        });
+        if let Some(file) = &cache_file
+            && let Some(cached) = load_cushions_cache(file, plan.fps())
+        {
+            let _s = heaven_asset::trace::span("stage", "cushions.cache_hit");
+            return Ok(cached);
+        }
+        let mut found = Vec::new();
+        for (thing, name, scale, gives) in matched {
             let lies = lies(gives.up, scale);
             let mirrored = scale.x * scale.y * scale.z < 0.0;
             let turned = |[a, b, c]: Triangle| if mirrored { [a, c, b] } else { [a, b, c] };
-            let triangles: Vec<Triangle> = mesh(name)?.into_iter().map(|it| turned(it.map(|at| lies * (at * scale)))).collect();
+            let triangles: Vec<Triangle> = mesh(&name)?.into_iter().map(|it| turned(it.map(|at| lies * (at * scale)))).collect();
             if let Some(cover) = Cover::new(&triangles, gives.deepest) {
                 found.push((thing, lies, gives, cover));
             }
@@ -362,7 +528,11 @@ impl Cushions {
             }
         }
         let follows = (0..count).map(|it| it > 0 && before[it] == Some(it - 1)).collect();
-        Ok(Self { all, follows, fps: plan.fps() })
+        let made = Self { all, follows, fps: plan.fps() };
+        if let Some(file) = &cache_file {
+            let _ = save_cushions_cache(file, &made);
+        }
+        Ok(made)
     }
 
     /// How they lie at a second of the strip, each where its thing is then. `number` says which thing of the picture that is, and gives none
@@ -687,5 +857,23 @@ mod tests {
         for (at, want) in [(IVec2::new(-1, 61), -0.010), (IVec2::new(4, 67), -0.063), (IVec2::new(5, 67), 0.0)] {
             assert!((high(at) - want).abs() < 1e-6, "{at}: {}", high(at));
         }
+    }
+
+    #[test]
+    fn cushions_cache_roundtrip_is_exact() {
+        let path = std::env::temp_dir().join(format!("heaven-cushions-cache-{}.bin", std::process::id()));
+        let mut item = cushion(&[0.0; 10]);
+        item.hollows.push(vec![0, 123, 4567].into_boxed_slice());
+        item.frames[2] = Some(0);
+        let orig = Cushions { all: vec![item], follows: vec![false, true, true, false], fps: 30.0 };
+        save_cushions_cache(&path, &orig).unwrap();
+        let loaded = load_cushions_cache(&path, 30.0).unwrap();
+        assert_eq!(loaded.follows, orig.follows);
+        assert_eq!(loaded.all.len(), 1);
+        assert_eq!(loaded.all[0].hollows, orig.all[0].hollows);
+        assert_eq!(loaded.all[0].frames, orig.all[0].frames);
+        assert_eq!(loaded.all[0].first, orig.all[0].first);
+        assert_eq!(loaded.all[0].size, orig.all[0].size);
+        let _ = std::fs::remove_file(&path);
     }
 }
