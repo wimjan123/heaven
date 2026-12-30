@@ -122,7 +122,7 @@ class Solves(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             # In front at the height of a table, and at 50 degrees to the side with another speed, another lens and a later start. Its sound
-            # comes 60 ms after its pictures, so whoever goes by a clap is wrong by as much.
+            # comes 90 ms after its pictures, so whoever goes by a clap is wrong by as much.
             film(folder / "front.npz", 0.0, 30, 9, [0, 0, 0.9], [0, 3, 0.9], 1450, 1560, 1)
             film(folder / "side.npz", 0.651, 25, 7.5, [2.6, 0.9, 1.1], [0.1, 3.2, 0.9], 1700, 1560, 2)
             times = np.arange(30, 225) / 30
@@ -134,14 +134,14 @@ class Solves(unittest.TestCase):
 
             one = solver.View(folder / "front.npz", 0, times)
             raw = off(one.shape + one.stands[:, None])
-            both = [one, solver.View(folder / "side.npz", 0.651 - 0.06, times)]
+            both = [one, solver.View(folder / "side.npz", 0.651 - 0.09, times)]
             points, stands, cameras = solver.solve(both, 30, say=print)
             body, hands = off(points), off(points, solver.FINE)
             slid = [np.linalg.norm(np.diff(points[:, sole], axis=0), axis=-1).max(-1)[np.minimum(stands[1:, side], stands[:-1, side]).min(-1) > 0.9] for side, sole in enumerate(SOLES)]
             slid = np.concatenate(slid).mean() * 30 * 1000
             print(f"one picture at a time {raw:.0f} mm, solved {body:.1f} mm, fingers {hands:.1f} mm, a standing foot goes {slid:.0f} mm/s, {[(c['focal'], c['pixels'], c['late']) for c in cameras]}")
             self.assertLess(body, 20)
-            self.assertAlmostEqual(cameras[1]["late"], -0.06, delta=0.02)
+            self.assertAlmostEqual(cameras[1]["late"], -0.09, delta=0.012)
             self.assertLess(body, raw / 3)
             self.assertLess(hands, 20)
             self.assertLess(slid, 25)

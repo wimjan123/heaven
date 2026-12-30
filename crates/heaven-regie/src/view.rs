@@ -1442,6 +1442,7 @@ fn menu_overlay(s: &RegieApp, menu: OpenMenu) -> El {
                     menu_item(format!("pick-who-{i}"), who.clone(), s.performer.as_ref() == Some(who)).on_press(move |s: &mut RegieApp| {
                         s.open_menu = None;
                         s.performer = Some(picked.clone());
+                        s.show_studio();
                     })
                 })
                 .collect(),

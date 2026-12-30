@@ -906,6 +906,8 @@ impl RegieApp {
         self.ranging_armed = false;
         if tab == SidebarTab::Mocap {
             self.open_mocap();
+            // The studio is another picture than the scene that was there.
+            self.show_studio();
         } else if faces {
             // She has her own face again.
             self.replay = None;

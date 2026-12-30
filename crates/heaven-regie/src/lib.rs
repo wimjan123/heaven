@@ -624,6 +624,17 @@ mod tests {
         rt.frame(0.016);
         assert_eq!((rt.state.tab, rt.state.performer.as_deref()), (app::SidebarTab::Mocap, Some("A")));
 
+        // She stands in the studio, and the mouse goes around her there and marks nothing.
+        let studio = rt.state.studio_now().unwrap();
+        assert_eq!(studio.who, "A");
+        rt.state.studio.color = 2;
+        assert!(rt.state.studio_now().unwrap().color.min_element() > 0.99);
+        for view in [app::MocapView::Scene, app::MocapView::Camera] {
+            rt.state.mocap_view = view;
+            assert!(rt.state.studio_now().is_none());
+        }
+        rt.state.mocap_view = app::MocapView::Studio;
+
         // With nothing new there is nothing to draw, for a while.
         let tells = |rt: &mut Runtime<RegieApp>, now: f64| {
             let (mut changed, now) = (false, rt.state.clock_now + now);

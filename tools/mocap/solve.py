@@ -87,19 +87,24 @@ class View:
                 file[name] = file[name][some]
         at = file["at"] + offset
         self.size = file["size"].astype(float)
-        self.image, self.there = resample(at, file["image"].astype(float), times)
-        self.shape, _ = resample(at, file["shape"].astype(float), times)
-        self.stands, _ = resample(at, file["stands"].astype(float), times)
-        sure = file["sure"].astype(float) if "sure" in file else np.ones(file["image"].shape[:2])
-        self.sure, _ = resample(at, sure, times)
+        file.setdefault("sure", np.ones(file["image"].shape[:2]))
+        self.file, self.at, self.times, self.late = file, at, times, 0.0
+        self.move(0.0)
         self.focal = float(np.median(file["focal"]))
         self.known = bool(file["known"]) if "known" in file else False
         if not self.known:
             # The model takes a lens that is as long as the picture is from corner to corner. Those of laptops and phones look wider, and what
             # looks as large through one that looks wider is nearer.
             usual = LENS * self.size.max()
-            self.stands[:, 2] *= usual / self.focal
+            self.file["stands"] = self.file["stands"] * [1, 1, usual / self.focal]
             self.focal = usual
+            self.move(0.0)
+
+    def move(self, by):
+        """Looks again at what this camera saw, this many seconds later by its own clock than so far."""
+        self.late += by
+        self.image, self.shape, self.stands, self.sure = (resample(self.at, self.file[name].astype(float), self.times + self.late)[0] for name in ("image", "shape", "stands", "sure"))
+        self.there = resample(self.at, self.file["sure"].astype(float), self.times + self.late)[1]
 
 
 def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
@@ -130,8 +135,15 @@ def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
         spans = [(it[:, edges[:, 0]] - it[:, edges[:, 1]]) for it in seen]
         lengths = torch.stack([it.norm(dim=-1).median(0).values for it in spans]).mean(0)
     size = lengths[:bones].log().detach().clone().requires_grad_()
-    image, sure = [tensor(view.image) for view in views], [tensor(view.sure * view.there[:, None]) for view in views]
-    rate = [torch.gradient(it, dim=0)[0] * fps for it in image]
+    image, sure, rate = [], [], []
+
+    def look():
+        image[:] = [tensor(view.image) for view in views]
+        sure[:] = [tensor(view.sure * view.there[:, None]) for view in views]
+        rate[:] = [torch.gradient(it, dim=0)[0] * fps for it in image]
+        spans[:] = [it[:, edges[:, 0]] - it[:, edges[:, 1]] for it in (tensor(view.shape) for view in views)]
+
+    look()
     middle = [tensor(view.size / 2) for view in views]
     fine = torch.zeros(COUNT, dtype=torch.bool, device=device)
     fine[FINE] = True
@@ -204,6 +216,18 @@ def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
             slower.step()
 
     improve(rounds[0])
+    # What a clock is off by shows as a straight line in the pictures, and only nearly so. So it looks again at another time until nothing
+    # is left of it.
+    for _ in range(6):
+        off = late.detach().cpu().numpy()[:len(views) - 1]
+        if not len(off) or np.abs(off).max() < 0.002:
+            break
+        for view, by in zip(views[1:], off):
+            view.move(float(by))
+        with torch.no_grad():
+            late.zero_()
+        look()
+        improve(rounds[0] // 4)
     say("first round " + ", ".join(f"{name} {float(value.detach()):.2f}" for name, value in parts.items()))
     up, ground, stands = floor(body.detach().cpu().numpy(), fps)
     for turn in range(2):
@@ -225,6 +249,7 @@ def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
         camera["focal"] = float(views[index].focal * lens[index].detach().exp())
         camera["late"] = float(late[index - 1].detach()) if index else 0.0
         camera["pixels"] = misses(found, views[index], camera, fps)
+        camera["late"] += views[index].late
     return found, stands.reshape(count, 2, 3), cameras
 
 
