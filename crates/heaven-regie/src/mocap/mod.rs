@@ -485,8 +485,8 @@ impl Mocap {
                 phone.stop(&take.id);
             }
         }
-        if let Some(camera) = &mut take.camera {
-            camera.begins -= zero;
+        if let Some(camera) = take.camera.take() {
+            filmed_from(&mut take, camera, zero);
         }
         self.zeros.push((take.id.clone(), zero));
         self.closing.push(Closing { take, since: Some(self.shared.now()), film: filmed, phone: films });
@@ -652,13 +652,7 @@ impl Mocap {
                 };
                 closing.film = false;
                 match made {
-                    Ok(camera) => {
-                        let begins = ((camera.begins - zero) * 1000.0).round() / 1000.0;
-                        if begins > 0.1 {
-                            closing.take.problems.push(format!("De camera begon pas {begins:.1} seconden na het begin"));
-                        }
-                        closing.take.camera = Some(CameraFile { begins, ..camera });
-                    }
+                    Ok(camera) => filmed_from(&mut closing.take, camera, zero),
                     Err(why) => closing.take.problems.push(format!("Camera: {why}")),
                 }
             }
@@ -728,6 +722,15 @@ impl Mocap {
         }
         self.web = None;
     }
+}
+
+/// A film that is whole, whose beginning was on our clock.
+fn filmed_from(take: &mut Take, camera: CameraFile, zero: f64) {
+    let begins = ((camera.begins - zero) * 1000.0).round() / 1000.0;
+    if begins > 0.1 {
+        take.problems.push(format!("De camera begon pas {begins:.1} seconden na het begin"));
+    }
+    take.camera = Some(CameraFile { begins, ..camera });
 }
 
 #[cfg(test)]

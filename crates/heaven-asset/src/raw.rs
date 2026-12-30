@@ -331,6 +331,16 @@ pub struct ClothPattern {
     pub physics: String,
 }
 
+/// A part of the wearer that pushes this cloth: a joint, and the line in it from which its skin is measured, all around. The skin is in the blobs
+/// `push0_points` f32x3 and `push0_indices`, and so on for the next.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Push {
+    pub joint: String,
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+}
+
 /// `kind: "cloth"`. What is drawn has the blobs of [`Skin`]. `proxy_points` u32x4 and `proxy_weights` f32x4 say how a drawn
 /// point follows the simulated ones, when the asset has them.
 /// `proxy_points` are three rest points and the number of their pattern. `proxy_weights` are the barycentric weights of
@@ -352,6 +362,9 @@ pub struct Cloth {
     pub config: serde_json::Value,
     pub slots: Vec<Slot>,
     pub proxies: u32,
+    /// What pushes it, such as a chin in a collar. Without any it is a skirt or a coat, and hips and legs do. The cloth settles and turns with the
+    /// joint of the first, so that is one near where it is sewn on.
+    pub pushes: Vec<Push>,
     pub bounds: Bounds,
     pub settings: serde_json::Value,
 }

@@ -51,8 +51,10 @@ async function sets() {
     const from = performance.now(), { now } = await ask('clock'), took = performance.now() - from;
     if (took < best) { best = took; ahead = now - (from + took / 2) / 1000; }
   }
-  set = Date.now();
+  set = Date.now() - performance.now();
 }
+// While a laptop sleeps, only the time of the day goes on.
+const slept = () => Math.abs(Date.now() - performance.now() - set) > 50;
 const clock = (at = performance.now()) => at / 1000 + ahead;
 
 // ---- the camera ----
@@ -198,7 +200,7 @@ async function listen() {
   while (active) try {
     const told = await ask(`state?version=${version}`);
     // Another start of Regie has another clock, and that of this page stands still while a laptop sleeps.
-    if (away || told.regie !== regie || Date.now() - set > 30000 && !films && !told.run) {
+    if (away || told.regie !== regie || slept()) {
       if (told.regie !== regie) found = [];
       await sets();
       regie = told.regie;

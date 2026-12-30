@@ -1,6 +1,6 @@
 # Motion capture in Regie
 
-Record a face with an iPhone and a body with any camera that a browser has, both at once and in time with the scene. The face is live on a character while you perform. A recording comes out as one folder with a description that you paste to an agent.
+Record a face with an iPhone and a body with any camera that a browser has, both at once and in time with the scene. Both are live on a character while you perform. A recording comes out as one folder with a description that you paste to an agent.
 
 It needs no Unreal and no suit. Regie runs on the computer with the graphics card. The laptop and the phone only send what they see.
 
@@ -13,11 +13,11 @@ It needs no Unreal and no suit. Regie runs on the computer with the graphics car
 ## Record
 
 1. Open the tab **Mocap** (V). Regie remembers the phone, or takes the only iPhone in the tailnet. Otherwise type its address.
-2. Open Live Link Face on the phone and leave it in sight. Put it upright right in front of you at the height of your eyes. Look straight ahead with a relaxed face and press **Kalibreer**. From then on your face and eyes count from there, also in the recording. Do it again after the phone moved.
+2. Open Live Link Face on the phone and leave it in sight. Put it upright right in front of you at the height of your eyes. Stand upright, look straight ahead with a relaxed face and press **Kalibreer**. From then on your face, your eyes and the way you stand count from there, also in the recording. Do it again after the phone or the laptop moved.
 3. For the body: **Kopieer adres voor je laptop**, open that address on the laptop and press **Camera aan**. The address stays the same, so keep a bookmark. Leave that browser tab in sight, because browsers slow down one that is hidden.
-4. Pick the character and a frame in which one sees her well. **Personage** shows her, **Camera** shows you with the skeleton over it.
+4. Pick the character and a frame in which one sees her well. **Personage** shows her, **Camera** shows you with the skeleton over it. **Gezicht** and **Lichaam** say what of you she follows.
 5. **R** counts down from three and records. With **Scène speelt mee** the scene plays with its sound from this frame, or through the range of the selected note, and ends the recording. R or Esc stops it earlier.
-6. **Bekijk** plays the recorded face on the character. Write below it what has to happen, and press **Kopieer voor agent**.
+6. **Bekijk** plays the recorded face and body on the character. Write below it what has to happen, and press **Kopieer voor agent**.
 
 With **Ook op iPhone** the app also keeps a recording of its own, with video and depth. Regie copies it over afterwards and checks every file. Nothing is ever deleted from the phone.
 
@@ -42,7 +42,8 @@ Recordings show a real person. They stay in that folder: not in Git, not in a cl
 
 * No tongue in the mode *MetaHuman Animator*: the app has fields for it, and leaves them empty while it is live. *Live Link (ARKit)* sends how far the tongue is out, with less detail for everything else.
 * Keep the window of Regie in sight while you record. A desktop does not wake a window that is hidden, and then the end of a scene comes late.
-* The body is not live on the character. You see the skeleton over the film, and an agent makes motion of the film later.
+* The live body is a sketch, to play a scene by. Depth is a guess of one camera, she stays on her spot when you walk, her fingers do what they were staged to do, and what she holds stays where the scene has it. An agent makes the real motion of the film later.
+* With your knees and feet out of the picture her legs stay as they were staged, so somebody who sits stays seated. With your whole body in it, one of her feet is on the ground.
 * The live face is what the phone makes of it at once. Solving its video with depth afterwards gives a better one.
 
 ## Without the window
@@ -53,4 +54,4 @@ Recordings show a real person. They stay in that folder: not in Git, not in a cl
 
 * Phone: [phone.rs](../crates/heaven-regie/src/mocap/phone.rs) speaks the control protocol of the app on TCP 14785 and asks it to send its face to a UDP port. [livelink.rs](../crates/heaven-regie/src/mocap/livelink.rs) reads those packets, and also the older ones that the app sends to UDP 11111 when somebody adds this computer as a Live Link target.
 * Camera: [web.rs](../crates/heaven-regie/src/mocap/web.rs) answers on `127.0.0.1:7413` only, behind a key in the address. The page may talk to nobody else, and gets the model from Regie.
-* Character: `DrawRequest::face` goes to `Stage::performed`, which replaces the controls of the face and turns the head on top of the staging. A game translates ARKit shapes with `BuildData/Motion/arkit.json`. Without that file only the controls of a MetaHuman work.
+* Character: `DrawRequest::live` goes to `Stage::performed`, which replaces the controls of the face and turns the head on top of the staging. `heaven_anim::Watched` lets each bone go the way that the camera sees it go. A game translates ARKit shapes with `BuildData/Motion/arkit.json`. Without that file only the controls of a MetaHuman work.

@@ -367,7 +367,7 @@ pub(crate) fn record_frames(
     let mut times = Vec::new();
     for index in (frames.start - early)..frames.end {
         let at = (origin + index as f64 / fps).max(0.0);
-        open.stage.alone = !open.stage.plan.directs(at);
+        open.stage.alone = open.stage.leaves_him(at);
         open.stage.frame(at, &mut frame);
         frame.cut = index == frames.start - early;
         frame.words.clear();
