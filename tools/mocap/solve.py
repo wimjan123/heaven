@@ -410,7 +410,7 @@ def floor(points, fps):
         if flat.sum() > 5:
             stands[:, heel] *= np.clip((0.022 - (ankle - np.median(ankle[flat]))) / 0.01, 0, 1)
     # A touch of one picture is none.
-    wide = max(3, round(fps * 0.1)) | 1
+    wide = min(max(3, round(fps * 0.1)), len(stands) - 1) | 1
     kernel = np.ones(wide) / wide
     stands = np.stack([np.convolve(row, kernel, "same") for row in stands.T], 1)
     return up, ground, stands

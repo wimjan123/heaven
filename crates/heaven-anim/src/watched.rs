@@ -271,9 +271,9 @@ impl Watched {
                     let [from, to] = [HIP, KNEE].map(|it| self.points[it + leg]);
                     let turn = along(from, to, self.across(HIP)).filter(|_| self.sees(KNEE))?;
                     let local = turn.conjugate() * (elbow.lerp(wrist, share) - from);
-                    let past = local.x - local.x.clamp(0.0, from.distance(to));
-                    let way = local.with_x(0.0);
-                    Some((way.try_normalize()?, (way.length().hypot(past) - THIGH - SKIN).max(0.0)))
+                    // Beyond the knee it is ahead of it as much as beside it.
+                    let way = local.with_x(local.x - local.x.clamp(0.0, from.distance(to)));
+                    Some((way.try_normalize()?, (way.length() - THIGH - SKIN).max(0.0)))
                 })
             });
             Rests { palm: self.spot(self.palm(side), SKIN), tips: self.tips(side).map(|(at, sure)| (self.spot(at, SKIN / 2.0), sure)), thighs }
