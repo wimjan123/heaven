@@ -60,6 +60,7 @@ impl Print {
 }
 
 fn names(folder: &Path) -> Vec<PathBuf> {
+    crate::trace::count(crate::trace::Metric::LiveFolder);
     let mut all: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|it| it.path()).collect();
     all.sort();
     all

@@ -13,6 +13,7 @@ pub mod pack;
 pub mod prop;
 pub mod raw;
 pub mod seen;
+pub mod trace;
 pub mod trail;
 pub mod ui;
 pub mod wrinkles;

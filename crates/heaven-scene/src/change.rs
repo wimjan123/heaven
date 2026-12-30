@@ -133,29 +133,35 @@ impl Fresh {
             }
         };
         // Somebody whom BuildData does not know comes as Unreal dressed him.
-        let dressed = if dresser.knows(name) {
-            dresser.dress(store, name, wish)?
-        } else {
-            Dressed { about: store.raw(&crate::cast::blueprint(store, name))?.header()?, ..Default::default() }
+        let dressed = {
+            let _s = heaven_asset::trace::span("fresh", "fresh.dress");
+            if dresser.knows(name) {
+                dresser.dress(store, name, wish)?
+            } else {
+                Dressed { about: store.raw(&crate::cast::blueprint(store, name))?.header()?, ..Default::default() }
+            }
         };
         clock("she is dressed");
         let about = &dressed.about;
         let mut notes = Vec::new();
         let mut skeleton = BTreeMap::new();
         let (mut body, mut face) = (None, None);
-        for part in about.parts.iter().filter(|part| part.class == "SkeletalMeshComponent") {
-            let skin: raw::Skin = store.raw(&part.asset)?.header()?;
-            // Whoever wears the library has the joints of her whole body, whatever is cut away under it.
-            let whole = about.dress["WholeBody"].as_str().unwrap_or(&part.asset);
-            let rig = Some(Arc::new(if part.name == "Face" { store.face(&part.asset, &paints.muscles)? } else { store.rig(whole)? }));
-            if part.name == "Face" {
-                face = rig
-            } else {
-                body = rig
-            }
-            // The body knows best where its own bones are. The face adds the ones only it has.
-            for (bone, place) in rest(&skin.bones) {
-                skeleton.entry(bone).or_insert(place);
+        {
+            let _s = heaven_asset::trace::span("fresh", "fresh.rigs");
+            for part in about.parts.iter().filter(|part| part.class == "SkeletalMeshComponent") {
+                let skin: raw::Skin = store.raw(&part.asset)?.header()?;
+                // Whoever wears the library has the joints of her whole body, whatever is cut away under it.
+                let whole = about.dress["WholeBody"].as_str().unwrap_or(&part.asset);
+                let rig = Some(Arc::new(if part.name == "Face" { store.face(&part.asset, &paints.muscles)? } else { store.rig(whole)? }));
+                if part.name == "Face" {
+                    face = rig
+                } else {
+                    body = rig
+                }
+                // The body knows best where its own bones are. The face adds the ones only it has.
+                for (bone, place) in rest(&skin.bones) {
+                    skeleton.entry(bone).or_insert(place);
+                }
             }
         }
         let collar = Collar::of(&skeleton);
@@ -164,57 +170,60 @@ impl Fresh {
         let fittings =
             |name: &str, what: &str| about.dress["Fittings"].as_array().into_iter().flatten().any(|it| it[what] == true && it["Name"].as_str() == Some(name));
         let body_mesh = about.dress["WholeBody"].as_str().or(about.dress["BodyMesh"].as_str()).unwrap_or_default();
-        let made: Vec<Result<Piece>> = drawn
-            .par_iter()
-            .map(|part| {
-                let made: raw::Skin = store.raw(&part.asset)?.header()?;
-                // A jewel never bends, and stands on somebody as a whole.
-                let blobs = if store.raw(&part.asset)?.kind() == "mesh" { store.blocks(&part.asset)? } else { store.mesh(&part.asset)? };
-                let mesh: pack::Mesh = store.mesh(&part.asset)?.header()?;
-                let bones = rest(&made.bones);
-                let back = mesh.bones.iter().map(|bone| bones.get(bone).map_or(Affine3A::IDENTITY, |place| place.inverse())).collect();
-                let hangs = (mesh.influences == 0).then(|| (part.socket.clone(), axes::whole(&part.place)));
-                let drop = hangs.as_ref().filter(|_| fittings(&part.name, "bHangs")).map(|(_, place)| {
-                    let (low, high) = (Vec3::from(mesh.min), Vec3::from(mesh.max));
-                    let scale = place.to_scale_rotation_translation().0.z;
-                    (((low + high) / 2.0).with_z(high.z), ((high.z - low.z) * scale * 0.6).max(0.005))
-                });
-                let cloth = if part.class == "ChaosClothComponent" {
-                    store.cloth(&part.asset, body_mesh).unwrap_or_else(|error| {
-                        trail::lost(format!("{} hangs still: {error:#}", part.asset));
+        let made: Vec<Result<Piece>> = {
+            let _s = heaven_asset::trace::span("fresh", "fresh.pieces_par");
+            drawn
+                .par_iter()
+                .map(|part| {
+                    let made: raw::Skin = store.raw(&part.asset)?.header()?;
+                    // A jewel never bends, and stands on somebody as a whole.
+                    let blobs = if store.raw(&part.asset)?.kind() == "mesh" { store.blocks(&part.asset)? } else { store.mesh(&part.asset)? };
+                    let mesh: pack::Mesh = store.mesh(&part.asset)?.header()?;
+                    let bones = rest(&made.bones);
+                    let back = mesh.bones.iter().map(|bone| bones.get(bone).map_or(Affine3A::IDENTITY, |place| place.inverse())).collect();
+                    let hangs = (mesh.influences == 0).then(|| (part.socket.clone(), axes::whole(&part.place)));
+                    let drop = hangs.as_ref().filter(|_| fittings(&part.name, "bHangs")).map(|(_, place)| {
+                        let (low, high) = (Vec3::from(mesh.min), Vec3::from(mesh.max));
+                        let scale = place.to_scale_rotation_translation().0.z;
+                        (((low + high) / 2.0).with_z(high.z), ((high.z - low.z) * scale * 0.6).max(0.005))
+                    });
+                    let cloth = if part.class == "ChaosClothComponent" {
+                        store.cloth(&part.asset, body_mesh).unwrap_or_else(|error| {
+                            trail::lost(format!("{} hangs still: {error:#}", part.asset));
+                            None
+                        })
+                    } else {
                         None
+                    };
+                    let own: Vec<String> = parts(&blobs)?.iter().map(|part| paints.paint_of(&part.slot, &part.material)).collect();
+                    let load = match blobs.kind() {
+                        // The body has to wait for what lies on it.
+                        _ if part.name == "Body" => None,
+                        _ if there.contains(plain(&part.asset)) => None,
+                        "blocks" => Some(Goods::Blocks(blobs)),
+                        _ => {
+                            let apart = match &collar {
+                                Some(collar) if part.class == "ChaosClothComponent" => collar.apart(&blobs)?,
+                                _ => None,
+                            };
+                            Some(Goods::Shape(packer.shape(plain(&part.asset), apart.as_ref().unwrap_or(&blobs))?))
+                        }
+                    };
+                    Ok(Piece {
+                        names: paints.painted(&made, &part.materials, &part.overlay),
+                        part: (*part).clone(),
+                        key: plain(&part.asset).into(),
+                        load,
+                        about: mesh,
+                        own,
+                        back,
+                        hangs,
+                        drop,
+                        cloth,
                     })
-                } else {
-                    None
-                };
-                let own: Vec<String> = parts(&blobs)?.iter().map(|part| paints.paint_of(&part.slot, &part.material)).collect();
-                let load = match blobs.kind() {
-                    // The body has to wait for what lies on it.
-                    _ if part.name == "Body" => None,
-                    _ if there.contains(plain(&part.asset)) => None,
-                    "blocks" => Some(Goods::Blocks(blobs)),
-                    _ => {
-                        let apart = match &collar {
-                            Some(collar) if part.class == "ChaosClothComponent" => collar.apart(&blobs)?,
-                            _ => None,
-                        };
-                        Some(Goods::Shape(packer.shape(plain(&part.asset), apart.as_ref().unwrap_or(&blobs))?))
-                    }
-                };
-                Ok(Piece {
-                    names: paints.painted(&made, &part.materials, &part.overlay),
-                    part: (*part).clone(),
-                    key: plain(&part.asset).into(),
-                    load,
-                    about: mesh,
-                    own,
-                    back,
-                    hangs,
-                    drop,
-                    cloth,
                 })
-            })
-            .collect();
+                .collect()
+        };
         clock("her shapes are baked");
         let mut pieces = Vec::new();
         for piece in made {
@@ -224,15 +233,21 @@ impl Fresh {
             }
         }
         let has_face = pieces.iter().any(|it| it.part.name == "Face");
-        let styles = Self::styles(store, packer, there, about, has_face, &mut notes);
+        let styles = {
+            let _s = heaven_asset::trace::span("fresh", "fresh.styles");
+            Self::styles(store, packer, there, about, has_face, &mut notes)
+        };
         clock("her hair is done");
         let mut wanted: BTreeSet<String> = pieces.iter().flat_map(|it| it.own.iter().chain(&it.names)).cloned().collect();
         wanted.extend(styles.iter().flat_map(|it| &it.part.materials).map(|it| plain(it).to_owned()));
         let mut looks = Vec::new();
-        for name in wanted.into_iter().filter(|it| !it.is_empty()) {
-            match paints.find(&dressed.made, &name) {
-                Ok(found) => looks.push((name, found)),
-                Err(error) => notes.push(format!("{name}: {error:#}")),
+        {
+            let _s = heaven_asset::trace::span("fresh", "fresh.looks");
+            for name in wanted.into_iter().filter(|it| !it.is_empty()) {
+                match paints.find(&dressed.made, &name) {
+                    Ok(found) => looks.push((name, found)),
+                    Err(error) => notes.push(format!("{name}: {error:#}")),
+                }
             }
         }
         let watch = looks
@@ -241,7 +256,10 @@ impl Fresh {
             .chain(about.parts.iter().filter(|it| it.class == "GroomComponent").map(|it| it.asset.clone()))
             .filter(|it| it.starts_with('/') && !it.contains(OVER))
             .collect();
-        let tuck = Self::tuck(store, &pieces, &looks)?;
+        let tuck = {
+            let _s = heaven_asset::trace::span("fresh", "fresh.tuck");
+            Self::tuck(store, &pieces, &looks)?
+        };
         // The same body gives way in other places under other clothes, and stays another one as long as somebody stands there in it.
         if let Some(body) = pieces.iter_mut().find(|it| it.part.name == "Body") {
             if !tuck.is_empty() {
@@ -267,7 +285,11 @@ impl Fresh {
         }
         let mut textures = Vec::new();
         let load = |name: &str, most: u32| if there.contains(name) { Ok(None) } else { packer.texture(name, store.texture(name)?, most).map(Some) };
-        for (name, load) in wide.into_par_iter().map(|(name, most)| (name.to_owned(), load(name, most))).collect::<Vec<_>>() {
+        let packed_textures = {
+            let _s = heaven_asset::trace::span("fresh", "fresh.textures_par");
+            wide.into_par_iter().map(|(name, most)| (name.to_owned(), load(name, most))).collect::<Vec<_>>()
+        };
+        for (name, load) in packed_textures {
             match load {
                 Ok(load) => textures.push((name, load)),
                 Err(error) => notes.push(format!("{error:#}")),

@@ -12,6 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use glam::{EulerRot, Quat, Vec3};
+use heaven_asset::trace;
 use heaven_clip::Controls;
 use heaven_game::sound;
 use heaven_gpu::Gpu;
@@ -97,6 +98,10 @@ pub trait RenderBackend {
     fn request_draw(&mut self, req: DrawRequest);
     fn drain_events(&mut self) -> Vec<RenderEvent>;
     fn set_waker(&mut self, waker: Waker);
+    /// Last observed GPU device memory usage in bytes (for diagnostics/benchmarks).
+    fn vram_bytes(&self) -> u64 {
+        0
+    }
     fn shutdown(&mut self);
 }
 
@@ -122,6 +127,7 @@ struct SharedWorker {
     wake_worker: Condvar,
     events: Mutex<VecDeque<RenderEvent>>,
     waker: Mutex<Option<Waker>>,
+    vram_bytes: AtomicU64,
 }
 
 impl SharedWorker {
@@ -149,6 +155,7 @@ impl GpuBackend {
             wake_worker: Condvar::new(),
             events: Mutex::new(VecDeque::new()),
             waker: Mutex::new(None),
+            vram_bytes: AtomicU64::new(0),
         });
         let worker_shared = shared.clone();
         let handle = thread::Builder::new()
@@ -185,6 +192,10 @@ impl RenderBackend for GpuBackend {
         }
     }
 
+    fn vram_bytes(&self) -> u64 {
+        self.shared.vram_bytes.load(Ordering::Relaxed)
+    }
+
     fn shutdown(&mut self) {
         if let Ok(mut box_) = self.shared.mailbox.lock() {
             box_.quit = true;
@@ -211,7 +222,10 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
     let mut active_gen: u64 = 0;
     let mut frame_buf = Frame::default();
     // What each shape of a phone does to a face. Without the table only the controls of a MetaHuman count.
-    let controls = Controls::read(&host.root.join("BuildData/Motion/arkit.json")).unwrap_or_default();
+    let controls = {
+        let _s = trace::span("worker", "worker.controls_read");
+        Controls::read(&host.root.join("BuildData/Motion/arkit.json")).unwrap_or_default()
+    };
     let mut last: Option<Drawn> = None;
     let mut summary: Option<PlanSummary> = None;
     let surface_seq = AtomicU64::new(1);
@@ -240,6 +254,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
             last = None;
             summary = None;
             if let Some((program, args)) = prepare_scene.split_first() {
+                let _s_prep = trace::span_detail("worker", "worker.prepare_scene", || scene.clone());
                 shared.push_event(RenderEvent::Progress { generation, text: "De bewegingen en de tijdlijn voorbereiden…".into() });
                 let log_path = std::env::temp_dir().join(format!("heaven-regie-prepare-{}-{generation}.log", std::process::id()));
                 let stderr_cfg = match std::fs::File::create(&log_path) {
@@ -295,10 +310,20 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                 }
             }
             shared.push_event(RenderEvent::Progress { generation, text: "Scène en geluid laden. De eerste keer kan dit enkele minuten duren.".into() });
-            match open_scene_on_session(&host, &mut session, &mut atlas, &scene) {
+            let open_res = {
+                let _s_open = trace::span_detail("worker", "worker.open_scene", || scene.clone());
+                open_scene_on_session(&host, &mut session, &mut atlas, &scene)
+            };
+            if let Some(sess) = session.as_ref() {
+                let vram = sess.gpu.memory();
+                shared.vram_bytes.store(vram, Ordering::Relaxed);
+                trace::counter("vram_mib", vram >> 20);
+            }
+            match open_res {
                 Ok((plan, audio, audio_error)) => {
                     active_scene = Some(scene);
                     summary = Some(plan.clone());
+                    trace::instant("worker", "worker.event_ready", "");
                     shared.push_event(RenderEvent::Ready { generation, plan, audio, audio_error });
                 }
                 Err(why) => {
@@ -316,19 +341,30 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
             let Some(sess) = session.as_mut() else { continue };
             let Some(atlas_ref) = atlas.as_ref() else { continue };
             let shot_start = summary.as_ref().map_or(0, |it| it.shot_start(req.frame));
-            match draw_one(sess, atlas_ref, scene, &req, shot_start, &controls, &mut frame_buf, &mut last) {
+            let draw_res = {
+                let _s_draw = trace::span_detail("worker", "worker.draw_one", || format!("{scene}:f{}:still={}", req.frame, req.still));
+                draw_one(sess, atlas_ref, scene, &req, shot_start, &controls, &mut frame_buf, &mut last)
+            };
+            let vram = sess.gpu.memory();
+            shared.vram_bytes.store(vram, Ordering::Relaxed);
+            trace::counter("vram_mib", vram >> 20);
+            match draw_res {
                 Ok((shot, pixels, distance)) => {
                     let seq = surface_seq.fetch_add(1, Ordering::Relaxed);
-                    let _ = surface.push_bytes(
-                        ByteFrame {
-                            width: shot.size[0],
-                            height: shot.size[1],
-                            format: Format::Rgbx,
-                            color: ColorInfo::default(),
-                            planes: [pixels.to_vec(), Vec::new()],
-                        },
-                        seq,
-                    );
+                    {
+                        let _s_push = trace::span("worker", "draw.surface_push");
+                        let _ = surface.push_bytes(
+                            ByteFrame {
+                                width: shot.size[0],
+                                height: shot.size[1],
+                                format: Format::Rgbx,
+                                color: ColorInfo::default(),
+                                planes: [pixels.to_vec(), Vec::new()],
+                            },
+                            seq,
+                        );
+                    }
+                    trace::instant("worker", "worker.event_frame", "");
                     shared.push_event(RenderEvent::Frame { generation: req.generation, request: Box::new(req), shot, pixels, distance });
                 }
                 Err(why) => {
@@ -348,25 +384,47 @@ fn open_scene_on_session(
     if session.is_none() {
         let (size, settle) = Preview::Fast.settings();
         let shot = Shot { size, settle, asked: true, sized: true, times: false, out: None };
-        *session = Some(Session::new_with_sharpest(host, Gpu::new(None)?, &shot, 1024)?);
+        let gpu = {
+            let _s = trace::span("open", "open.gpu_new");
+            Gpu::new(None)?
+        };
+        let sess = {
+            let _s = trace::span("open", "open.session_new");
+            Session::new_with_sharpest(host, gpu, &shot, 1024)?
+        };
+        *session = Some(sess);
     }
     if atlas.is_none() {
+        let _s = trace::span("open", "open.atlas_open");
         *atlas = Some(Atlas::open(&host.root.join("BuildData"))?);
     }
     let sess = session.as_mut().context("missing render session")?;
-    let open = sess.stage(scene)?;
+    let open = {
+        let _s = trace::span_detail("open", "open.sess_stage", || scene.to_owned());
+        sess.stage(scene)?
+    };
     if open.renderer.readbacks.available() + open.renderer.readbacks.pending() < READBACK_SLOTS {
+        let _s = trace::span("open", "open.readbacks_alloc");
         open.renderer.readbacks = Readbacks::new(open.gpu, MAX_SIZE, READBACK_SLOTS)?;
     }
     let plan_path = host.root.join(format!("Saved/Scenes/{scene}/plan.json"));
-    let mut summary = PlanSummary::read_file(&plan_path)?;
+    let mut summary = {
+        let _s = trace::span("open", "open.plan_summary");
+        PlanSummary::read_file(&plan_path)?
+    };
     ensure!(summary.key == open.stage.plan.key(), "Het scèneplan is veranderd. Open de scène opnieuw.");
-    summary.cuts = detect_camera_cuts(&open.stage.plan);
+    summary.cuts = {
+        let _s = trace::span("open", "open.detect_camera_cuts");
+        detect_camera_cuts(&open.stage.plan)
+    };
     summary.people = open.stage.plan.cast().map(|it| it.name.clone()).collect();
     let duration = f64::from(open.stage.plan.frames()) / open.stage.plan.fps();
-    let (audio, audio_error) = match sound::film(&open.stage.plan, 0.0..duration) {
-        Ok(samples) => (Some(Arc::new(samples)), None),
-        Err(why) => (None, Some(format!("{why:#}"))),
+    let (audio, audio_error) = {
+        let _s = trace::span("open", "open.sound_film");
+        match sound::film(&open.stage.plan, 0.0..duration) {
+            Ok(samples) => (Some(Arc::new(samples)), None),
+            Err(why) => (None, Some(format!("{why:#}"))),
+        }
     };
     Ok((summary, audio, audio_error))
 }
@@ -455,13 +513,17 @@ fn draw_one(
     frame: &mut Frame,
     last: &mut Option<Drawn>,
 ) -> Result<(ShotInfo, Arc<[u8]>, Option<f32>)> {
-    let mut open = session.stage(scene)?;
+    let mut open = {
+        let _s = trace::span("draw", "draw.sess_stage");
+        session.stage(scene)?
+    };
     let (fps, frames) = (open.stage.plan.fps(), open.stage.plan.frames());
     ensure!(req.frame < frames, "frame {} outside {scene}", req.frame);
     let (size, settle) = req.quality.settings();
     let resized = size != open.renderer.size();
     let changed = resized || settle != open.renderer.settle;
     if resized {
+        let _s = trace::span("draw", "draw.resize");
         open.gpu.idle();
         open.renderer.resize(open.gpu, size)?;
     }
@@ -488,7 +550,10 @@ fn draw_one(
     };
     open.stage.performed = req.live.as_ref().map(|it| it.performed(controls));
     open.stage.enter_studio(open.gpu, open.renderer, req.studio.clone())?;
-    open.stage.frame(at, frame);
+    {
+        let _s = trace::span("draw", "draw.stage_frame");
+        open.stage.frame(at, frame);
+    }
     frame.words.clear();
     let own = req.studio.is_some();
     let original = stands.filter(|_| !own).unwrap_or(frame.camera);
@@ -503,6 +568,7 @@ fn draw_one(
     frame.cut |= cut;
     *last = Some(Drawn { at, camera: frame.camera, shot: shot_start, studio: own });
     if !own {
+        let _s = trace::span("draw", "draw.weather");
         open.weather(at, if cut { 0.0 } else { delta as f32 }, frame)?;
     }
 
@@ -512,14 +578,28 @@ fn draw_one(
         if draw_index + 1 == draws {
             frame.readbacks.push(None);
         }
-        open.renderer.draw(open.gpu, frame)?;
+        let timings = {
+            let _s = trace::span_detail("draw", "draw.gpu_draw", || format!("{draw_index}/{draws}:cut={}", frame.cut));
+            open.renderer.draw(open.gpu, frame)?.1
+        };
+        if trace::enabled() {
+            for t in &timings {
+                trace::record_gpu_pass(t.name, t.ms);
+            }
+        }
         frame.cut = false;
     }
     frame.readbacks.clear();
-    let readback = open.renderer.readbacks.take_wait(open.gpu)?.context("missing regie readback")?;
+    let readback = {
+        let _s = trace::span("draw", "draw.readback_wait");
+        open.renderer.readbacks.take_wait(open.gpu)?.context("missing regie readback")?
+    };
     let expected = (size[0] as usize) * (size[1] as usize) * 4;
     ensure!(readback.pixels().len() == expected, "readback size mismatch");
-    let pixels: Arc<[u8]> = Arc::from(readback.pixels());
+    let pixels: Arc<[u8]> = {
+        let _s = trace::span("draw", "draw.pixels_copy");
+        Arc::from(readback.pixels())
+    };
     open.renderer.readbacks.recycle(readback);
     // The sky counts as the furthest that a lens can be sharp.
     let distance = req.measure.map(|at| open.renderer.read_distance(open.gpu, at)).transpose()?.map(|it| it.unwrap_or(f32::INFINITY));

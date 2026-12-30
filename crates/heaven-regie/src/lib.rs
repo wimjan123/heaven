@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod audio;
+mod bench;
 pub mod engine;
 pub mod mocap;
 pub mod model;
@@ -63,22 +64,42 @@ impl FolderLock {
 
 /// Launch the native Rune Regie desktop workspace in-process against `host`.
 pub fn run(host: &Host, mut config: Config) -> Result<()> {
+    let process_start = std::time::Instant::now();
+    heaven_asset::trace::init();
+    let _span_run = heaven_asset::trace::span("regie", "regie.run");
     if config.scenes.is_empty() {
+        let _s = heaven_asset::trace::span("regie", "regie.discover_scenes");
         config.scenes = discover_scenes(&host.root);
     }
     if config.scenes.is_empty() {
         bail!("Geen scènes gevonden in {}", host.root.join("BuildData/Story").display());
     }
     let folder = host.root.join("Saved/Regie");
-    let _lock = FolderLock::acquire(&folder)?;
+    let _lock = {
+        let _s = heaven_asset::trace::span("regie", "regie.folder_lock");
+        FolderLock::acquire(&folder)?
+    };
 
     let surface = NativeSurface::new();
-    let backend = Box::new(GpuBackend::spawn(host.clone(), surface.clone(), config.prepare_scene.clone()));
-    let audio = AudioPlayer::open();
+    let backend = {
+        let _s = heaven_asset::trace::span("regie", "regie.spawn_backend");
+        Box::new(GpuBackend::spawn(host.clone(), surface.clone(), config.prepare_scene.clone()))
+    };
+    let audio = {
+        let _s = heaven_asset::trace::span("regie", "regie.audio_open");
+        AudioPlayer::open()
+    };
     let title = format!("Regie  /  {}", config.game);
     let rune_args = std::mem::take(&mut config.rune_args);
-    let mut state = RegieApp::new(host.root.clone(), folder, config, surface, backend, audio)?;
+    let mut state = {
+        let _s = heaven_asset::trace::span("regie", "regie.app_new");
+        RegieApp::new(host.root.clone(), folder, config, surface, backend, audio)?
+    };
+    if let Some(bench_path) = std::env::var_os("HEAVEN_REGIE_BENCH").filter(|it| !it.is_empty()) {
+        return bench::run_script(Path::new(&bench_path), state, process_start);
+    }
     if rune_args.iter().any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--video" | "--out" | "--strip")) {
+        let _s = heaven_asset::trace::span("regie", "regie.wait_initial_frame");
         state.wait_for_initial_frame(std::time::Duration::from_secs(180));
     }
 
@@ -111,6 +132,7 @@ pub fn run(host: &Host, mut config: Config) -> Result<()> {
             s.mocap.quit(s.frame);
             s.audio.clear();
             s.backend.shutdown();
+            heaven_asset::trace::flush();
         });
     if !rune_args.is_empty() {
         let mut argv = vec!["regie".to_string()];
@@ -118,6 +140,7 @@ pub fn run(host: &Host, mut config: Config) -> Result<()> {
         app = app.args(argv);
     }
     app.run();
+    heaven_asset::trace::flush();
     Ok(())
 }
 

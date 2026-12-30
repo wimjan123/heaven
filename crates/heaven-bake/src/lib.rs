@@ -218,6 +218,7 @@ impl Store {
     /// The stamp, and how it was written before the number was in it. Checkouts with older code still write those, and packs
     /// that two versions take turns to bake again would never be done.
     fn stamps(&self, name: &str) -> Result<[String; 2]> {
+        heaven_asset::trace::count(heaven_asset::trace::Metric::StoreStamp);
         if is_worn(name) {
             return Ok([plain(name).to_owned(), plain(name).to_owned()]);
         }
@@ -258,9 +259,12 @@ impl Store {
         if let Ok(blobs) = Blobs::open(&path) {
             let about: serde_json::Value = blobs.header()?;
             if about["stamp"] == stamp.as_str() || about["stamp"] == older.as_str() {
+                heaven_asset::trace::count(heaven_asset::trace::Metric::StoreHit);
                 return Ok(blobs);
             }
         }
+        heaven_asset::trace::count(heaven_asset::trace::Metric::StoreMiss);
+        let _bake_span = heaven_asset::trace::span_detail("bake", "store.bake_miss", || format!("{name}:{kind}"));
         let raw = self.raw(name)?;
         ensure!(raw.header::<serde_json::Value>()?["lean"] != true, "baking {name} requires a full export at {}", self.raw_path(name).display());
         bake(&raw, &stamp, &path).with_context(|| format!("baking {name}"))?;

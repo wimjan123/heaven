@@ -86,10 +86,22 @@ impl Session {
     }
 
     pub fn new_with_sharpest(host: &Host, mut gpu: Gpu, shot: &Shot, sharpest: u32) -> Result<Self> {
-        let mut renderer = Renderer::with_config(&mut gpu, host.render(shot.size, shot.settle)?)?;
+        let _span = heaven_asset::trace::span("session", "session.new");
+        let mut renderer = {
+            let _s = heaven_asset::trace::span("session", "session.renderer_new");
+            Renderer::with_config(&mut gpu, host.render(shot.size, shot.settle)?)?
+        };
         renderer.sharpest = sharpest;
+        let library = {
+            let _s = heaven_asset::trace::span("session", "session.library_new");
+            Library::new(&host.home, &host.root, &host.rules())?
+        };
+        let weather = {
+            let _s = heaven_asset::trace::span("session", "session.weathers_open");
+            host.weathers.map(|it| it(&host.root)).transpose()?
+        };
         Ok(Self {
-            library: Library::new(&host.home, &host.root, &host.rules())?,
+            library,
             renderer: Some(renderer),
             root: host.root.clone(),
             stages: BTreeMap::new(),
@@ -97,7 +109,7 @@ impl Session {
             drawn: String::new(),
             known: (0, 0),
             renewed: 0,
-            weather: host.weathers.map(|it| it(&host.root)).transpose()?,
+            weather,
             gpu,
         })
     }
@@ -151,6 +163,7 @@ impl Session {
         let renderer = self.renderer.as_mut().context("a closed engine")?;
         scene.clone_into(&mut self.drawn);
         if self.stages.get(scene).is_none_or(|it| it.0.is_due()) {
+            let _s = heaven_asset::trace::span_detail("session", "session.stage_open", || scene.to_owned());
             let seen = Seen::of(&file);
             let (made, watch) = Watch::over(|| Stage::open(&mut self.gpu, renderer, &mut self.library, &self.root, scene));
             match (made, self.stages.get_mut(scene)) {
@@ -160,7 +173,10 @@ impl Session {
             }
         }
         let stage = &mut self.stages.get_mut(scene).context("just opened")?.0.it;
-        stage.refresh(&mut self.gpu, renderer, &mut self.library)?;
+        {
+            let _s = heaven_asset::trace::span_detail("session", "session.stage_refresh", || scene.to_owned());
+            stage.refresh(&mut self.gpu, renderer, &mut self.library)?;
+        }
         Ok(Open { gpu: &mut self.gpu, renderer, stage, library: &mut self.library, weather: self.weather.as_mut() })
     }
 

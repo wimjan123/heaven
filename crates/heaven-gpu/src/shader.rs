@@ -250,10 +250,15 @@ impl Made for Compute {
     }
 
     fn make(&self, gpu: &Gpu, dirs: &[PathBuf]) -> Result<()> {
+        let _span_make = heaven_asset::trace::span_detail("shader", "shader.compute_make", || format!("{}:{}", self.file, self.entry));
         let start = Instant::now();
         let defines = self.defines();
-        let code = compile(dirs, &self.file, &self.entry, &defines)?;
+        let code = {
+            let _s = heaven_asset::trace::span_detail("shader", "shader.compile", || format!("{}:{}", self.file, self.entry));
+            compile(dirs, &self.file, &self.entry, &defines)?
+        };
         let compiled = start.elapsed();
+        let _s_drv = heaven_asset::trace::span_detail("shader", "shader.vk_pipeline", || format!("{}:{}", self.file, self.entry));
         let module = module(gpu, &code)?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(gpu.layout)];
@@ -300,15 +305,20 @@ impl Made for Raster {
     }
 
     fn make(&self, gpu: &Gpu, dirs: &[PathBuf]) -> Result<()> {
+        let _span_make = heaven_asset::trace::span_detail("shader", "shader.raster_make", || format!("{}:{}", self.file, self.first));
         let start = Instant::now();
         let defines = self.defines();
         // Compile both stages side by side, and both before creating modules so a mistake in one leaves nothing behind.
-        let (vertex, fragment) = std::thread::scope(|scope| {
-            let first = scope.spawn(|| compile(dirs, &self.file, self.first, &defines));
-            let second = compile(dirs, &self.file, "fragment", &defines);
-            (first.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a shader broke the engine"))), second)
-        });
+        let (vertex, fragment) = {
+            let _s = heaven_asset::trace::span_detail("shader", "shader.compile", || format!("{}:{}", self.file, self.first));
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| compile(dirs, &self.file, self.first, &defines));
+                let second = compile(dirs, &self.file, "fragment", &defines);
+                (first.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a shader broke the engine"))), second)
+            })
+        };
         let (vertex, fragment) = (vertex?, fragment?);
+        let _s_drv = heaven_asset::trace::span_detail("shader", "shader.vk_pipeline", || format!("{}:{}", self.file, self.first));
         let (vertex, fragment) = (module(gpu, &vertex)?, module(gpu, &fragment)?);
         let compiled = start.elapsed();
         let first = if self.first != "vertex" { vk::ShaderStageFlags::MESH_EXT } else { vk::ShaderStageFlags::VERTEX };
@@ -508,6 +518,7 @@ impl Shaders {
 
     /// Compile many at once, so that the first start does not wait for one after the other. Mistakes show up later.
     pub fn warm(&self, wanted: &[(&str, &str, &[(&str, &str)])]) {
+        let _span = heaven_asset::trace::span_detail("shader", "shader.warm", || format!("{} shaders", wanted.len()));
         std::thread::scope(|scope| {
             for (file, entry, defines) in wanted {
                 let defines: Vec<_> = defines.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
@@ -996,8 +1007,10 @@ fn compile(dirs: &[PathBuf], file: &str, entry: &str, defines: &[(String, String
     }
     let kept = kept(dirs, file, entry, defines)?;
     if let Ok(bytes) = std::fs::read(&kept) {
+        heaven_asset::trace::count(heaven_asset::trace::Metric::ShaderCacheHit);
         return words(&bytes);
     }
+    heaven_asset::trace::count(heaven_asset::trace::Metric::ShaderCacheMiss);
     std::fs::create_dir_all(kept.parent().expect("a folder"))?;
     let beside = kept.with_extension(format!("{}.{:?}", std::process::id(), std::thread::current().id()));
     #[cfg(slang_lib)]
