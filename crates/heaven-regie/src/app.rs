@@ -15,7 +15,8 @@ use crate::{
     audio::AudioPlayer,
     engine::{DrawRequest, RenderBackend, RenderEvent},
     model::{
-        Adjustment, Config, Note, PlanSummary, Preview, SceneInfo, ShotInfo, export_bundle, make_note, read_notes, save_annotated_png, save_notes, world_up,
+        Adjustment, Config, Note, PlanSummary, Preview, SceneInfo, ShotInfo, Stand, export_bundle, make_note, read_notes, save_annotated_png, save_notes,
+        world_up,
     },
 };
 
@@ -41,6 +42,13 @@ pub struct PendingNote {
     pub end: u32,
     pub camera: Adjustment,
     pub area: Option<[f32; 4]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Measuring {
+    pub frame: u32,
+    pub camera: Adjustment,
+    pub at: [f32; 2],
 }
 
 pub struct RegieApp {
@@ -86,7 +94,10 @@ pub struct RegieApp {
     pub queued_draw: Option<DrawRequest>,
 
     pub tab: SidebarTab,
-    pub camera: Adjustment,
+    /// What was changed about the camera, for each shot by its first frame. A shot that is not in here is as it was staged.
+    pub cameras: BTreeMap<u32, Adjustment>,
+    /// A point in the picture that the lens has to be sharp at, while the worker finds out how far away that is.
+    pub measuring: Option<Measuring>,
     pub show_original: bool,
     pub speed_exp: i32,
     pub held_keys: HashSet<char>,
@@ -111,6 +122,8 @@ pub struct MonitorDrag {
     pub camera_mode: bool,
     pub truck: bool,
     pub dragged: bool,
+    /// A click without a drag makes the lens sharp there.
+    pub focuses: bool,
     pub start_x: f32,
     pub start_y: f32,
     pub last_x: f32,
@@ -181,7 +194,8 @@ impl RegieApp {
             in_flight: false,
             queued_draw: None,
             tab: SidebarTab::Feedback,
-            camera: Adjustment::default(),
+            cameras: BTreeMap::new(),
+            measuring: None,
             show_original: false,
             speed_exp: 1,
             held_keys: HashSet::new(),
@@ -222,7 +236,35 @@ impl RegieApp {
     }
 
     pub fn active_camera(&self) -> Adjustment {
-        if self.show_original { Adjustment::default() } else { self.camera }
+        self.camera_at(self.frame)
+    }
+
+    /// The camera that a frame is shown with.
+    fn camera_at(&self, frame: u32) -> Adjustment {
+        if self.show_original { Adjustment::default() } else { self.proposal_at(frame) }
+    }
+
+    fn proposal_at(&self, frame: u32) -> Adjustment {
+        self.cameras.get(&self.shot_start(frame)).copied().unwrap_or_default()
+    }
+
+    /// What was changed about the camera of this shot, also while the original is shown.
+    pub fn camera(&self) -> Adjustment {
+        self.proposal_at(self.frame)
+    }
+
+    /// Another camera for this shot. The others keep theirs.
+    pub fn set_camera(&mut self, camera: Adjustment) {
+        let shot = self.shot_start(self.frame);
+        if camera.is_empty() {
+            self.cameras.remove(&shot);
+        } else {
+            self.cameras.insert(shot, camera);
+        }
+    }
+
+    fn shot_start(&self, frame: u32) -> u32 {
+        self.plan.as_ref().map_or(0, |plan| plan.shot_start(frame))
     }
 
     pub fn speed_mps(&self) -> f32 {
@@ -299,7 +341,8 @@ impl RegieApp {
         self.open_menu = None;
         self.tab = SidebarTab::Feedback;
         self.ranging_armed = false;
-        self.camera = Adjustment::default();
+        self.cameras.clear();
+        self.measuring = None;
         self.show_original = false;
         self.set_active_note(None);
         let name = self.scene_name().to_string();
@@ -436,7 +479,7 @@ impl RegieApp {
                 self.send_draw(0, true);
                 true
             }
-            RenderEvent::Frame { generation, request, shot, pixels } => {
+            RenderEvent::Frame { generation, request, shot, pixels, distance } => {
                 if generation != self.generation {
                     return false;
                 }
@@ -474,6 +517,9 @@ impl RegieApp {
                 self.view = Some(shot);
                 self.last_pixels = Some(pixels);
                 self.displayed_camera = request.camera;
+                if let Some(distance) = distance {
+                    self.focus_at(&request, distance);
+                }
 
                 if let Some(pending) = self.pending_note.as_ref()
                     && shot_frame == pending.start
@@ -523,7 +569,11 @@ impl RegieApp {
     }
 
     pub fn send_draw(&mut self, frame: u32, still: bool) {
-        let req = DrawRequest { generation: self.generation, frame, camera: self.active_camera(), still, quality: self.quality };
+        let camera = self.camera_at(frame);
+        // The point is only where it was in the picture that somebody clicked in.
+        self.measuring = self.measuring.filter(|it| it.frame == frame && it.camera == camera);
+        let measure = self.measuring.map(|it| it.at);
+        let req = DrawRequest { generation: self.generation, frame, camera, still, quality: self.quality, measure };
         if self.in_flight {
             self.queued_draw = Some(req);
         } else {
@@ -663,7 +713,7 @@ impl RegieApp {
             }
             return true;
         }
-        if (target > self.frame || self.active_camera() != self.displayed_camera) && !self.in_flight {
+        if (target > self.frame || self.camera_at(target) != self.displayed_camera) && !self.in_flight {
             self.send_draw(target, false);
             return true;
         }
@@ -712,22 +762,33 @@ impl RegieApp {
         }
     }
 
-    pub fn nudge_camera(&mut self, delta: Adjustment, tx: Option<&mut Tx>) -> bool {
-        let was_orig = self.show_original;
-        let before = self.camera;
-        self.camera.right += delta.right;
-        self.camera.forward += delta.forward;
-        self.camera.up += delta.up;
-        self.camera.pan += delta.pan;
-        self.camera.tilt += delta.tilt;
-        self.camera.roll += delta.roll;
-        if delta.fov != 0.0 {
-            let base = if self.camera.fov == 0.0 { self.view.as_ref().map_or(75.0, |v| v.original.fov) } else { self.camera.fov };
-            self.camera.fov = (base + delta.fov).clamp(10.0, 130.0);
+    /// Where this shot is now, as far as the picture on the screen tells.
+    fn stand(&self) -> Option<Stand> {
+        let shown = self.view.as_ref().filter(|it| self.shot_start(it.frame) == self.shot_start(self.frame))?;
+        self.displayed_camera.still.is_none().then_some(Stand { frame: shown.frame, pose: shown.original })
+    }
+
+    /// Change something about the camera of this shot, and say whether that made a difference.
+    fn step_camera(&mut self, step: Adjustment) -> bool {
+        let before = self.camera();
+        let mut to = before.moved(&step, self.view.as_ref());
+        // Taken out of somebody's eyes, it would swing around with every turn of her head.
+        let shot = self.shot_start(self.frame);
+        let eyes = self.plan.as_ref().is_some_and(|plan| plan.cuts.iter().any(|it| it.frame == shot && it.eyes));
+        if eyes && before.offset() == Vec3::ZERO && to.offset() != Vec3::ZERO && to.still.is_none() {
+            to.still = self.stand();
+            if to.still.is_none() {
+                // The first picture of this shot is still on its way.
+                return false;
+            }
         }
-        self.camera.clamp();
-        self.show_original = false;
-        let changed = was_orig || self.camera != before;
+        self.set_camera(to);
+        let was_original = std::mem::take(&mut self.show_original);
+        was_original || to != before
+    }
+
+    pub fn nudge_camera(&mut self, step: Adjustment, tx: Option<&mut Tx>) -> bool {
+        let changed = self.step_camera(step);
         if changed && !self.playing {
             self.schedule_refine(tx);
             self.send_draw(self.frame, false);
@@ -735,57 +796,76 @@ impl RegieApp {
         changed
     }
 
-    pub fn step_camera_field(&mut self, delta: Adjustment) {
+    /// Everything stops for a change that is made at once, and the picture is drawn well.
+    fn change_camera(&mut self, change: impl FnOnce(&mut Self)) {
         self.stop_flight();
         self.stop_settle();
-        self.show_original = false;
-        self.camera.right += delta.right;
-        self.camera.forward += delta.forward;
-        self.camera.up += delta.up;
-        self.camera.pan += delta.pan;
-        self.camera.tilt += delta.tilt;
-        self.camera.roll += delta.roll;
-        if delta.fov != 0.0 {
-            let base = if self.camera.fov == 0.0 { self.view.as_ref().map_or(75.0, |v| v.original.fov) } else { self.camera.fov };
-            self.camera.fov = (base + delta.fov).clamp(10.0, 130.0);
-        }
-        self.camera.clamp();
+        change(self);
         if self.plan.is_some() {
             self.pause(false);
             self.set_frame(self.frame, true);
         }
     }
 
-    pub fn reset_fov(&mut self) {
-        self.stop_flight();
-        self.stop_settle();
-        self.camera.fov = 0.0;
-        self.show_original = false;
-        if self.plan.is_some() {
-            self.pause(false);
-            self.set_frame(self.frame, true);
-        }
+    pub fn step_camera_field(&mut self, step: Adjustment) {
+        self.change_camera(|s| {
+            s.step_camera(step);
+        });
+    }
+
+    /// Field of view, focus and aperture are those of the shot again.
+    pub fn lens_follows_shot(&mut self) {
+        self.change_camera(|s| {
+            s.set_camera(Adjustment { fov: 0.0, focus: 0.0, fstop: 0.0, ..s.camera() });
+            s.show_original = false;
+        });
+    }
+
+    /// Let the camera stand where it is now, or move along with the shot again.
+    pub fn set_still(&mut self, still: bool) {
+        self.change_camera(|s| {
+            let camera = s.camera();
+            if still != camera.still.is_some() {
+                s.set_camera(Adjustment { still: if still { s.stand() } else { None }, ..camera });
+            }
+            s.show_original = false;
+        });
     }
 
     pub fn toggle_original(&mut self) {
-        self.stop_flight();
-        self.stop_settle();
-        self.show_original = !self.show_original;
-        if self.plan.is_some() {
-            self.pause(false);
-            self.set_frame(self.frame, true);
-        }
+        self.change_camera(|s| s.show_original = !s.show_original);
     }
 
     pub fn reset_camera(&mut self) {
-        self.stop_flight();
-        self.stop_settle();
-        self.camera = Adjustment::default();
-        self.show_original = false;
-        if self.plan.is_some() {
-            self.pause(false);
-            self.set_frame(self.frame, true);
+        self.change_camera(|s| {
+            s.set_camera(Adjustment::default());
+            s.show_original = false;
+        });
+    }
+
+    /// Make the lens sharp at a point in the picture, in shares of it from the top left.
+    pub fn focus_on(&mut self, at: [f32; 2]) {
+        if self.show_original && !self.camera().is_empty() {
+            self.status = "Zet Origineel uit om scherp te stellen".into();
+            return;
         }
+        self.change_camera(|s| {
+            s.show_original = false;
+            s.measuring = Some(Measuring { frame: s.frame, camera: s.camera(), at });
+        });
+    }
+
+    fn focus_at(&mut self, request: &DrawRequest, distance: f32) {
+        let asked = Measuring { frame: request.frame, camera: request.camera, at: request.measure.unwrap_or_default() };
+        if self.measuring.take_if(|it| *it == asked).is_none() || self.frame != asked.frame || self.active_camera() != asked.camera {
+            return;
+        }
+        let mut camera = Adjustment { focus: distance, ..asked.camera };
+        camera.clamp();
+        let camera = Adjustment { focus: camera.rounded().focus, ..camera };
+        self.set_camera(camera);
+        self.status = format!("Scherp op {:.2} m", camera.focus);
+        self.set_frame(self.frame, true);
     }
 
     fn step_flight(&mut self, dt: f32) -> bool {
@@ -804,7 +884,7 @@ impl RegieApp {
         } else {
             1.0
         };
-        let mut step = self.camera.local_motion(dir.x, dir.y, 0.0);
+        let mut step = self.camera().local_motion(dir.x, dir.y, 0.0);
         if dir.z != 0.0
             && let Some(view) = &self.view
         {
@@ -948,6 +1028,7 @@ impl RegieApp {
                     dragged: false,
                     start_x: drag.x,
                     start_y: drag.y,
+                    focuses: cam && btn == PointerButton::Primary && !truck,
                     last_x: drag.x,
                     last_y: drag.y,
                     previous_area: self.active_area,
@@ -960,20 +1041,25 @@ impl RegieApp {
                 state.last_x = drag.x;
                 state.last_y = drag.y;
                 let travel = (drag.x - state.start_x).abs() + (drag.y - state.start_y).abs();
-                if !state.camera_mode && !state.dragged && travel >= 4.0 {
+                if !state.dragged && travel >= 4.0 {
                     state.dragged = true;
-                    self.pause(false);
+                    if !state.camera_mode {
+                        self.pause(false);
+                    }
                 }
                 self.monitor_drag = Some(state);
+                if !state.dragged {
+                    return;
+                }
                 if state.camera_mode {
                     let scale = if tx.mods().ctrl || tx.mods().cmd { 0.2 } else { 1.0 };
                     if state.truck {
-                        let move_vec = self.camera.local_motion(dx * 0.01 * scale, 0.0, -dy * 0.01 * scale);
+                        let move_vec = self.camera().local_motion(dx * 0.01 * scale, 0.0, -dy * 0.01 * scale);
                         self.nudge_camera(Adjustment { right: move_vec.x, forward: move_vec.y, up: move_vec.z, ..Adjustment::default() }, Some(tx));
                     } else {
                         self.nudge_camera(Adjustment { pan: dx * 0.15 * scale, tilt: -dy * 0.15 * scale, ..Adjustment::default() }, Some(tx));
                     }
-                } else if state.dragged {
+                } else {
                     let x0 = state.start_x.min(drag.x).clamp(rx, rx + rw);
                     let y0 = state.start_y.min(drag.y).clamp(ry, ry + rh);
                     let x1 = state.start_x.max(drag.x).clamp(rx, rx + rw);
@@ -983,17 +1069,24 @@ impl RegieApp {
             }
             Phase::Up => {
                 let Some(state) = self.monitor_drag.take() else { return };
-                if !state.camera_mode {
-                    if !state.dragged {
-                        self.active_area = state.previous_area;
-                        self.toggle_play(tx);
-                    } else if let Some(area) = self.active_area
-                        && area[2].min(area[3]) > 0.005
-                    {
-                        self.add_note(self.frame, self.frame, Some(area), tx);
-                    } else {
-                        self.active_area = state.previous_area;
+                if state.camera_mode {
+                    if state.dragged {
+                        // The picture may have been due while the button was still down.
+                        if !self.playing {
+                            self.schedule_refine(Some(tx));
+                        }
+                    } else if state.focuses {
+                        self.focus_on([(state.start_x - rx) / rw, (state.start_y - ry) / rh]);
                     }
+                } else if !state.dragged {
+                    self.active_area = state.previous_area;
+                    self.toggle_play(tx);
+                } else if let Some(area) = self.active_area
+                    && area[2].min(area[3]) > 0.005
+                {
+                    self.add_note(self.frame, self.frame, Some(area), tx);
+                } else {
+                    self.active_area = state.previous_area;
                 }
             }
         }
@@ -1011,7 +1104,7 @@ impl RegieApp {
             self.nudge_camera(Adjustment { fov: -steps * 3.0, ..Adjustment::default() }, Some(tx));
         } else {
             let mult = if ev.mods.shift { 0.5 } else { 0.1 };
-            let move_vec = self.camera.local_motion(0.0, steps * mult, 0.0);
+            let move_vec = self.camera().local_motion(0.0, steps * mult, 0.0);
             self.nudge_camera(Adjustment { right: move_vec.x, forward: move_vec.y, up: move_vec.z, ..Adjustment::default() }, Some(tx));
         }
         true
@@ -1105,7 +1198,8 @@ impl RegieApp {
         self.stop_settle();
         self.pause(false);
         self.ranging_armed = false;
-        let cam = self.active_camera();
+        self.measuring = None;
+        let cam = self.camera_at(start);
         self.pending_note = Some(PendingNote { start, end, camera: cam, area });
         if let Some(view) = &self.view
             && view.frame == start
@@ -1151,10 +1245,11 @@ impl RegieApp {
         }
         self.pause(false);
         self.tab = SidebarTab::Feedback;
-        self.camera = note.camera;
         self.show_original = false;
         self.set_active_note(Some(note.id.clone()));
-        self.set_frame(note.start, true);
+        self.show_time(note.start);
+        self.set_camera(note.camera);
+        self.send_draw(self.frame, true);
         if let Some(plan) = &self.plan
             && note.plan != plan.key
         {
@@ -1219,12 +1314,10 @@ impl RegieApp {
         }
     }
 
-    /// Copy the feedback as files (instructions and pictures) for apps that take attachments, and as
+    /// Copy the feedback on the open scene as files (instructions and pictures) for apps that take attachments, and as
     /// text that says where those files are for everything else.
-    pub fn copy_feedback(&mut self, all_scenes: bool, tx: &mut Tx) {
-        let collected: Vec<Note> =
-            if all_scenes { self.scenes.iter().flat_map(|s| self.book.get(&s.name).into_iter().flatten().cloned()).collect() } else { self.entries().to_vec() };
-        let bundle = match export_bundle(&self.folder, &collected, &self.game, &self.film_command) {
+    pub fn copy_feedback(&mut self, tx: &mut Tx) {
+        let bundle = match export_bundle(&self.folder, self.entries(), &self.game, &self.film_command) {
             Ok(bundle) => bundle,
             Err(err) => {
                 self.status = format!("Kopiëren mislukt: {err:#}");
@@ -1247,10 +1340,6 @@ impl RegieApp {
                 Err(err) => format!("Kopiëren mislukt: {err}"),
             };
         });
-    }
-
-    pub fn has_any_notes(&self) -> bool {
-        self.book.values().any(|list| !list.is_empty())
     }
 }
 

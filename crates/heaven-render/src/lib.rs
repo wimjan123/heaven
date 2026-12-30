@@ -3058,6 +3058,33 @@ impl Renderer {
         read_half(gpu, &self.tracing.as_ref().filter(|_| self.view.is_some()).context("no traced picture")?.clean)
     }
 
+    /// Metres to what stands at a point of the last picture, in shares of it from the top left. None is the sky.
+    pub fn read_distance(&self, gpu: &mut Gpu, at: [f32; 2]) -> Result<Option<f32>> {
+        let far = &self.tracing.as_ref().filter(|_| self.view.is_some()).context("no traced picture")?.pictures.far;
+        let [width, height] = [far.width(), far.height()];
+        let size = u64::from(width) * u64::from(height) * 8;
+        let buffer = gpu.buffer("back", size, Reach::Read)?;
+        gpu.once(|cmd| {
+            cmd.after();
+            cmd.save(far, &buffer);
+            cmd.after();
+            Ok(())
+        })?;
+        // The middle one of a few, because a single pixel can fall between two strands of hair.
+        let near = |share: f32, size: u32| {
+            let middle = (share.clamp(0.0, 1.0) * size as f32) as u32;
+            middle.saturating_sub(2)..(middle + 3).min(size)
+        };
+        let bytes = buffer.read();
+        let mut all: Vec<f32> = near(at[1], height)
+            .flat_map(|y| near(at[0], width).map(move |x| (y as usize * width as usize + x as usize) * 8))
+            .map(|from| f32::from_le_bytes([bytes[from], bytes[from + 1], bytes[from + 2], bytes[from + 3]]))
+            .map(|far| if far > 0.0 { far } else { f32::INFINITY })
+            .collect();
+        all.sort_by(f32::total_cmp);
+        Ok(all.get(all.len() / 2).copied().filter(|far| *far < 1e4))
+    }
+
     /// How far each pixel of the last picture went since the one before, in pixels of the small picture, and how large that is. For tests.
     pub fn read_motion(&self, gpu: &mut Gpu) -> Result<(Vec<[f32; 2]>, [u32; 2])> {
         let pictures = &self.tracing.as_ref().filter(|_| self.view.is_some()).context("no traced picture")?.pictures;

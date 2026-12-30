@@ -130,7 +130,7 @@ mod tests {
     use super::*;
     use crate::{
         engine::{DrawRequest, RenderBackend, RenderEvent},
-        model::{BeatSummary, BridgeSummary, CameraPose, CutSummary},
+        model::{BeatSummary, BridgeSummary, CameraPose, CutSummary, LensPose},
     };
 
     struct MockBackend {
@@ -156,9 +156,9 @@ mod tests {
                     ],
                     bridges: vec![BridgeSummary { from: 1, to: 0, start: 118, end: 130 }],
                     cuts: vec![
-                        CutSummary { frame: 0, directed: true, fov: 75.0 },
-                        CutSummary { frame: 40, directed: true, fov: 50.0 },
-                        CutSummary { frame: 90, directed: false, fov: 75.0 },
+                        CutSummary { frame: 0, directed: true, fov: 75.0, eyes: false },
+                        CutSummary { frame: 40, directed: true, fov: 50.0, eyes: false },
+                        CutSummary { frame: 90, directed: false, fov: 75.0, eyes: true },
                     ],
                 },
                 events: VecDeque::new(),
@@ -185,13 +185,15 @@ mod tests {
                 ByteFrame { width: w, height: h, format: Format::Rgbx, color: ColorInfo::default(), planes: [pixels.clone(), Vec::new()] },
                 self.seq,
             );
-            let orig = CameraPose { eye: [1.0, 2.0, 3.0], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], fov: 75.0 };
-            let view = CameraPose { eye: [orig.eye[0] + req.camera.right, orig.eye[1] + req.camera.forward, orig.eye[2] + req.camera.up], ..orig.clone() };
+            let orig =
+                CameraPose { eye: [1.0, 2.0, 3.0], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], fov: 75.0, lens: Some(LensPose { fstop: 8.0, focus: 2.0 }) };
+            let view = CameraPose { eye: [orig.eye[0] + req.camera.right, orig.eye[1] + req.camera.forward, orig.eye[2] + req.camera.up], ..orig };
             self.events.push_back(RenderEvent::Frame {
                 generation: req.generation,
                 request: req.clone(),
                 shot: ShotInfo { frame: req.frame, size: [w, h], place: "Studio".into(), original: orig, view },
                 pixels: Arc::from(pixels),
+                distance: req.measure.map(|at| 4.0 + at[0]),
             });
         }
 
@@ -236,8 +238,8 @@ mod tests {
         rt.key(KeyEvent { key: Key::Text("w".into()), mods: Mods::default() });
         rt.frame(0.080);
         rt.frame(0.120);
-        assert!(rt.state.camera.right > 0.02, "W after +90 pan should move along original right");
-        assert!(rt.state.camera.forward.abs() < 0.02);
+        assert!(rt.state.camera().right > 0.02, "W after +90 pan should move along original right");
+        assert!(rt.state.camera().forward.abs() < 0.02);
 
         // Press M -> creates note with camera proposal and focuses note-editor.
         rt.state.stop_flight();
@@ -277,6 +279,143 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn open_app(name: &str) -> (std::path::PathBuf, Runtime<RegieApp>) {
+        let dir = std::env::temp_dir().join(format!("heaven-regie-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let surface = NativeSurface::new();
+        let backend = Box::new(MockBackend::new(surface.clone()));
+        let config = Config {
+            game: "Sample".into(),
+            film_command: "sample film".into(),
+            scenes: vec![SceneInfo { name: "Take".into(), lines: BTreeMap::new() }],
+            initial: Some("Take".into()),
+            prepare_scene: Vec::new(),
+            rune_args: Vec::new(),
+        };
+        let state = RegieApp::new(dir.clone(), dir.clone(), config, surface, backend, AudioPlayer::silent()).unwrap();
+        let mut rt = Runtime::new(state, view::view, (1280.0, 760.0), Env::new(true, 1.0));
+        rt.poll = Some(|s, now, tx| s.poll(now, tx));
+        rt.on_key = Some(|s, ev, tx| s.on_key_down(ev, tx));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.state.is_ready());
+        (dir, rt)
+    }
+
+    #[test]
+    fn a_camera_belongs_to_one_shot() {
+        let (dir, mut rt) = open_app("shots");
+        rt.state.seek(20, true);
+        rt.frame(0.032);
+        rt.state.step_camera_field(Adjustment { right: 0.25, ..Default::default() });
+        rt.frame(0.048);
+        let first = rt.state.camera();
+        assert_eq!(rt.state.displayed_camera, first);
+
+        // The next shot is as it was staged, gets a camera of its own, and leaves the first one alone.
+        rt.state.next_cut();
+        rt.frame(0.064);
+        assert_eq!((rt.state.frame, rt.state.camera(), rt.state.displayed_camera), (40, Adjustment::default(), Adjustment::default()));
+        rt.state.step_camera_field(Adjustment { up: 0.5, ..Default::default() });
+        rt.frame(0.080);
+        rt.state.seek(39, true);
+        rt.frame(0.096);
+        assert_eq!((rt.state.camera(), rt.state.displayed_camera), (first, first));
+        rt.state.reset_camera();
+        rt.frame(0.104);
+        rt.state.seek(89, true);
+        rt.frame(0.112);
+        assert_eq!(rt.state.displayed_camera.up, 0.5);
+
+        // Played across the cut, no picture of the next shot has the camera of this one.
+        rt.state.playing = true;
+        rt.state.play_origin_frame = 89;
+        rt.state.play_origin_clock = rt.state.clock_now;
+        rt.frame(1.5 / 30.0);
+        rt.frame(0.001);
+        assert_eq!((rt.state.frame, rt.state.displayed_camera), (90, Adjustment::default()));
+        rt.state.pause(false);
+
+        // A range from one shot to another is seen with the camera of the one it begins in.
+        let x = |rt: &Runtime<RegieApp>, frame: f32| rt.state.timeline_x(frame, 1252.0) + 14.0;
+        rt.state.ranging_armed = true;
+        let (from, to) = (x(&rt, 60.0), x(&rt, 100.0));
+        rt.pointer_down(from, 700.0);
+        rt.frame(0.2);
+        rt.pointer_move(to, 700.0);
+        rt.frame(0.216);
+        rt.pointer_up(to, 700.0);
+        rt.frame(0.232);
+        rt.frame(0.248);
+        let note = &rt.state.entries()[0];
+        assert!(note.start < 90 && note.end >= 90, "{} to {}", note.start, note.end);
+        assert_eq!(note.camera.up, 0.5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_camera_out_of_somebodys_eyes_stands_still_until_told_otherwise() {
+        let (dir, mut rt) = open_app("eyes");
+        rt.state.seek(95, true);
+        rt.frame(0.032);
+        // Only looking around stays in her head.
+        rt.state.step_camera_field(Adjustment { pan: 5.0, ..Default::default() });
+        assert_eq!(rt.state.camera().still, None);
+        rt.state.step_camera_field(Adjustment { forward: -4.0, ..Default::default() });
+        assert_eq!(rt.state.camera().still.map(|it| it.frame), Some(95));
+        rt.frame(0.016);
+        rt.state.set_still(false);
+        rt.state.step_camera_field(Adjustment { forward: -1.0, ..Default::default() });
+        assert_eq!((rt.state.camera().still, rt.state.camera().forward), (None, -5.0));
+
+        // A shot from outside moves along, as before.
+        rt.state.seek(45, true);
+        rt.frame(0.048);
+        rt.state.step_camera_field(Adjustment { forward: -4.0, ..Default::default() });
+        assert_eq!(rt.state.camera().still, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_click_in_the_picture_makes_the_lens_sharp_there() {
+        let (dir, mut rt) = open_app("focus");
+        rt.state.set_tab(app::SidebarTab::Camera);
+        rt.frame(0.032);
+        rt.pointer_down(300.0, 250.0);
+        rt.frame(0.048);
+        // A hand that shakes a little neither turns the camera nor loses the click.
+        rt.pointer_move(301.0, 251.0);
+        rt.pointer_up(301.0, 251.0);
+        for step in 4..8 {
+            rt.frame(0.016 * f64::from(step));
+        }
+        let camera = rt.state.camera();
+        assert!(camera.focus > 4.0 && camera.focus < 5.0, "{camera:?}");
+        assert_eq!(camera, Adjustment { focus: camera.focus, ..Default::default() });
+        assert_eq!(rt.state.displayed_camera, camera);
+        assert!(rt.state.measuring.is_none());
+
+        // The buttons go on from there, and the shot gets its own focus back.
+        rt.click("focus-plus");
+        rt.frame(0.144);
+        assert!(rt.state.camera().focus > camera.focus);
+        rt.click("fstop-minus");
+        rt.frame(0.160);
+        assert_eq!(rt.state.camera().fstop, 6.3);
+        rt.click("lens-auto");
+        rt.frame(0.176);
+        assert!(rt.state.camera().is_empty());
+
+        // What was asked before the camera moved on is not an answer any more.
+        rt.state.focus_on([0.5, 0.5]);
+        rt.state.nudge_camera(Adjustment { pan: 10.0, ..Default::default() }, None);
+        rt.frame(0.192);
+        rt.frame(0.208);
+        assert_eq!(rt.state.camera(), Adjustment { pan: 10.0, ..Default::default() });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn quality_switch_area_hatch_range_hatch_and_clipboard_work() {
         let dir = std::env::temp_dir().join(format!("heaven-regie-full-{}", std::process::id()));
@@ -310,7 +449,7 @@ mod tests {
         rt.frame(0.064);
         assert_eq!(rt.state.frame, 28);
         assert_eq!(rt.state.quality, Preview::Ultra);
-        assert!((rt.state.camera.right - 0.25).abs() < 1e-4);
+        assert!((rt.state.camera().right - 0.25).abs() < 1e-4);
 
         // Dragging an area box on the monitor creates a note with area + PNG on disk.
         rt.pointer_down(200.0, 180.0);
@@ -340,6 +479,17 @@ mod tests {
         let offered = String::from_utf8(clipboard.read_format("text/uri-list").expect("files other programs can read")).unwrap();
         assert_eq!(offered.lines().filter(|line| line.starts_with("file:///")).count(), 2);
         assert_eq!(rt.state.status, "Gekopieerd met 1 beeld");
+
+        // Notes on a scene that is not open stay where they are.
+        let elsewhere = Note { id: "elsewhere".into(), scene: "Other".into(), ..rt.state.entries()[0].clone() };
+        rt.state.scenes.push(SceneInfo { name: "Other".into(), lines: BTreeMap::new() });
+        rt.state.book.insert("Other".into(), vec![elsewhere]);
+        rt.click("copy-all");
+        rt.frame(0.1404);
+        rt.frame(0.1408);
+        let copied = clipboard.content().expect("a copy");
+        assert_eq!(copied.files().len(), 2);
+        assert!(copied.text().contains("## Take") && !copied.text().contains("## Other"));
 
         clipboard.fail_writes(Some("vol"));
         rt.click("copy-all");

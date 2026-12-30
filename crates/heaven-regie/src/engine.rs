@@ -15,8 +15,11 @@ use glam::{Quat, Vec3};
 use heaven_game::sound;
 use heaven_gpu::Gpu;
 use heaven_play::{Host, Session, Shot};
-use heaven_render::{Frame, Readbacks};
-use heaven_scene::Atlas;
+use heaven_render::{Camera, Frame, Readbacks};
+use heaven_scene::{
+    Atlas,
+    plan::{Moment, Plan, View},
+};
 use rune::Waker;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
 
@@ -24,6 +27,8 @@ use crate::model::{Adjustment, CameraPose, CutSummary, PlanSummary, Preview, Sho
 
 const MAX_SIZE: [u32; 2] = [1920, 1080];
 const READBACK_SLOTS: usize = 2;
+/// Somebody who comes no further than this many metres within a shot stays about where she is.
+const STAYS: f32 = 3.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawRequest {
@@ -32,13 +37,15 @@ pub struct DrawRequest {
     pub camera: Adjustment,
     pub still: bool,
     pub quality: Preview,
+    /// A point in the picture, in shares of it from the top left, that somebody wants to know the distance to.
+    pub measure: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Debug)]
 pub enum RenderEvent {
     Progress { generation: u64, text: String },
     Ready { generation: u64, plan: PlanSummary, audio: Option<Arc<Vec<[f32; 2]>>>, audio_error: Option<String> },
-    Frame { generation: u64, request: DrawRequest, shot: ShotInfo, pixels: Arc<[u8]> },
+    Frame { generation: u64, request: DrawRequest, shot: ShotInfo, pixels: Arc<[u8]>, distance: Option<f32> },
     Failed { generation: u64, message: String },
 }
 
@@ -56,6 +63,15 @@ struct Mailbox {
     open: Option<(u64, String)>,
     draw: Option<DrawRequest>,
     quit: bool,
+}
+
+/// The last picture that was drawn, to know whether the next one goes on from it.
+#[derive(Clone, Copy)]
+struct Drawn {
+    at: f64,
+    camera: Camera,
+    /// The first frame of its shot.
+    shot: u32,
 }
 
 struct SharedWorker {
@@ -151,8 +167,8 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
     let mut active_scene: Option<String> = None;
     let mut active_gen: u64 = 0;
     let mut frame_buf = Frame::default();
-    let mut previous_at: Option<f64> = None;
-    let mut last_camera = None;
+    let mut last: Option<Drawn> = None;
+    let mut summary: Option<PlanSummary> = None;
     let surface_seq = AtomicU64::new(1);
 
     loop {
@@ -176,8 +192,8 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
         if let Some((generation, scene)) = open_job {
             active_gen = generation;
             active_scene = None;
-            previous_at = None;
-            last_camera = None;
+            last = None;
+            summary = None;
             if let Some((program, args)) = prepare_scene.split_first() {
                 shared.push_event(RenderEvent::Progress { generation, text: "De bewegingen en de tijdlijn voorbereiden…".into() });
                 let log_path = std::env::temp_dir().join(format!("heaven-regie-prepare-{}-{generation}.log", std::process::id()));
@@ -237,6 +253,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
             match open_scene_on_session(&host, &mut session, &mut atlas, &scene) {
                 Ok((plan, audio, audio_error)) => {
                     active_scene = Some(scene);
+                    summary = Some(plan.clone());
                     shared.push_event(RenderEvent::Ready { generation, plan, audio, audio_error });
                 }
                 Err(why) => {
@@ -253,8 +270,9 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
             let Some(scene) = active_scene.as_deref() else { continue };
             let Some(sess) = session.as_mut() else { continue };
             let Some(atlas_ref) = atlas.as_ref() else { continue };
-            match draw_one(sess, atlas_ref, scene, &req, &mut frame_buf, &mut previous_at, &mut last_camera) {
-                Ok((shot, pixels)) => {
+            let shot_start = summary.as_ref().map_or(0, |it| it.shot_start(req.frame));
+            match draw_one(sess, atlas_ref, scene, &req, shot_start, &mut frame_buf, &mut last) {
+                Ok((shot, pixels, distance)) => {
                     let seq = surface_seq.fetch_add(1, Ordering::Relaxed);
                     let _ = surface.push_bytes(
                         ByteFrame {
@@ -266,7 +284,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                         },
                         seq,
                     );
-                    shared.push_event(RenderEvent::Frame { generation: req.generation, request: req, shot, pixels });
+                    shared.push_event(RenderEvent::Frame { generation: req.generation, request: req, shot, pixels, distance });
                 }
                 Err(why) => {
                     shared.push_event(RenderEvent::Failed { generation: req.generation, message: format!("{why:#}") });
@@ -309,7 +327,7 @@ fn open_scene_on_session(
 
 /// Compare consecutive camera views using velocity continuity so smooth high-speed
 /// motion (like downhill movement) is not misclassified as a sequence of cuts.
-fn is_view_cut(prev: &heaven_scene::plan::View, curr: &heaven_scene::plan::View, prev_delta: Option<glam::Vec3>) -> bool {
+fn is_view_cut(prev: &View, curr: &View, prev_delta: Option<glam::Vec3>) -> bool {
     let delta = curr.at - prev.at;
     let position_jump = match prev_delta {
         Some(before) => (delta - before).length() > 0.5,
@@ -318,33 +336,58 @@ fn is_view_cut(prev: &heaven_scene::plan::View, curr: &heaven_scene::plan::View,
     position_jump || curr.turn.angle_between(prev.turn) > 0.35 || (curr.fov - prev.fov).abs() > 8.0
 }
 
+/// Two shots of the same people can lie closer together than that. Then the camera takes one step that is far larger than those around it, while
+/// one that starts to move, or rides along, takes steps like its neighbours.
+fn is_near_cut(before: Option<Vec3>, step: Vec3, after: Option<Vec3>) -> bool {
+    let around = [before, after].into_iter().flatten().map(Vec3::length).fold(0.0, f32::max);
+    step.length() > 0.15 && step.length() > 3.0 * around
+}
+
+/// Whether the camera is in the eyes of the player, who then has no head in the picture.
+fn in_eyes(plan: &Plan, moment: &Moment) -> bool {
+    moment.view.is_some() && plan.cast().zip(&moment.people).any(|(who, person)| who.viewer && !person.head)
+}
+
 /// Scan the planned camera strip to find every camera cut and directed/first-person transition.
-fn detect_camera_cuts(plan: &heaven_scene::plan::Plan) -> Vec<CutSummary> {
+fn detect_camera_cuts(plan: &Plan) -> Vec<CutSummary> {
     let fps = plan.fps();
     let frames = plan.frames();
-    let mut cuts = Vec::new();
-    let mut prev_view: Option<heaven_scene::plan::View> = None;
-    let mut prev_delta: Option<glam::Vec3> = None;
+    let mut cuts: Vec<CutSummary> = Vec::new();
+    let mut from = Vec3::ZERO;
+    let mut prev_view: Option<View> = None;
+    let mut prev_delta: Option<Vec3> = None;
     let mut prev_directed: Option<bool> = None;
     let mut prev_place: Option<String> = None;
-    for frame in 0..frames {
+    let mut moment = Moment::default();
+    let views: Vec<(Option<View>, bool)> = (0..frames)
+        .map(|frame| {
+            plan.fill(f64::from(frame) / fps, &mut moment);
+            (moment.view, in_eyes(plan, &moment))
+        })
+        .collect();
+    let step = |to: usize| Some(views.get(to)?.0?.at - views.get(to.checked_sub(1)?)?.0?.at);
+    for (frame, &(view, eyes)) in (0..frames).zip(&views) {
         let at = f64::from(frame) / fps;
         let directed = plan.directs(at);
         let place = plan.place_at(at);
-        let view = plan.at(at).view;
+        let index = frame as usize;
         let is_cut = frame == 0
             || prev_directed != Some(directed)
             || prev_place.as_deref() != Some(place)
             || match (prev_view.as_ref(), view.as_ref()) {
-                (Some(prev), Some(curr)) => is_view_cut(prev, curr, prev_delta),
+                (Some(prev), Some(curr)) => is_view_cut(prev, curr, prev_delta) || step(index).is_some_and(|it| is_near_cut(prev_delta, it, step(index + 1))),
                 (None, Some(_)) | (Some(_), None) => true,
                 (None, None) => false,
             };
         if is_cut {
-            cuts.push(CutSummary { frame, directed, fov: view.as_ref().map_or(0.0, |v| v.fov) });
+            cuts.push(CutSummary { frame, directed, fov: view.as_ref().map_or(0.0, |v| v.fov), eyes });
+            from = view.map_or(Vec3::ZERO, |it| it.at);
             prev_delta = None;
         } else if let (Some(prev), Some(curr)) = (prev_view.as_ref(), view.as_ref()) {
             prev_delta = Some(curr.at - prev.at);
+        }
+        if let (Some(cut), Some(view)) = (cuts.last_mut(), view.as_ref()) {
+            cut.eyes &= view.at.distance(from) < STAYS;
         }
         prev_view = view;
         prev_directed = Some(directed);
@@ -360,10 +403,10 @@ fn draw_one(
     atlas: &Atlas,
     scene: &str,
     req: &DrawRequest,
+    shot_start: u32,
     frame: &mut Frame,
-    previous_at: &mut Option<f64>,
-    last_camera: &mut Option<heaven_render::Camera>,
-) -> Result<(ShotInfo, Arc<[u8]>)> {
+    last: &mut Option<Drawn>,
+) -> Result<(ShotInfo, Arc<[u8]>, Option<f32>)> {
     let mut open = session.stage(scene)?;
     let (fps, frames) = (open.stage.plan.fps(), open.stage.plan.frames());
     ensure!(req.frame < frames, "frame {} outside {scene}", req.frame);
@@ -376,12 +419,17 @@ fn draw_one(
     }
     open.renderer.settle = settle;
     let at = f64::from(req.frame) / fps;
-    let delta = previous_at.map_or(0.0, |before| at - before);
-    let first = previous_at.is_none();
-    *previous_at = Some(at);
+    let before = last.take();
+    let delta = before.map_or(0.0, |it| at - it.at);
     let plan = &open.stage.plan;
     open.stage.alone = !plan.directs(at);
-    open.stage.lens = if !open.stage.alone && req.camera.offset() != Vec3::ZERO {
+    // A camera that stands still counts from where the shot was in one frame, and not from where it goes.
+    let stands = req.camera.still.map(|it| it.pose.camera());
+    open.stage.lens = if open.stage.alone {
+        None
+    } else if let Some(from) = stands {
+        Some(req.camera.apply(from).eye)
+    } else if req.camera.offset() != Vec3::ZERO {
         plan.at(at).view.map(|view| {
             let turn = view.turn * Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
             let eye = view.at + turn * req.camera.offset();
@@ -392,12 +440,13 @@ fn draw_one(
     };
     open.stage.frame(at, frame);
     frame.words.clear();
-    let original = frame.camera;
+    let original = stands.unwrap_or(frame.camera);
     frame.camera = req.camera.apply(original);
-    let jumped = camera_jumped(*last_camera, frame.camera);
-    let cut = first || changed || !(0.0..=0.15).contains(&delta) || jumped;
+    let jumped = camera_jumped(before.map(|it| it.camera), frame.camera);
+    // Two shots can lie so near each other that only the plan knows of the cut between them.
+    let cut = changed || !(0.0..=0.15).contains(&delta) || jumped || before.is_none_or(|it| it.shot != shot_start);
     frame.cut |= cut;
-    *last_camera = Some(frame.camera);
+    *last = Some(Drawn { at, camera: frame.camera, shot: shot_start });
     open.weather(at, if cut { 0.0 } else { delta as f32 }, frame)?;
 
     let draws = if req.still { if frame.cut { 8 } else { 4 } } else { 1 };
@@ -415,6 +464,8 @@ fn draw_one(
     ensure!(readback.pixels().len() == expected, "readback size mismatch");
     let pixels: Arc<[u8]> = Arc::from(readback.pixels());
     open.renderer.readbacks.recycle(readback);
+    // The sky counts as the furthest that a lens can be sharp.
+    let distance = req.measure.map(|at| open.renderer.read_distance(open.gpu, at)).transpose()?.map(|it| it.unwrap_or(f32::INFINITY));
 
     let shot = ShotInfo {
         frame: req.frame,
@@ -423,13 +474,12 @@ fn draw_one(
         original: CameraPose::from_camera(original),
         view: CameraPose::from_camera(frame.camera),
     };
-    Ok((shot, pixels))
+    Ok((shot, pixels, distance))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use heaven_scene::plan::View;
 
     fn sample_view(at: Vec3, yaw_deg: f32, fov: f32) -> View {
         View { at, turn: Quat::from_rotation_z(yaw_deg.to_radians()), fov, fstop: 2.8, focus: 5.0, blur: 0.0, light: 0.0, lids: 0.0, smear: 0.0 }
@@ -452,5 +502,17 @@ mod tests {
 
         let cut_fov = sample_view(Vec3::new(0.0, 2.42, 1.7), 1.0, 50.0);
         assert!(is_view_cut(&v2, &cut_fov, Some(v2.at - v1.at)));
+    }
+
+    #[test]
+    fn a_small_step_is_a_cut_only_when_nothing_around_it_moves() {
+        let step = |metres: f32| Vec3::X * metres;
+        assert!(is_near_cut(Some(step(0.0)), step(0.29), Some(step(0.001))));
+        // Right after another cut nobody knows how fast it went before.
+        assert!(is_near_cut(None, step(0.29), Some(step(0.0))));
+        // A camera that starts to move, one that rides along, and a hand that shakes.
+        assert!(!is_near_cut(Some(step(0.06)), step(0.36), Some(step(0.8))));
+        assert!(!is_near_cut(Some(step(0.8)), step(0.82), Some(step(0.8))));
+        assert!(!is_near_cut(Some(step(0.0)), step(0.02), Some(step(0.0))));
     }
 }
