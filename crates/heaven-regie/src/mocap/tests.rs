@@ -186,6 +186,14 @@ fn a_recording_of_everything_at_once() {
     let run = told(&url, "state?version=0&me=a")["run"].as_str().unwrap().to_owned();
     let begins = told(&url, "clock")["now"].as_f64().unwrap();
     assert_eq!(ask(&url, &format!("take/{run}/0?kind=webm"), Some(b"first ")).0, 200);
+    // Zero waits for a camera that does not film yet, and no longer.
+    until(&mut mocap, "the count", |it, _| it.counts() == Some(1));
+    let held = Instant::now();
+    until(&mut mocap, "a while", |it, news| {
+        assert!(it.is_busy() && !news.contains(&News::Begins));
+        held.elapsed() > Duration::from_millis(1500)
+    });
+    assert_eq!(ask(&url, &format!("take/{run}/rolls"), Some(b"")).0, 200);
     until(&mut mocap, "zero", |_, news| news.contains(&News::Begins));
     // The same part again changes nothing, and a hole in it is refused.
     assert_eq!(ask(&url, &format!("take/{run}/0?kind=webm"), Some(b"first ")).0, 200);
@@ -208,10 +216,10 @@ fn a_recording_of_everything_at_once() {
     assert!((1.0..2.0).contains(&take.seconds));
     let camera = take.camera.as_ref().unwrap();
     assert_eq!(std::fs::read(take.path(&camera.file)).unwrap(), b"first second");
-    assert!((-2.0..-0.5).contains(&camera.begins), "it films before zero: {}", camera.begins);
+    assert!((-4.0..-0.5).contains(&camera.begins), "it films before zero: {}", camera.begins);
     let own = take.phone.as_ref().unwrap();
     assert_eq!((own.name.as_str(), &own.files[..]), ("Hall_1", &["Hall_1.mov".to_owned()][..]));
-    assert!((-2.0..-0.5).contains(&own.begins));
+    assert!((-4.0..-0.5).contains(&own.begins));
     assert_eq!(std::fs::read(take.path("iphone/Hall_1.mov")).unwrap(), FILM);
     assert_eq!(take.pose.as_ref().unwrap().frames, 1);
 

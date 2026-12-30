@@ -42,7 +42,7 @@ fn main() {
         {
             println!("camera: {url}  {:?}", mocap.web().map(|it| it.address()));
         }
-        let ready = if camera_only { mocap.web().is_some_and(|it| it.pose().is_some()) } else { mocap.face().is_some() };
+        let ready = if camera_only { mocap.web().is_some_and(|it| it.size().is_some()) } else { mocap.face().is_some() };
         if ready && !std::mem::replace(&mut asked, true) {
             println!("phone: {:?}, {} faces a second, camera {:?}", mocap.status(), mocap.rate(), mocap.web().and_then(|it| it.size()));
             mocap.record(Piece { game: "Test".into(), scene: "Test".into(), fps: 30, ..Piece::default() });

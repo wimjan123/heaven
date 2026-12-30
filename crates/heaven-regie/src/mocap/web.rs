@@ -37,6 +37,8 @@ const PICTURE: usize = 2 << 20;
 const WAITS: Duration = Duration::from_secs(15);
 /// A camera that sent nothing for so long is gone.
 const GONE: f64 = 3.0;
+/// Where the body was so many seconds ago still counts as now. A slow laptop needs most of that to find it.
+const SLOW: f64 = 1.5;
 /// The page runs nothing and talks to nobody but us.
 const RULES: &str = "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -105,6 +107,8 @@ struct Upload {
     next: u64,
     /// The page was told to film this.
     given: bool,
+    /// It films.
+    rolls: bool,
     /// When something of it came in, on our clock.
     last: f64,
 }
@@ -235,7 +239,7 @@ impl Web {
     /// Where the body is now.
     pub fn pose(&self) -> Option<Seen> {
         let now = self.state.shared.now();
-        self.state.with(|it| it.pose.clone().filter(|it| now - it.at < 0.5))
+        self.state.with(|it| it.pose.clone().filter(|it| now - it.at < SLOW))
     }
 
     /// Lets the page film into this folder until [`Web::stop`].
@@ -244,6 +248,11 @@ impl Web {
             it.uploads.push(Upload { run: run.into(), folder: folder.into(), ..Upload::default() });
             (it.run, it.kept) = (Some(run.into()), Some(Vec::new()));
         });
+    }
+
+    /// Whether the camera still has to begin with this film.
+    pub fn starts(&self, run: &str) -> bool {
+        self.state.with(|it| it.uploads.iter().any(|it| it.run == run && !it.rolls))
     }
 
     /// When something of this film came in last.
@@ -510,6 +519,11 @@ fn answer(desk: &Desk, asked: &Request) -> Result<Answer> {
                     desk.shared.note(Event::Filmed { run: (*run).into(), made: Err(why) });
                 }
             });
+            desk.shared.wake();
+            Answer::json(&json!({}))
+        }
+        (true, ["take", run, "rolls"]) => {
+            desk.with(|it| it.uploads.iter_mut().filter(|it| it.run == *run).for_each(|it| (it.given, it.rolls) = (true, true)));
             desk.shared.wake();
             Answer::json(&json!({}))
         }

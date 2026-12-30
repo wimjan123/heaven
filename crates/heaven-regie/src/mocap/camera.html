@@ -82,27 +82,57 @@ function shows() {
 
 // ---- the body ----
 const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [15, 19], [16, 20], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28], [27, 31], [28, 32], [27, 29], [28, 30], [0, 11], [0, 12]];
-let finds, found = [], tells = false, fails;
-async function finder() {
-  if (finds || fails) return;
-  fails = true;
+// It works in the background, because loading it and every look take a while, and a film may not wait for that.
+const WORKER = `let finds;
+onmessage = async ({ data }) => {
+  if (data.from) {
+    try {
+      const { PoseLandmarker } = await import(data.from + 'vision_bundle.mjs');
+      const files = { wasmLoaderPath: data.from + 'vision_wasm_internal.js', wasmBinaryPath: data.from + 'vision_wasm_internal.wasm' };
+      const open = delegate => PoseLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: data.from + 'pose_landmarker_full.task', delegate }, runningMode: 'VIDEO', numPoses: 1 });
+      finds = await open('GPU').catch(() => open('CPU'));
+      postMessage({ ready: true });
+    } catch (wrong) { postMessage({ wrong: String(wrong) }); }
+    return;
+  }
+  let seen = {};
   try {
-    const { PoseLandmarker } = await import(base + 'finder/vision_bundle.mjs');
-    const files = { wasmLoaderPath: base + 'finder/vision_wasm_internal.js', wasmBinaryPath: base + 'finder/vision_wasm_internal.wasm' };
-    const open = delegate => PoseLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: base + 'finder/pose_landmarker_full.task', delegate }, runningMode: 'VIDEO', numPoses: 1 });
-    finds = await open('GPU').catch(() => open('CPU'));
-  } catch (wrong) { console.error(wrong); $('more').textContent = 'Het live skelet werkt niet in deze browser. Opnemen gaat gewoon.'; }
+    const { landmarks: [image], worldLandmarks: [world] } = finds.detectForVideo(data.picture, data.at);
+    if (image) seen = { image: image.map(it => [it.x, it.y, it.visibility ?? 1]), world: world.map(it => [it.x, it.y, it.z]) };
+  } catch (wrong) { seen = { wrong: String(wrong) }; }
+  data.picture.close();
+  postMessage({ at: data.at, ...seen });
+};`;
+let finds, found = [], tells = false, looks = true;
+function finder() {
+  if (finds) return;
+  finds = new Worker(URL.createObjectURL(new Blob([WORKER], { type: 'text/javascript' })));
+  const fails = wrong => { console.error(wrong); looks = true; $('more').textContent = 'Het live skelet werkt niet in deze browser. Opnemen gaat gewoon.'; };
+  finds.onerror = it => fails(it.message);
+  finds.onmessage = ({ data }) => {
+    if (data.wrong) return fails(data.wrong);
+    looks = false;
+    if (data.at) draws(data);
+  };
+  finds.postMessage({ from: location.origin + base + 'finder/' });
 }
-const points = (rows, last) => rows.map(it => [it.x, it.y, last(it)].map(it => Math.round(it * 1e4) / 1e4));
-function body(at) {
+const round = rows => rows.map(it => it.map(it => Math.round(it * 1e4) / 1e4));
+async function body(at) {
+  if (looks || !video.videoWidth) return;
+  looks = true;
+  try {
+    const share = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
+    const picture = await createImageBitmap(video, { resizeWidth: Math.round(video.videoWidth * share), resizeHeight: Math.round(video.videoHeight * share) });
+    finds.postMessage({ at, picture }, [picture]);
+  } catch (wrong) { console.error(wrong); looks = false; }
+}
+function draws({ at, image, world }) {
   const lines = $('lines'), draw = lines.getContext('2d');
   if (lines.width !== video.videoWidth) { lines.width = video.videoWidth; lines.height = video.videoHeight; } else draw.clearRect(0, 0, lines.width, lines.height);
-  if (!finds) return;
-  const { landmarks: [image], worldLandmarks: [world] } = finds.detectForVideo(video, at);
-  if (!image) return;
-  found.push({ at: clock(at), image: points(image, it => it.visibility ?? 1), world: points(world, it => it.z) });
+  if (!image || !active) return;
+  found.push({ at: clock(at), image: round(image), world: round(world) });
   draw.lineWidth = lines.width / 200; draw.strokeStyle = '#80e3ce'; draw.lineCap = 'round'; draw.beginPath();
-  for (const [a, b] of BONES) if (Math.min(image[a].visibility, image[b].visibility) > .5) { draw.moveTo(image[a].x * lines.width, image[a].y * lines.height); draw.lineTo(image[b].x * lines.width, image[b].y * lines.height); }
+  for (const [a, b] of BONES) if (Math.min(image[a][2], image[b][2]) > .5) { draw.moveTo(image[a][0] * lines.width, image[a][1] * lines.height); draw.lineTo(image[b][0] * lines.width, image[b][1] * lines.height); }
   draw.stroke();
 }
 async function told() {
@@ -115,7 +145,7 @@ let frame = 0;
 function each() {
   if (!active) return;
   const at = performance.now();
-  if (at > frame) { frame = at; try { body(at); } catch (wrong) { console.error(wrong); finds = undefined; } }
+  if (at > frame) { frame = at; body(at); }
   shows(); told();
   video.requestVideoFrameCallback ? video.requestVideoFrameCallback(each) : requestAnimationFrame(each);
 }
@@ -128,7 +158,7 @@ function begin(run) {
   const recorder = new MediaRecorder(stream, { mimeType: kind, videoBitsPerSecond: 12e6, audioBitsPerSecond: 192e3 });
   const ending = (recorder.mimeType || kind).includes('mp4') ? 'mp4' : 'webm', own = stream.getVideoTracks()[0].getSettings();
   let part = 0, line = Promise.resolve(), wrong, begins = clock();
-  recorder.onstart = () => begins = clock();
+  recorder.onstart = () => { begins = clock(); insist(`take/${run}/rolls`, '').catch(() => {}); };
   recorder.ondataavailable = it => { if (it.data.size) { const now = part++; line = line.then(() => wrong || insist(`take/${run}/${now}?kind=${ending}`, it.data)).catch(it => wrong = it); } };
   recorder.onerror = it => wrong = it.error;
   const over = new Promise(done => recorder.onstop = done);

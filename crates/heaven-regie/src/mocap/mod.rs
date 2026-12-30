@@ -28,6 +28,8 @@ use web::Web;
 pub const COUNT: f64 = 3.0;
 /// Seconds before zero at which everything starts to record. The phone takes the longest.
 const EARLY: f64 = 1.5;
+/// Seconds that zero waits at most for a camera that does not film yet.
+const HOLDS: f64 = 5.0;
 /// Seconds to wait for the end of a film and for the phone after somebody stopped.
 const LATE: f64 = 30.0;
 /// A face that is older than this is not live any more.
@@ -564,8 +566,9 @@ impl Mocap {
                 }
             }
         }
-        if let Phase::Counts { zero, rolls: Some(_), .. } = &self.phase
+        if let Phase::Counts { zero, rolls: Some(take), .. } = &self.phase
             && now >= *zero
+            && (now >= zero + HOLDS || !self.web.as_ref().is_some_and(|it| it.starts(&take.id)))
             && let Phase::Counts { rolls: Some(take), .. } = std::mem::take(&mut self.phase)
         {
             // From here on the scene plays, and that begins right now.
@@ -628,7 +631,13 @@ impl Mocap {
                 };
                 closing.film = false;
                 match made {
-                    Ok(camera) => closing.take.camera = Some(CameraFile { begins: ((camera.begins - zero) * 1000.0).round() / 1000.0, ..camera }),
+                    Ok(camera) => {
+                        let begins = ((camera.begins - zero) * 1000.0).round() / 1000.0;
+                        if begins > 0.1 {
+                            closing.take.problems.push(format!("De camera begon pas {begins:.1} seconden na het begin"));
+                        }
+                        closing.take.camera = Some(CameraFile { begins, ..camera });
+                    }
                     Err(why) => closing.take.problems.push(format!("Camera: {why}")),
                 }
             }
