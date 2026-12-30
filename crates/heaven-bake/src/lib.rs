@@ -215,7 +215,14 @@ impl Store {
 
     /// The triangles that somebody bumps into and walks on, as `points` and `indices` of a mesh. A packed game has them baked.
     pub fn solid(&self, name: &str) -> Result<Blobs> {
-        if self.sealed.is_some() { Blobs::open(&self.solid_path(name)?) } else { self.raw(name) }
+        if self.sealed.is_some() {
+            return Blobs::open(&self.solid_path(name)?);
+        }
+        // Whoever packs the game takes along what is asked for, such as a thing that belongs to no place.
+        if trail::is_on() {
+            self.bake_solid(name)?;
+        }
+        self.raw(name)
     }
 
     fn solid_path(&self, name: &str) -> Result<PathBuf> {
