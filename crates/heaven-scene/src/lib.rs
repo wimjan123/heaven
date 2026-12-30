@@ -174,7 +174,7 @@ pub(crate) mod tests {
         let solid_calls = Arc::new(AtomicUsize::new(0));
         let _ = Prints::open_shared_cached(&gives, &plan, &ground, None, Some(sig), || {
             print_calls.fetch_add(1, Ordering::Relaxed);
-            Vec::new()
+            (Vec::new(), true)
         })
         .unwrap();
         let _ = Cushions::open_cached(
@@ -182,10 +182,10 @@ pub(crate) mod tests {
             &plan,
             || {
                 cushion_calls.fetch_add(1, Ordering::Relaxed);
-                Vec::new()
+                (Vec::new(), true)
             },
             |_| Ok(seat_tris.clone()),
-            sig,
+            Some(sig),
             |_| Some(seat_origin.clone()),
         )
         .unwrap();
@@ -209,7 +209,7 @@ pub(crate) mod tests {
         // 2. Warm run with trail off hits all three disk caches (zero callback invocations).
         let _ = Prints::open_shared_cached(&gives, &plan, &ground, None, Some(sig), || {
             print_calls.fetch_add(1, Ordering::Relaxed);
-            Vec::new()
+            (Vec::new(), true)
         })
         .unwrap();
         let _ = Cushions::open_cached(
@@ -217,10 +217,10 @@ pub(crate) mod tests {
             &plan,
             || {
                 cushion_calls.fetch_add(1, Ordering::Relaxed);
-                Vec::new()
+                (Vec::new(), true)
             },
             |_| Ok(seat_tris.clone()),
-            sig,
+            Some(sig),
             |_| Some(seat_origin.clone()),
         )
         .unwrap();
@@ -252,7 +252,7 @@ pub(crate) mod tests {
         let _ = Prints::open_shared_cached(&gives, &plan, &ground, None, Some(sig), || {
             print_calls.fetch_add(1, Ordering::Relaxed);
             trail::note(&print_rig_dep);
-            Vec::new()
+            (Vec::new(), true)
         })
         .unwrap();
         let _ = Cushions::open_cached(
@@ -261,13 +261,13 @@ pub(crate) mod tests {
             || {
                 cushion_calls.fetch_add(1, Ordering::Relaxed);
                 trail::note(&cushion_rig_dep);
-                Vec::new()
+                (Vec::new(), true)
             },
             |_| {
                 trail::note(&cushion_mesh_dep);
                 Ok(seat_tris.clone())
             },
-            sig,
+            Some(sig),
             |_| Some(seat_origin.clone()),
         )
         .unwrap();
@@ -343,7 +343,7 @@ pub(crate) mod tests {
         let _ = Prints::open_shared_cached(&gives, &plan, &g_override, None, Some(sig), || {
             // Simulate lazy solid fetch observing an override mid-Prints::build.
             assert!(g_override.solids.ray(vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0), &|_| false).is_some());
-            Vec::new()
+            (Vec::new(), true)
         })
         .unwrap();
         assert!(!g_override.solids.cache_stable());
@@ -359,10 +359,23 @@ pub(crate) mod tests {
         let g_fail = Ground { name: "Lane".into(), solids: s_fail, controls: Vec::new(), loose: Vec::new(), arranged: Vec::new(), start: None };
         let _ = Prints::open_shared_cached(&gives, &plan, &g_fail, None, Some(sig), || {
             let _ = g_fail.solids.ray(vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0), &|_| false);
-            Vec::new()
+            (Vec::new(), true)
         })
         .unwrap();
         assert!(!g_fail.solids.cache_stable());
+        assert!(!folder.join("cache/prints").exists() || std::fs::read_dir(folder.join("cache/prints")).unwrap().next().is_none());
+
+        // 1c. Also when body rig construction fails or rig origins change (`cacheable == false`) -> must NOT persist prints cache.
+        let sr3 = (folder.join("shared/road3.heav"), "v1".to_owned());
+        let sr3_cb = sr3.clone();
+        let mut s_ok = Solids::common(
+            Arc::new(|_| Some(vec![[vec3(-2.0, -2.0, 0.0), vec3(2.0, -2.0, 0.0), vec3(0.0, 2.0, 0.0)]])),
+            Arc::new(move |_| Some(sr3_cb.clone())),
+        );
+        s_ok.stand("/Game/Lane/Meshes/Road", Affine3A::IDENTITY, (Vec3::splat(-2.0), Vec3::splat(2.0)), false);
+        s_ok.ready();
+        let g_ok = Ground { name: "Lane".into(), solids: s_ok, controls: Vec::new(), loose: Vec::new(), arranged: Vec::new(), start: None };
+        let _ = Prints::open_shared_cached(&gives, &plan, &g_ok, None, Some(sig), || (Vec::new(), false)).unwrap();
         assert!(!folder.join("cache/prints").exists() || std::fs::read_dir(folder.join("cache/prints")).unwrap().next().is_none());
 
         // 2. Cushions: mesh origin switches to a local override during triangle fetch -> must NOT persist under shared key.
@@ -374,28 +387,32 @@ pub(crate) mod tests {
         let _ = Cushions::open_cached(
             &folder,
             &plan,
-            Vec::new,
+            || (Vec::new(), true),
             |_| {
                 *cur_seat.lock().unwrap() = local_seat.clone();
                 Ok(seat_tris.clone())
             },
-            sig,
+            Some(sig),
             |_| Some(cur_seat.lock().unwrap().clone()),
         )
         .unwrap();
         assert!(!folder.join("cache/cushions").exists() || std::fs::read_dir(folder.join("cache/cushions")).unwrap().next().is_none());
 
-        // Subsequent run once shared origin is restored must NOT hit a poisoned cache; it computes and persists cleanly.
+        // 2b. Cushions: body rig construction fails or rig origins change (`cacheable == false`) -> must NOT persist.
+        let _ = Cushions::open_cached(&folder, &plan, || (Vec::new(), false), |_| Ok(seat_tris.clone()), Some(sig), |_| Some(shared_seat.clone())).unwrap();
+        assert!(!folder.join("cache/cushions").exists() || std::fs::read_dir(folder.join("cache/cushions")).unwrap().next().is_none());
+
+        // Subsequent run once shared origin is restored and rigs build cleanly must NOT hit a poisoned cache; it computes and persists cleanly.
         let calls = AtomicUsize::new(0);
         let _ = Cushions::open_cached(
             &folder,
             &plan,
             || {
                 calls.fetch_add(1, Ordering::Relaxed);
-                Vec::new()
+                (Vec::new(), true)
             },
             |_| Ok(seat_tris.clone()),
-            sig,
+            Some(sig),
             |_| Some(shared_seat.clone()),
         )
         .unwrap();

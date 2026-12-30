@@ -25,23 +25,27 @@ pub struct Cast {
     inputs: Inputs,
 }
 
+/// Resolved raw paths and stamps of a character blueprint and its body rig mesh used by [`People::bones`].
+pub(crate) type RigOrigin = (PathBuf, Option<String>, Option<(String, PathBuf, String)>);
+
 impl Cast {
     pub fn new(store: Store, data: &Path) -> Self {
         Self { store, data: data.into(), inputs: Inputs::default() }
     }
 
-    /// Raw file stamps of both the character blueprint and the body rig mesh used by [`People::bones`].
-    pub(crate) fn rig_stamps(&self, who: &str) -> (Option<String>, Option<(String, String)>) {
+    /// Raw file paths and stamps of both the character blueprint and the body rig mesh used by [`People::bones`].
+    pub(crate) fn rig_origins(&self, who: &str) -> RigOrigin {
         let bp = blueprint(&self.store, who);
+        let bp_path = self.store.raw_path(&bp);
         let bp_stamp = self.store.stamp(&bp).ok();
-        let body_stamp = self
+        let body_origin = self
             .store
             .raw(&bp)
             .and_then(|blobs| blobs.header::<raw::Person>())
             .ok()
             .and_then(|about| about.parts.into_iter().find(|part| part.class == "SkeletalMeshComponent" && part.name != "Face"))
-            .and_then(|body| Some((body.asset.clone(), self.store.stamp(&body.asset).ok()?)));
-        (bp_stamp, body_stamp)
+            .and_then(|body| Some((body.asset.clone(), self.store.raw_path(&body.asset), self.store.stamp(&body.asset).ok()?)));
+        (bp_path, bp_stamp, body_origin)
     }
 
     /// What Unreal or Blender gave us. A pack follows from it, so only this one counts as an input.

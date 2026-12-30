@@ -344,7 +344,7 @@ impl GroundArg<'_> {
     }
 }
 
-const PRINTS_CACHE_MAGIC: &[u8; 8] = b"HPRINTS4";
+const PRINTS_CACHE_MAGIC: &[u8; 8] = b"HPRINTS5";
 
 fn prints_cache_path(key: u64) -> PathBuf {
     crate::derived_cache_root().join(format!("prints/{key:016x}.bin"))
@@ -535,6 +535,7 @@ impl Prints {
 
     /// Same as [`Self::new`] with a content-hashed disk cache under `heaven_asset::home()/cache/prints`
     /// and lazy `Built` construction so cache hits skip both skeleton building and solid raycasting.
+    /// `build_people` returns `(people, cacheable)`; persistence is suppressed when `cacheable` is `false`.
     pub fn open_cached(
         gives: &[Gives],
         plan: &Plan,
@@ -542,7 +543,7 @@ impl Prints {
         brought: &[Brought],
         lies: Option<&Stands>,
         cast_sig: Option<u64>,
-        build_people: impl FnOnce() -> Vec<Option<(Built, f32)>>,
+        build_people: impl FnOnce() -> (Vec<Option<(Built, f32)>>, bool),
     ) -> Result<Self> {
         Self::build_lazy(gives, plan, GroundArg::Mut(ground), brought, lies, cast_sig, build_people)
     }
@@ -554,7 +555,7 @@ impl Prints {
         ground: &Ground,
         lies: Option<&Stands>,
         cast_sig: Option<u64>,
-        build_people: impl FnOnce() -> Vec<Option<(Built, f32)>>,
+        build_people: impl FnOnce() -> (Vec<Option<(Built, f32)>>, bool),
     ) -> Result<Self> {
         Self::build_lazy(gives, plan, GroundArg::Ref(ground), &[], lies, cast_sig, build_people)
     }
@@ -566,7 +567,7 @@ impl Prints {
         brought: &[Brought],
         lies: Option<&Stands>,
         cast_sig: Option<u64>,
-        build_people: impl FnOnce() -> Vec<Option<(Built, f32)>>,
+        build_people: impl FnOnce() -> (Vec<Option<(Built, f32)>>, bool),
     ) -> Result<Self> {
         let grounds_src = include_str!("../../../assets/grounds.json");
         let cache_file = cast_sig.filter(|_| crate::derived_cache_enabled() && ground_arg.as_ref().solids.cache_stable()).map(|sig| {
@@ -604,8 +605,9 @@ impl Prints {
             let kinds = (first..).zip(gives.iter().zip(cached_kinds)).map(kind).collect::<Result<_>>()?;
             return Ok(Self { place: place.into(), kinds, sinks, fps: plan.fps() / EVERY as f64 });
         }
-        let people_owned = build_people();
-        let made = Self::build(gives, plan, ground_arg, brought, lies, cache_file.as_deref(), || people_owned.iter().collect())?;
+        let (people_owned, people_ok) = build_people();
+        let save_path = cache_file.as_deref().filter(|_| people_ok);
+        let made = Self::build(gives, plan, ground_arg, brought, lies, save_path, || people_owned.iter().collect())?;
         Ok(made)
     }
 

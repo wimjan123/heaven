@@ -298,7 +298,7 @@ const AT_ONCE: usize = 128;
 /// Metres beside a cushion in which the hips of whoever touches it can be.
 const REACH: f32 = 1.3;
 
-const CUSHIONS_CACHE_MAGIC: &[u8; 8] = b"HCUSH005";
+const CUSHIONS_CACHE_MAGIC: &[u8; 8] = b"HCUSH006";
 
 fn cushions_cache_path(key: u64) -> PathBuf {
     crate::derived_cache_root().join(format!("cushions/{key:016x}.bin"))
@@ -450,24 +450,25 @@ fn load_cushions_cache(path: &Path, fps: f64) -> Option<Cushions> {
 type MeshOrigin<'a> = &'a dyn Fn(&str) -> Option<(PathBuf, String)>;
 
 impl Cushions {
-    /// `people` gives how each of the cast is built, and is only asked when there is a cushion. `mesh` gives the triangles of a mesh on its
+    /// `people` gives how each of the cast is built, and is only asked when there is a cushion, along with
+    /// whether every cast rig loaded cleanly without changing origin. `mesh` gives the triangles of a mesh on its
     /// own axes.
     pub(crate) fn open_cached(
         data: &Path,
         plan: &Plan,
-        people: impl FnOnce() -> Vec<Option<Built>>,
+        people: impl FnOnce() -> (Vec<Option<Built>>, bool),
         mesh: impl Fn(&str) -> Result<Vec<Triangle>>,
-        cast_sig: u64,
+        cast_sig: Option<u64>,
         origin: impl Fn(&str) -> Option<(PathBuf, String)>,
     ) -> Result<Self> {
-        let meta = (cast_sig, &origin as MeshOrigin<'_>);
-        Self::open_with_cache(data, plan, people, mesh, Some(meta))
+        let meta = cast_sig.map(|sig| (sig, &origin as MeshOrigin<'_>));
+        Self::open_with_cache(data, plan, people, mesh, meta)
     }
 
     fn open_with_cache(
         data: &Path,
         plan: &Plan,
-        people: impl FnOnce() -> Vec<Option<Built>>,
+        people: impl FnOnce() -> (Vec<Option<Built>>, bool),
         mesh: impl Fn(&str) -> Result<Vec<Triangle>>,
         cache: Option<(u64, MeshOrigin<'_>)>,
     ) -> Result<Self> {
@@ -528,7 +529,8 @@ impl Cushions {
         if found.is_empty() {
             return Ok(Self::default());
         }
-        let people = people();
+        let (people, people_ok) = people();
+        let cache_file = cache_file.filter(|_| people_ok);
         let count = plan.frames() as usize + 1;
         let mut before = before(plan.beats(), plan.bridges(), count);
         let order = order(&mut before);

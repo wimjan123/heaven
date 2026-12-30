@@ -316,11 +316,68 @@ pub struct Stage {
     between: Vec<Between>,
     /// The cues and lines that show the hands of a player who looks for himself.
     shows_hands: BTreeSet<String>,
-    /// Root checkout path, atlas, cast signature (`None` once re-equipped after grip reload), and initial sole heights.
+    /// Root checkout path, atlas, cast signature (`None` once re-equipped after grip reload), initial sole heights,
+    /// and initial cast rig origins for lazy loading of secondary places.
     root: PathBuf,
     atlas: Atlas,
     cast_sig: Option<u64>,
     initial_soles: Vec<f32>,
+    rig_origins: Vec<crate::cast::RigOrigin>,
+}
+
+fn rigs_match(plan: &Plan, people: &Cast, expected: &[crate::cast::RigOrigin]) -> bool {
+    plan.cast().len() == expected.len()
+        && plan.cast().zip(expected).all(|(who, exp)| {
+            who.stays || {
+                let short = who.character.rsplit("BP_").next().unwrap_or_default();
+                people.rig_origins(short) == *exp
+            }
+        })
+}
+
+fn build_print_people(plan: &Plan, people: &Cast, soles: &[f32], expected: &[crate::cast::RigOrigin]) -> (Vec<Option<(Built, f32)>>, bool) {
+    let _s = heaven_asset::trace::span("stage", "stage.prints_built");
+    let mut all_ok = rigs_match(plan, people, expected);
+    let built = plan
+        .cast()
+        .zip(soles)
+        .map(|(who, &sole)| {
+            if who.stays {
+                return None;
+            }
+            match Built::of(who, people) {
+                Ok(built) => Some((built, sole)),
+                Err(why) => {
+                    all_ok = false;
+                    trail::lost(format!("{} leaves no prints: {why:#}", who.name));
+                    None
+                }
+            }
+        })
+        .collect();
+    let cacheable = all_ok && rigs_match(plan, people, expected);
+    (built, cacheable)
+}
+
+fn build_cushion_people(plan: &Plan, people: &Cast, expected: &[crate::cast::RigOrigin]) -> (Vec<Option<Built>>, bool) {
+    let mut all_ok = rigs_match(plan, people, expected);
+    let built = plan
+        .cast()
+        .map(|who| {
+            if who.stays {
+                return None;
+            }
+            match Built::of(who, people) {
+                Ok(built) => Some(built),
+                Err(_) => {
+                    all_ok = false;
+                    None
+                }
+            }
+        })
+        .collect();
+    let cacheable = all_ok && rigs_match(plan, people, expected);
+    (built, cacheable)
 }
 
 /// Where everybody and everything of a scene is, for a player who walks in it.
@@ -448,11 +505,11 @@ impl Stage {
             .with_context(|| format!("{scene} has no plan yet. The command `plan {scene}` makes it"))?
         };
         let people = Cast::new(store.clone(), &root.join("BuildData"));
-        let rig_stamps: Vec<_> = plan
+        let rig_origins: Vec<_> = plan
             .cast()
             .map(|who| {
                 let short = who.character.rsplit("BP_").next().unwrap_or_default();
-                people.rig_stamps(short)
+                people.rig_origins(short)
             })
             .collect();
         {
@@ -669,7 +726,7 @@ impl Stage {
                 clip.hash(&mut h);
                 clip_stamps.get(clip).hash(&mut h);
             }
-            for ((who, &sole), rig) in plan.cast().zip(&initial_soles).zip(&rig_stamps) {
+            for ((who, &sole), rig) in plan.cast().zip(&initial_soles).zip(&rig_origins) {
                 who.name.hash(&mut h);
                 who.character.hash(&mut h);
                 rig.hash(&mut h);
@@ -692,16 +749,8 @@ impl Stage {
                 if gives.is_empty() {
                     continue;
                 }
-                let build_people = || -> Vec<_> {
-                    let _s = heaven_asset::trace::span("stage", "stage.prints_built");
-                    plan.cast()
-                        .zip(&initial_soles)
-                        .map(|(who, &sole)| {
-                            let built = Built::of(who, &people).map_err(|why| trail::lost(format!("{} leaves no prints: {why:#}", who.name))).ok()?;
-                            Some((built, sole))
-                        })
-                        .collect()
-                };
+                let place_cast_sig = rigs_match(&plan, &people, &rig_origins).then_some(cast_sig);
+                let build_people = || build_print_people(&plan, &people, &initial_soles, &rig_origins);
                 // Fresh snow that comes with a scene carries people as well, while it is there.
                 let soft = |mesh: &str| gives.iter().any(|it| it.has(shape(mesh)));
                 let own_soft: Vec<(usize, String)> =
@@ -712,7 +761,7 @@ impl Stage {
                 {
                     let trod = {
                         let _s = heaven_asset::trace::span("stage", "stage.prints_new");
-                        Prints::open_shared_cached(&gives, &plan, &shared_ground, lies, Some(cast_sig), build_people)?
+                        Prints::open_shared_cached(&gives, &plan, &shared_ground, lies, place_cast_sig, build_people)?
                     };
                     let snow_one = {
                         let _s = heaven_asset::trace::span("stage", "stage.snow_new");
@@ -728,7 +777,7 @@ impl Stage {
                         own_soft.iter().map(|(thing, mesh)| Ok(Brought { thing: *thing, piece: ground.bring(&store, mesh)? })).collect::<Result<Vec<_>>>()?;
                     let trod = {
                         let _s = heaven_asset::trace::span("stage", "stage.prints_new");
-                        Prints::open_cached(&gives, &plan, &mut ground, &brought, lies, Some(cast_sig), build_people)?
+                        Prints::open_cached(&gives, &plan, &mut ground, &brought, lies, place_cast_sig, build_people)?
                     };
                     let snow_one = {
                         let _s = heaven_asset::trace::span("stage", "stage.snow_new");
@@ -744,13 +793,13 @@ impl Stage {
         }
         let cushions = {
             let _s = heaven_asset::trace::span("stage", "stage.cushions_open");
-            let built = || plan.cast().map(|who| Built::of(who, &people).ok()).collect();
+            let cushion_cast_sig = rigs_match(&plan, &people, &rig_origins).then_some(cast_sig);
             Cushions::open_cached(
                 &root.join("BuildData"),
                 &plan,
-                built,
+                || build_cushion_people(&plan, &people, &rig_origins),
                 |mesh| crate::ground::triangles(&store, mesh),
-                cast_sig,
+                cushion_cast_sig,
                 |mesh| Some((store.raw_path(mesh), store.stamp(mesh).ok()?)),
             )?
         };
@@ -816,6 +865,7 @@ impl Stage {
             atlas,
             cast_sig: Some(cast_sig),
             initial_soles,
+            rig_origins,
         })
     }
 
@@ -846,17 +896,8 @@ impl Stage {
         }
         let gives = Gives::open(&data, &name)?;
         if !gives.is_empty() {
-            let build_people = || -> Vec<_> {
-                let _s = heaven_asset::trace::span("stage", "stage.prints_built");
-                self.plan
-                    .cast()
-                    .zip(&self.initial_soles)
-                    .map(|(who, &sole)| {
-                        let built = Built::of(who, &self.people).map_err(|why| trail::lost(format!("{} leaves no prints: {why:#}", who.name))).ok()?;
-                        Some((built, sole))
-                    })
-                    .collect()
-            };
+            let place_cast_sig = self.cast_sig.filter(|_| rigs_match(&self.plan, &self.people, &self.rig_origins));
+            let build_people = || build_print_people(&self.plan, &self.people, &self.initial_soles, &self.rig_origins);
             let soft = |mesh: &str| gives.iter().any(|it| it.has(shape(mesh)));
             let own_soft: Vec<(usize, String)> = self
                 .plan
@@ -869,7 +910,7 @@ impl Stage {
             let (mut trod, snow_one, brought) = if own_soft.is_empty()
                 && let Some(shared_ground) = shelter_ground
             {
-                let trod = Prints::open_shared_cached(&gives, &self.plan, &shared_ground, Some(&lies), self.cast_sig, build_people)?;
+                let trod = Prints::open_shared_cached(&gives, &self.plan, &shared_ground, Some(&lies), place_cast_sig, build_people)?;
                 let snow_one = Snow::new_shared(&data, &gives, shared_ground)?;
                 (trod, snow_one, Vec::new())
             } else {
@@ -878,7 +919,7 @@ impl Stage {
                     .iter()
                     .map(|(thing, mesh)| Ok(Brought { thing: *thing, piece: ground.bring(&library.store, mesh)? }))
                     .collect::<Result<Vec<_>>>()?;
-                let trod = Prints::open_cached(&gives, &self.plan, &mut ground, &brought, Some(&lies), self.cast_sig, build_people)?;
+                let trod = Prints::open_cached(&gives, &self.plan, &mut ground, &brought, Some(&lies), place_cast_sig, build_people)?;
                 let snow_one = Snow::new(&data, &gives, ground)?;
                 (trod, snow_one, brought)
             };
