@@ -107,9 +107,12 @@ jobs:
       - name: Run the tests
         run: cargo nextest run --workspace --profile ci
 
-      # The driver of Mesa draws on the processor. That is enough for opening a card and for its memory, and too slow for whole pictures.
+      # The driver of Mesa draws on the processor. That is enough to open a card and to hand out its memory. Whole pictures take over 20
+      # seconds each there, so tools/verify draws those on a real card. The two left out ask for memory and for timing of a real card.
       - name: Run the tests of the card on software Vulkan
-        run: env -u HEAVEN_NO_CARD cargo nextest run --workspace --profile ci --ignore-default-filter -E 'package(heaven-gpu) & kind(test)'
+        run: >
+          env -u HEAVEN_NO_CARD cargo nextest run --workspace --profile ci --ignore-default-filter -E 'package(heaven-gpu) & kind(test)
+          - test(=an_idle_card_has_its_memory_back) - test(=nobody_reads_an_answer_before_the_card_gave_it)'
 
       # The build above made this program too, so it is not built again.
       - name: Hold every handled scene against its written numbers
