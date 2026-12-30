@@ -141,7 +141,9 @@ impl Cloth {
         body.pose(&vec![Affine3A::IDENTITY; pack.bones.len()], Vec3::ZERO, Vec3::ZERO, 0.0, true);
         body.at(1.0);
         for ((gap, p), reach) in pack.gap.iter_mut().zip(&pack.points).zip(&pack.reach) {
-            *gap = gap.min(body.skin((*p).into()).1);
+            if !pack.yields {
+                *gap = gap.min(body.skin((*p).into()).1);
+            }
             // The smoothed cage can be inside the trousers at rest. Carrying that negative
             // clearance into a stride lets the knee through. Leave room for both fabrics.
             if pack.coat_front.is_some() {

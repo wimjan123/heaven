@@ -239,7 +239,7 @@ impl Table {
         let mut open = self.session.stage(&name)?;
         let moments = open.stage.plan.moments();
         for at in &moments {
-            open.stage.alone = !open.stage.plan.directs(*at);
+            open.stage.alone = open.stage.leaves_him(*at);
             open.stage.frame(*at, &mut self.frame);
             self.frame.cut = true;
             self.frame.words.clear();

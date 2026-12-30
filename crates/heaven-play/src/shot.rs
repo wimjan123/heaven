@@ -31,7 +31,7 @@ pub fn run(host: &Host, mut words: Words) -> Result<()> {
         let before = early(shot.settle);
         for step in (0..=before).rev() {
             let at = (second - f64::from(step) / 60.0).max(0.0);
-            open.stage.alone = !open.stage.plan.directs(at);
+            open.stage.alone = open.stage.leaves_him(at);
             open.stage.frame(at, &mut frame);
             frame.cut = step == before;
             frame.words.clear();

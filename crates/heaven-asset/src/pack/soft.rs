@@ -118,6 +118,8 @@ pub struct Cloth {
     /// Hands brush the outside of a coat. The joint and the middle of the palm at rest.
     pub palms: Option<[(u16, [f32; 3]); 2]>,
     pub limbs: Vec<Limb>,
+    /// It gives way to `limbs` also where the fitted shape already lies in them, as a collar under a chin does.
+    pub yields: bool,
     /// One for each drawn point of the outfit, in the order of the raw file.
     pub ties: Vec<Tie>,
 }
@@ -128,6 +130,8 @@ struct ClothHead {
     bones: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     palms: Option<[(u16, [f32; 3]); 2]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    yields: bool,
 }
 
 impl Cloth {
@@ -152,17 +156,18 @@ impl Cloth {
         if !self.slit.is_empty() {
             out.put("slit", "u32x2", &self.slit);
         }
-        out.save(path, "loose cloth", &ClothHead { feel: self.feel, bones: self.bones.clone(), palms: self.palms })
+        out.save(path, "loose cloth", &ClothHead { feel: self.feel, bones: self.bones.clone(), palms: self.palms, yields: self.yields })
     }
 
     pub fn open(path: &Path) -> Result<Self> {
         let file = Blobs::open(path)?;
         ensure!(file.kind() == "loose cloth", "{} holds {}, not cloth", path.display(), file.kind());
-        let ClothHead { feel, bones, palms } = file.header()?;
+        let ClothHead { feel, bones, palms, yields } = file.header()?;
         Ok(Self {
             feel,
             bones,
             palms,
+            yields,
             points: file.get("points")?.to_vec(),
             triangles: file.get("triangles")?.to_vec(),
             joints: file.get("joints")?.to_vec(),

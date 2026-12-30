@@ -17,6 +17,7 @@ mod human;
 pub mod keep;
 pub mod life;
 mod limb;
+pub mod lips;
 pub mod mannequin;
 pub mod mass;
 mod measure;

@@ -310,6 +310,25 @@ pub(crate) fn needed(bones: &[String], joints: &mut [[u16; 8]], weights: &[[f32;
     (kept.iter().map(|i| bones[*i].clone()).collect(), place)
 }
 
+/// The parts of a wearer that an outfit brings along itself, with the joint of each. Its own body does not have a head, for example.
+fn brought(file: &Blobs, pushes: &[raw::Push]) -> Result<Vec<Limb>> {
+    let one = |(i, push): (usize, &raw::Push)| {
+        let points: Vec<Vec3> = file.get::<[f32; 3]>(&format!("push{i}_points"))?.iter().map(|p| axes::point(*p)).collect();
+        let triangles = corners(file, &format!("push{i}_indices"))?.into_iter().map(axes::triangle).collect();
+        let whole = Body {
+            joints: vec![[0; 8]; points.len()],
+            weights: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; points.len()],
+            bones: vec![push.joint.clone()],
+            places: vec![Affine3A::IDENTITY],
+            parts: Vec::new(),
+            points,
+            triangles,
+        };
+        Ok(whole.limb(0, axes::point(push.from), axes::point(push.to), &[""]))
+    };
+    pushes.iter().enumerate().map(one).collect()
+}
+
 /// The settings of Unreal's solver for one pattern, under their own names.
 struct Config<'a>(&'a serde_json::Value);
 
@@ -443,7 +462,10 @@ pub fn bake(raw: &Path, body_path: &Path) -> Result<Cloth> {
     let thickness = config.get("CollisionThickness", 1.0) * axes::UNIT;
     // Where the approved fit lies closer to the skin than the thickness of the cloth, it may stay as close as it is.
     // What was approved keeps every number it had. The library has the same to a hair, a hundred times quicker.
-    let gap = if raw.components().any(|it| it.as_os_str() == "Worn") {
+    let gap = if !head.pushes.is_empty() {
+        // What pushes it is not in this body, so the solver holds it against that itself.
+        vec![thickness; points.len()]
+    } else if raw.components().any(|it| it.as_os_str() == "Worn") {
         points.par_iter().map(|at| surface.closest(*at, 1.0).map_or(thickness, |hit| hit.far.copysign(hit.front)).min(thickness)).collect()
     } else {
         body.clear(&points).into_iter().map(|c| c.min(thickness)).collect()
@@ -453,8 +475,12 @@ pub fn bake(raw: &Path, body_path: &Path) -> Result<Cloth> {
     let backstop = vec![[config.get("BackstopDistance", 0.0).max(0.0) * axes::UNIT, deep]; points.len()];
 
     let own = |name: &str| bones.iter().position(|b| b.eq_ignore_ascii_case(name)).with_context(|| format!("the outfit does not know {name}"));
-    let mut also: Vec<usize> = PUSHES.iter().map(|([joint, _], _)| own(joint)).collect::<Result<_>>()?;
-    let mut measured = measured.clone();
+    let mut also: Vec<usize> = if head.pushes.is_empty() {
+        PUSHES.iter().map(|([joint, _], _)| own(joint)).collect::<Result<_>>()?
+    } else {
+        head.pushes.iter().map(|it| own(&it.joint)).collect::<Result<_>>()?
+    };
+    let mut measured = if head.pushes.is_empty() { measured.clone() } else { brought(&file, &head.pushes)? };
     let palms = if file.has("coat") {
         if file.has("trousers") {
             over_trousers(&mut measured[..5], file.get("trousers")?, file.get("trouser_indices")?);
@@ -500,6 +526,7 @@ pub fn bake(raw: &Path, body_path: &Path) -> Result<Cloth> {
         threads,
         folds,
         limbs,
+        yields: !head.pushes.is_empty(),
         ties,
     })
 }

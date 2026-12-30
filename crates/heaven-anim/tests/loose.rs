@@ -40,6 +40,7 @@ fn curtain(leg: Option<Limb>) -> pack::Cloth {
         slit: vec![],
         palms: None,
         limbs: leg.into_iter().collect(),
+        yields: false,
         ties: vec![],
         points,
     }
@@ -132,6 +133,22 @@ fn wind_lifts_a_curtain_and_a_leg_pushes_it_out_of_the_way() {
     }
     assert!(deepest < 0.004, "the leg goes {:.1} mm through the cloth", deepest * 1e3);
     assert!(cloth.points()[slot(SIDE - 1, SIDE / 2) as usize].y > 0.08, "and it moved the cloth");
+}
+
+/// A collar is cut so close that a chin lies in it when nobody nods yet. It has to make room there too, and a coat has to keep its fit.
+#[test]
+fn a_collar_makes_room_for_a_chin_that_was_in_it_from_the_start() {
+    const THICK: f32 = 0.06;
+    let chin =
+        Limb { joint: 1, from: [0.0, -0.04, 0.6], to: [0.0, -0.04, 0.8], side: [1.0, 0.0, 0.0], thick: THICK, radius: [THICK; Limb::AROUND * Limb::ALONG] };
+    let out = |yields: bool| {
+        let pack = pack::Cloth { yields, feel: pack::ClothFeel { pull: 600.0, calm: 20.0, ..curtain(None).feel }, ..curtain(Some(chin)) };
+        let mut cloth = Cloth::new(pack);
+        cloth.settle(&[Affine3A::IDENTITY; 2], &Air::default(), 1.0);
+        cloth.points()[slot(SIDE - 2, SIDE / 2) as usize].y
+    };
+    assert!(out(true) > 0.02, "the collar stays in the chin: {}", out(true));
+    assert!(out(false) < 0.005, "a coat keeps the fit that somebody approved: {}", out(false));
 }
 
 #[test]

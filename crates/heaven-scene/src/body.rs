@@ -74,6 +74,13 @@ struct Source {
     bone: u16,
 }
 
+/// The upper and the lower lip against her head, at rest and now.
+pub(crate) struct Mouth {
+    pub head: heaven_anim::Place,
+    pub rest: [Vec3; 2],
+    pub now: [Vec3; 2],
+}
+
 /// Cloth that swings, with where its bones come from.
 struct Swinging {
     cloth: Cloth,
@@ -463,6 +470,19 @@ impl Body {
         }
         let ahead = Vec3::Z.cross(right - left).normalize_or(Vec3::Y);
         Some((eyes - Vec3::Z * 0.072 + ahead * 0.03, ahead))
+    }
+
+    /// Her lips in this moment, with the words that she speaks. `rest` is how they are when her face does nothing.
+    pub(crate) fn lips(&mut self, moment: &plan::Person) -> Option<Mouth> {
+        let face = self.face.as_mut()?;
+        let bones = face.rig.skeleton();
+        let [head, upper, lower] = ["head", "FACIAL_C_LipUpper", "FACIAL_C_LipLower"].map(|name| bones.find(name));
+        let (head, upper, lower) = (head?, upper?, lower?);
+        let still = bones.rest().placed(bones);
+        let against = |posed: &Posed| [upper, lower].map(|it| posed.bone(it).against(posed.bone(head)).at);
+        let rest = against(&still);
+        face.solve(&moment.body, &moment.face);
+        Some(Mouth { head: *face.posed.bone(head), rest, now: against(&face.posed) })
     }
 
     pub(crate) fn shows_head(&self, moment: &plan::Person, lens: Option<Vec3>) -> bool {

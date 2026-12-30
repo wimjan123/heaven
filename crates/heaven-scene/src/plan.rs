@@ -535,6 +535,11 @@ impl Plan {
         (0..3).any(|it| here[it] > 1.0 && here[it] > 3.0 * before[it].max(after[it]))
     }
 
+    /// Whether one of [`Self::things`] is there at a second.
+    pub(crate) fn shows(&self, thing: usize, second: f64) -> bool {
+        self.props.get(thing).is_some_and(|it| self.thing(it, (second * self.fps()).clamp(0.0, f64::from(self.frames()))).visible)
+    }
+
     /// The sounds that begin from one second up to another.
     pub fn sounds(&self, seconds: Range<f64>) -> &[Sound] {
         let sounds = &self.file.sounds;

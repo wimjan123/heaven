@@ -379,8 +379,8 @@ fn draw_one(
     let delta = previous_at.map_or(0.0, |before| at - before);
     let first = previous_at.is_none();
     *previous_at = Some(at);
+    open.stage.alone = open.stage.leaves_him(at);
     let plan = &open.stage.plan;
-    open.stage.alone = !plan.directs(at);
     open.stage.lens = if !open.stage.alone && req.camera.offset() != Vec3::ZERO {
         plan.at(at).view.map(|view| {
             let turn = view.turn * Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
