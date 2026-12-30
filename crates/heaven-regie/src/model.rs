@@ -1,10 +1,10 @@
-//! Data models, camera math, note persistence, PNG annotation, and AI clipboard export.
+//! Data models, camera math, note persistence, PNG annotation, and portable feedback bundles.
 
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::BufWriter,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -380,19 +380,68 @@ pub fn save_notes(path: &Path, notes: &[Note]) -> Result<()> {
     Ok(())
 }
 
-pub fn feedback(folder: &Path, notes: &[Note], game: &str, film_command: &str) -> String {
+/// Feedback written out as files that make sense on any machine.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bundle {
+    pub dir: PathBuf,
+    /// The instructions first, then the pictures in the order in which the text names them.
+    pub files: Vec<PathBuf>,
+    pub text: String,
+    /// Notes whose picture is no longer on disk.
+    pub missing: usize,
+}
+
+/// `path` as other programs take it from the clipboard: absolute, and without the `\\?\` that
+/// `canonicalize` puts before a drive on Windows.
+fn shareable(path: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(path).with_context(|| format!("no absolute path for {}", path.display()))?;
+    let plain = path.to_str().and_then(|text| text.strip_prefix(r"\\?\")).filter(|text| text.as_bytes().get(1) == Some(&b':'));
+    Ok(plain.map_or_else(|| path.clone(), PathBuf::from))
+}
+
+/// Write the instructions and a numbered picture per note to a new folder under `folder/Kopie`.
+/// Every copy gets its own folder, so an app that still has to read an earlier one can do so.
+pub fn export_bundle(folder: &Path, notes: &[Note], game: &str, film_command: &str) -> Result<Bundle> {
+    let dir = shareable(&folder.join("Kopie").join(next_id()))?;
+    fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+    let instructions = dir.join("regieaanwijzingen.md");
+    let mut files = vec![instructions.clone()];
+    let mut pictures = Vec::with_capacity(notes.len());
+    for (index, note) in notes.iter().enumerate() {
+        let source = folder.join(format!("{}.png", note.id));
+        if !source.is_file() {
+            pictures.push(None);
+            continue;
+        }
+        let name = format!("{:02}-{}.png", index + 1, note.scene);
+        let target = dir.join(&name);
+        // Saved pictures are replaced, never rewritten in place, so a hard link is a safe copy.
+        if fs::hard_link(&source, &target).is_err() {
+            fs::copy(&source, &target).with_context(|| format!("could not copy {}", source.display()))?;
+        }
+        files.push(target);
+        pictures.push(Some(name));
+    }
+    let missing = pictures.iter().filter(|name| name.is_none()).count();
+    let text = feedback(notes, &pictures, game, film_command);
+    fs::write(&instructions, format!("{text}\n")).with_context(|| format!("could not write {}", instructions.display()))?;
+    Ok(Bundle { dir, files, text, missing })
+}
+
+/// The instructions for `notes`, with the file name of the picture of each note.
+fn feedback(notes: &[Note], pictures: &[Option<String>], game: &str, film_command: &str) -> String {
     let mut lines = vec![
         format!("Verwerk deze regieaanwijzingen in {game}. Gebruik de tijden op de montagetijdlijn van {film_command}."),
         "Beeldnummers beginnen bij 0. Tijden staan in minuten, seconden en beeldnummer. Het laatste beeld telt mee.".into(),
         "Controleer de beweging en overgangen in de game. Voorkom verspringingen.".into(),
+        "Bij elke aanwijzing hoort een beeld. De bestandsnaam staat erbij, het bestand is meegestuurd.".into(),
     ];
     let mut previous: Option<&str> = None;
-    for note in notes {
+    for (note, picture) in notes.iter().zip(pictures) {
         if previous != Some(note.scene.as_str()) {
             lines.push(String::new());
             lines.push(format!("## {}", note.scene));
             lines.push(format!("BuildData/Story/{0}/montage.json en BuildData/Story/{0}/{0}.yarn", note.scene));
-            lines.push(format!("Lokale notities in {}", folder.join(format!("{}.json", note.scene)).display()));
             previous = Some(&note.scene);
         }
         let mut frames = note.start.to_string();
@@ -427,7 +476,7 @@ pub fn feedback(folder: &Path, notes: &[Note], game: &str, film_command: &str) -
             lines.push(format!("Voorstel {}", note.shot.view.describe()));
             lines.push(format!("Aanpassing in de assen van het originele shot (m en graden, pan naar rechts, tilt omhoog) {}", note.camera.to_json_object()));
         }
-        lines.push(format!("Beeld {}", folder.join(format!("{}.png", note.id)).display()));
+        lines.push(picture.as_ref().map_or_else(|| "Beeld ontbreekt".into(), |name| format!("Beeld {name}")));
     }
     lines.join("\n")
 }
@@ -553,7 +602,16 @@ mod tests {
         save_notes(&json_path, std::slice::from_ref(&note)).unwrap();
         assert_eq!(read_notes(&json_path).unwrap(), vec![note.clone()]);
 
-        let text = feedback(&dir, std::slice::from_ref(&note), "Sample Game", "sample film");
+        let png_path = dir.join(format!("{}.png", note.id));
+        let pixels = vec![40u8; 64 * 36 * 4];
+        save_annotated_png(&png_path, [64, 36], &pixels, note.area).unwrap();
+        let picture = fs::read(&png_path).unwrap();
+        assert!(picture.len() > 64);
+
+        // The second note lost its picture.
+        let lost = Note { id: next_id(), ..note.clone() };
+        let bundle = export_bundle(&dir, &[note.clone(), lost], "Sample Game", "sample film").unwrap();
+        let text = &bundle.text;
         for expected in [
             "Sample Game",
             "sample film",
@@ -564,14 +622,32 @@ mod tests {
             "Studio",
             "Draai iets voor de deur.",
             "BuildData/Story/Take/montage.json",
+            "Beeld 01-Take.png",
+            "Beeld ontbreekt",
         ] {
             assert!(text.contains(expected), "missing {expected} in:\n{text}");
         }
 
-        let png_path = dir.join(format!("{}.png", note.id));
-        let pixels = vec![40u8; 64 * 36 * 4];
-        save_annotated_png(&png_path, [64, 36], &pixels, note.area).unwrap();
-        assert!(fs::metadata(&png_path).unwrap().len() > 64);
+        assert!(!text.contains(dir.to_str().unwrap()), "a path of this machine in:\n{text}");
+        assert_eq!(bundle.missing, 1);
+        assert_eq!(bundle.files, [bundle.dir.join("regieaanwijzingen.md"), bundle.dir.join("01-Take.png")]);
+        assert_eq!(fs::read_to_string(&bundle.files[0]).unwrap(), format!("{text}\n"));
+        assert_eq!(fs::read(&bundle.files[1]).unwrap(), picture);
+
+        // A folder relative to the working directory still gives paths that work everywhere.
+        #[cfg(unix)]
+        {
+            let up = "../".repeat(std::env::current_dir().unwrap().components().count() - 1);
+            let relative = Path::new(&up).join(dir.strip_prefix("/").unwrap());
+            let bundle = export_bundle(&relative, std::slice::from_ref(&note), "Sample Game", "sample film").unwrap();
+            assert_eq!(bundle.missing, 0);
+            assert!(bundle.files.iter().all(|file| file.is_absolute() && file.is_file()));
+        }
+
+        // A later copy leaves the files of an earlier one alone.
+        let again = export_bundle(&dir, std::slice::from_ref(&note), "Sample Game", "sample film").unwrap();
+        assert_ne!(again.dir, bundle.dir);
+        assert!(bundle.files.iter().all(|file| file.is_file()));
         let _ = fs::remove_dir_all(&dir);
     }
 }

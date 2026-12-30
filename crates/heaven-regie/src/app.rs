@@ -9,12 +9,14 @@ use std::{
 
 use glam::Vec3;
 use rune::native_surface::NativeSurface;
-use rune::{Drag, Key, KeyEvent, Mods, Phase, PointerButton, TextEdit, Tx, Waker, WheelEvent};
+use rune::{ClipboardContent, Drag, Key, KeyEvent, Mods, Phase, PointerButton, TextEdit, Tx, Waker, WheelEvent};
 
 use crate::{
     audio::AudioPlayer,
     engine::{DrawRequest, RenderBackend, RenderEvent},
-    model::{Adjustment, Config, Note, PlanSummary, Preview, SceneInfo, ShotInfo, feedback, make_note, read_notes, save_annotated_png, save_notes, world_up},
+    model::{
+        Adjustment, Config, Note, PlanSummary, Preview, SceneInfo, ShotInfo, export_bundle, make_note, read_notes, save_annotated_png, save_notes, world_up,
+    },
 };
 
 pub const PLAYBACK_RATES: [f32; 5] = [0.25, 0.5, 1.0, 1.5, 2.0];
@@ -1217,13 +1219,34 @@ impl RegieApp {
         }
     }
 
+    /// Copy the feedback as files (instructions and pictures) for apps that take attachments, and as
+    /// text that says where those files are for everything else.
     pub fn copy_feedback(&mut self, all_scenes: bool, tx: &mut Tx) {
         let collected: Vec<Note> =
             if all_scenes { self.scenes.iter().flat_map(|s| self.book.get(&s.name).into_iter().flatten().cloned()).collect() } else { self.entries().to_vec() };
-        let text = feedback(&self.folder, &collected, &self.game, &self.film_command);
+        let bundle = match export_bundle(&self.folder, &collected, &self.game, &self.film_command) {
+            Ok(bundle) => bundle,
+            Err(err) => {
+                self.status = format!("Kopiëren mislukt: {err:#}");
+                return;
+            }
+        };
+        let text = format!("{}\n\nDeze tekst en de beelden staan in {}", bundle.text, bundle.dir.display());
         self.last_clipboard = Some(text.clone());
-        tx.copy(text);
-        self.status = "Gekopieerd voor AI".into();
+        let pictures = bundle.files.len() - 1;
+        let copied = match (pictures, bundle.missing) {
+            (1, 0) => "Gekopieerd met 1 beeld".into(),
+            (_, 0) => format!("Gekopieerd met {pictures} beelden"),
+            (_, 1) => format!("Gekopieerd, 1 van {} beelden ontbreekt", pictures + 1),
+            (_, missing) => format!("Gekopieerd, {missing} van {} beelden ontbreken", pictures + missing),
+        };
+        self.status = "Kopiëren…".into();
+        tx.copy_rich_then(ClipboardContent::new(text).with_files(bundle.files), |s: &mut Self, result, _| {
+            s.status = match result {
+                Ok(()) => copied,
+                Err(err) => format!("Kopiëren mislukt: {err}"),
+            };
+        });
     }
 
     pub fn has_any_notes(&self) -> bool {
