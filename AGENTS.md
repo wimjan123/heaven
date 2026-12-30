@@ -19,7 +19,7 @@ Standalone Rust and Slang engine shared across multiple games. Keep this reposit
 * Never mutate `shaders/` at runtime. Generated `kinds.slang` belongs in a writable directory under `heaven_asset::home()`, so consumers using Cargo Git dependencies can keep engine trees read-only.
 * Keep the Slang version synchronized across `tools/setup.py`, `crates/heaven-gpu/build.rs`, and `crates/heaven-gpu/src/shader.rs`.
 * Keep `#![forbid(unsafe_code)]` on every crate except `heaven-asset` and `heaven-gpu`, and preserve `[lints] workspace = true` in every crate manifest.
-* Gate optional external-export comparison tests with `#[ignore]` and `HEAVEN_TEST_EXPORTS`, and keep default tests self-contained.
+* Gate optional external-export comparison tests with `#[ignore]` and `HEAVEN_TEST_EXPORTS`, and keep default tests self-contained. Such a test fails when its files are missing, and never passes without having looked.
 
 ## Verification
 

@@ -23,20 +23,13 @@ Use `--dlss` instead of `--no-dlss` on an NVIDIA RTX Linux machine with Vulkan C
 
 ## Verification
 
-Run these checks before opening a pull request:
+Run this before opening a pull request. It checks structure, formatting and clippy, runs every CPU test, and adds the picture tests when something changed that they draw:
 
 ```bash
-python3 tools/check.py --clippy
-cargo test --workspace --lib
-cargo test -p heaven-asset -p heaven-bake -p heaven-anim -p heaven-clip -p heaven-tumble -p heaven-bench
+tools/verify
 ```
 
-If you have a Vulkan 1.3 GPU supporting ray queries and mesh shaders, also run:
-
-```bash
-cargo test -p heaven-gpu --tests -- --test-threads=1
-cargo test -p heaven-render --tests -- --test-threads=1
-```
+Without a Vulkan 1.3 GPU that supports ray queries and mesh shaders, use `tools/verify --cpu`. CI runs the same CPU tests in two jobs, the handling gate, and what a software card can do. **CI draws no pictures**, so whoever changes the renderer runs `tools/verify --full` on a real card.
 
 ## Licensing
 

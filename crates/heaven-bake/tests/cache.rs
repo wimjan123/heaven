@@ -90,7 +90,7 @@ fn skin_gives_way_only_where_a_whole_body_wears_something() {
         let of = |class: &str, name: &str| person.parts.iter().find(|it| it.class == class && (name.is_empty() || it.name == name)).unwrap().asset.clone();
         Some(store.tucked(&of("SkeletalMeshComponent", "Body"), &[(&of("ChaosClothComponent", ""), vec![])]).unwrap())
     };
-    let (Some(whole_body), Some(cut_body)) = (much("Whole"), much("Cut")) else { return };
+    let (Some(whole_body), Some(cut_body)) = (much("Whole"), much("Cut")) else { panic!("the whole and the cut body are not among the exports") };
     let share = whole_body.iter().filter(|it| **it == 255).count() as f32 / whole_body.len() as f32;
     assert!((0.1..0.5).contains(&share), "{share} of the body lies under clothes");
     assert!(cut_body.iter().all(|it| *it == 0));

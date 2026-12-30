@@ -1665,7 +1665,7 @@ fn every_moment_has_its_own_numbers() {
 
 /// Every body among the exports: her bones, and the skin that is hers on the axes of the engine.
 fn scanned() -> Vec<(Human, Vec<Vec3>)> {
-    let Some(home) = std::env::var_os("HEAVEN_TEST_EXPORTS") else { return Vec::new() };
+    let home = std::env::var_os("HEAVEN_TEST_EXPORTS").expect("set HEAVEN_TEST_EXPORTS to the folder with the reference exports under raw/");
     let mut folders = vec![std::path::PathBuf::from(home).join("raw")];
     let mut files = Vec::new();
     while let Some(folder) = folders.pop() {
@@ -1679,6 +1679,7 @@ fn scanned() -> Vec<(Human, Vec<Vec3>)> {
         }
     }
     files.sort();
+    assert!(!files.is_empty(), "no SK_Fitting.heav among the exports");
     let mut out = Vec::new();
     for path in files.into_iter().step_by(3).take(5) {
         let blobs = heaven_asset::blob::Blobs::open(&path).unwrap();

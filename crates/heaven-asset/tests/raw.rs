@@ -4,9 +4,11 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use heaven_asset::{blob::Blobs, raw};
 
-fn folder() -> Option<PathBuf> {
-    let folder = PathBuf::from(std::env::var_os("HEAVEN_TEST_EXPORTS")?).join("raw");
-    folder.is_dir().then_some(folder)
+fn folder() -> PathBuf {
+    let folder = PathBuf::from(std::env::var_os("HEAVEN_TEST_EXPORTS").expect("set HEAVEN_TEST_EXPORTS to the folder with the reference exports under raw/"))
+        .join("raw");
+    assert!(folder.is_dir(), "{} is not there", folder.display());
+    folder
 }
 
 fn files(folder: PathBuf) -> Vec<PathBuf> {
@@ -28,9 +30,8 @@ fn files(folder: PathBuf) -> Vec<PathBuf> {
 #[test]
 #[ignore = "requires external exports under HEAVEN_TEST_EXPORTS"]
 fn one_file_of_each_kind_reads_as_the_contract_says() {
-    let Some(folder) = folder() else { return };
     let mut seen = BTreeMap::<String, PathBuf>::new();
-    for path in files(folder) {
+    for path in files(folder()) {
         let file = Blobs::open(&path).unwrap();
         // The largest says the most.
         let old = seen.entry(file.kind().into()).or_insert_with(|| path.clone());
@@ -38,6 +39,7 @@ fn one_file_of_each_kind_reads_as_the_contract_says() {
             *old = path;
         }
     }
+    assert!(!seen.is_empty(), "no .heav files among the exports");
     for (kind, path) in &seen {
         let file = Blobs::open(path).unwrap();
         let origin: raw::Origin = file.header().unwrap();

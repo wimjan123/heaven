@@ -782,7 +782,6 @@ dependencies = [
  "glam 0.34.4",
  "heaven-asset",
  "heaven-bake",
- "rayon",
  "serde",
  "serde_json",
 ]

@@ -1324,33 +1324,51 @@ fn round_trip(scene: &Scene, cast: &dyn Bodies, goal: Vec3, mark: Option<Mark>) 
     assert_eq!(report.body.worst, 0.);
 }
 
-#[test]
-fn either_pair_of_pads_can_take_the_rod_from_the_lips_twice() {
-    // Cross every rate with every hand size and both hands. Alternate the
-    // fingers, contact and destination so every pair of settings occurs.
-    for (rate, fps) in [24, 30, 60, 120].into_iter().enumerate() {
-        for (size, scale) in [0.85, 1., 1.18].into_iter().enumerate() {
-            for (side, (hand, sign)) in [("right", -1.), ("left", 1.)].into_iter().enumerate() {
-                let near = (size + side) % 2 == 0;
-                let thumb = (rate + side) % 2 == 0;
-                let goal =
-                    [Vec3::new(sign * 0.31, -0.22, -0.02), Vec3::new(sign * 0.15, -0.32, -0.19), Vec3::new(sign * 0.10, -0.37, 0.)][(rate + size + side) % 3];
-                let mut scene = lips_and_back();
-                scene["people"]["one"]["score"]["fps"] = json!(fps);
-                scene["props"]["rod"]["is"]["anchors"]["neck"]["at"][2] = json!(if near { 0.02 } else { -0.025 });
-                for act in scene["acts"].as_array_mut().unwrap() {
-                    if act["does"] == "takes" {
-                        act["hand"] = json!(hand);
-                        act["grip"]["pinch"] = if thumb { json!(["thumb", "index"]) } else { json!(["index", "middle"]) };
-                    }
-                    if act["does"] == "goes" && act["anchor"] == "neck" {
-                        act["to"] = json!({"chest":{"who":"one","off":goal}});
-                    }
+/// The four tests below cross every rate with every hand size and both hands. The fingers, contact and destination alternate, so every
+/// pair of settings occurs. They are four, so that they can run side by side.
+fn either_pair_of_pads_can_take_the_rod_from_the_lips_twice(rate: usize) {
+    let fps = [24, 30, 60, 120][rate];
+    for (size, scale) in [0.85, 1., 1.18].into_iter().enumerate() {
+        for (side, (hand, sign)) in [("right", -1.), ("left", 1.)].into_iter().enumerate() {
+            let near = (size + side) % 2 == 0;
+            let thumb = (rate + side) % 2 == 0;
+            let goal =
+                [Vec3::new(sign * 0.31, -0.22, -0.02), Vec3::new(sign * 0.15, -0.32, -0.19), Vec3::new(sign * 0.10, -0.37, 0.)][(rate + size + side) % 3];
+            let mut scene = lips_and_back();
+            scene["people"]["one"]["score"]["fps"] = json!(fps);
+            scene["props"]["rod"]["is"]["anchors"]["neck"]["at"][2] = json!(if near { 0.02 } else { -0.025 });
+            for act in scene["acts"].as_array_mut().unwrap() {
+                if act["does"] == "takes" {
+                    act["hand"] = json!(hand);
+                    act["grip"]["pinch"] = if thumb { json!(["thumb", "index"]) } else { json!(["index", "middle"]) };
                 }
-                round_trip(&serde_json::from_value(scene).unwrap(), &Hands(scale), goal, Some(Mark::Chest));
+                if act["does"] == "goes" && act["anchor"] == "neck" {
+                    act["to"] = json!({"chest":{"who":"one","off":goal}});
+                }
             }
+            round_trip(&serde_json::from_value(scene).unwrap(), &Hands(scale), goal, Some(Mark::Chest));
         }
     }
+}
+
+#[test]
+fn either_pair_of_pads_can_take_the_rod_from_the_lips_twice_at_24() {
+    either_pair_of_pads_can_take_the_rod_from_the_lips_twice(0);
+}
+
+#[test]
+fn either_pair_of_pads_can_take_the_rod_from_the_lips_twice_at_30() {
+    either_pair_of_pads_can_take_the_rod_from_the_lips_twice(1);
+}
+
+#[test]
+fn either_pair_of_pads_can_take_the_rod_from_the_lips_twice_at_60() {
+    either_pair_of_pads_can_take_the_rod_from_the_lips_twice(2);
+}
+
+#[test]
+fn either_pair_of_pads_can_take_the_rod_from_the_lips_twice_at_120() {
+    either_pair_of_pads_can_take_the_rod_from_the_lips_twice(3);
 }
 
 #[test]
@@ -1461,45 +1479,10 @@ fn pickup(kind: Shape, size: usize, hand: &str, fps: u32, height: f32, neighbor:
     scene
 }
 
-#[test]
-fn a_hand_lifts_a_thing_off_the_table_puts_it_back_and_takes_it_again() {
-    use Shape::*;
-    // Every pair of shape, size, hand scale, side, frame rate, height
-    // and presence of a neighbour appears at least once.
-    for (shape, size, scale, hand, fps, height, near) in [
-        (Round, 0, 1.0, "left", 24, 0.7, true),
-        (Round, 1, 1.18, "left", 30, 0.95, false),
-        (Round, 2, 1.18, "right", 60, 1.2, true),
-        (Round, 0, 0.85, "left", 120, 1.2, false),
-        (Capsule, 2, 0.85, "left", 24, 1.2, false),
-        (Capsule, 2, 1.18, "right", 30, 0.95, false),
-        (Capsule, 1, 1.18, "left", 60, 0.95, true),
-        (Capsule, 0, 1.0, "right", 120, 0.7, false),
-        (Taper, 1, 1.0, "right", 24, 1.2, true),
-        (Taper, 1, 0.85, "left", 30, 0.7, false),
-        (Taper, 0, 0.85, "left", 60, 1.2, false),
-        (Taper, 2, 1.18, "left", 120, 0.95, true),
-        (Box, 0, 1.0, "right", 24, 0.7, true),
-        (Box, 2, 0.85, "left", 30, 0.95, false),
-        (Box, 1, 1.18, "left", 60, 0.7, true),
-        (Box, 0, 1.18, "right", 120, 1.2, true),
-        (Bottle, 1, 0.85, "left", 24, 0.95, true),
-        (Bottle, 0, 1.0, "left", 30, 1.2, false),
-        (Bottle, 2, 1.0, "right", 60, 0.7, false),
-        (Bottle, 2, 1.18, "left", 120, 0.95, true),
-        (Mug, 1, 1.18, "right", 24, 0.95, false),
-        (Mug, 0, 0.85, "left", 30, 0.7, false),
-        (Mug, 2, 1.0, "left", 60, 1.2, true),
-        (Mug, 2, 1.0, "right", 120, 0.7, true),
-        (Handle, 2, 1.0, "right", 24, 0.95, false),
-        (Handle, 0, 0.85, "left", 30, 0.95, false),
-        (Handle, 0, 1.18, "right", 60, 0.7, true),
-        (Handle, 1, 1.0, "right", 120, 1.2, true),
-        (Pinch, 1, 1.0, "left", 24, 0.7, true),
-        (Pinch, 2, 1.18, "right", 30, 0.95, true),
-        (Pinch, 0, 0.85, "right", 60, 1.2, false),
-        (Pinch, 1, 1.18, "left", 120, 0.95, false),
-    ] {
+/// A hand lifts a thing off the table, puts it back and takes it again. Over the four tests below every pair of shape, size, hand
+/// scale, side, frame rate, height and presence of a neighbour appears at least once. They are four, so that they can run side by side.
+fn lifts_puts_back_and_takes_again(cases: [(Shape, usize, f32, &str, u32, f32, bool); 8]) {
+    for (shape, size, scale, hand, fps, height, near) in cases {
         let scene: Scene = serde_json::from_value(pickup(shape, size, hand, fps, height, near)).unwrap();
         let p = play(&scene, &Hands(scale), &Budget::default()).unwrap_or_else(|e| panic!("{shape:?} size {size} {scale} {hand} {fps} Hz {height} m: {e}"));
         let g = p.grasps[0];
@@ -1526,6 +1509,66 @@ fn a_hand_lifts_a_thing_off_the_table_puts_it_back_and_takes_it_again() {
             }
         }
     }
+}
+
+#[test]
+fn a_hand_lifts_puts_back_and_takes_again_round_and_long() {
+    use Shape::*;
+    lifts_puts_back_and_takes_again([
+        (Round, 0, 1.0, "left", 24, 0.7, true),
+        (Round, 1, 1.18, "left", 30, 0.95, false),
+        (Round, 2, 1.18, "right", 60, 1.2, true),
+        (Round, 0, 0.85, "left", 120, 1.2, false),
+        (Capsule, 2, 0.85, "left", 24, 1.2, false),
+        (Capsule, 2, 1.18, "right", 30, 0.95, false),
+        (Capsule, 1, 1.18, "left", 60, 0.95, true),
+        (Capsule, 0, 1.0, "right", 120, 0.7, false),
+    ]);
+}
+
+#[test]
+fn a_hand_lifts_puts_back_and_takes_again_tapered_and_square() {
+    use Shape::*;
+    lifts_puts_back_and_takes_again([
+        (Taper, 1, 1.0, "right", 24, 1.2, true),
+        (Taper, 1, 0.85, "left", 30, 0.7, false),
+        (Taper, 0, 0.85, "left", 60, 1.2, false),
+        (Taper, 2, 1.18, "left", 120, 0.95, true),
+        (Box, 0, 1.0, "right", 24, 0.7, true),
+        (Box, 2, 0.85, "left", 30, 0.95, false),
+        (Box, 1, 1.18, "left", 60, 0.7, true),
+        (Box, 0, 1.18, "right", 120, 1.2, true),
+    ]);
+}
+
+#[test]
+fn a_hand_lifts_puts_back_and_takes_again_bottles_and_mugs() {
+    use Shape::*;
+    lifts_puts_back_and_takes_again([
+        (Bottle, 1, 0.85, "left", 24, 0.95, true),
+        (Bottle, 0, 1.0, "left", 30, 1.2, false),
+        (Bottle, 2, 1.0, "right", 60, 0.7, false),
+        (Bottle, 2, 1.18, "left", 120, 0.95, true),
+        (Mug, 1, 1.18, "right", 24, 0.95, false),
+        (Mug, 0, 0.85, "left", 30, 0.7, false),
+        (Mug, 2, 1.0, "left", 60, 1.2, true),
+        (Mug, 2, 1.0, "right", 120, 0.7, true),
+    ]);
+}
+
+#[test]
+fn a_hand_lifts_puts_back_and_takes_again_by_a_handle_and_in_a_pinch() {
+    use Shape::*;
+    lifts_puts_back_and_takes_again([
+        (Handle, 2, 1.0, "right", 24, 0.95, false),
+        (Handle, 0, 0.85, "left", 30, 0.95, false),
+        (Handle, 0, 1.18, "right", 60, 0.7, true),
+        (Handle, 1, 1.0, "right", 120, 1.2, true),
+        (Pinch, 1, 1.0, "left", 24, 0.7, true),
+        (Pinch, 2, 1.18, "right", 30, 0.95, true),
+        (Pinch, 0, 0.85, "right", 60, 1.2, false),
+        (Pinch, 1, 1.18, "left", 120, 0.95, false),
+    ]);
 }
 
 #[test]
