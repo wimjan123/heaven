@@ -33,6 +33,32 @@ pub struct Shell {
     rings: Vec<Ring>,
     /// How thick each thigh is.
     thighs: [f32; 2],
+    /// The middle of her head at rest and half of its size.
+    head: Option<(Vec3, Vec3)>,
+}
+
+/// Where on somebody a hand is: which way from the middle, as if that body were round, and how far it is off the skin, in metres.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spot {
+    /// How high on the trunk, from 0 at the hips to 1 at the shoulders, the way to the left and ahead, and how far off.
+    pub trunk: Option<(f32, Vec2, f32)>,
+    /// The way from the middle of the head, on the axes of a head at rest, and how far off.
+    pub head: Option<(Vec3, f32)>,
+}
+
+/// How much a hand so far off somebody belongs to that spot.
+fn belongs(off: f32) -> f32 {
+    let far = ((off - 0.03) / 0.16).clamp(0.0, 1.0);
+    1.0 - far * far * (3.0 - 2.0 * far)
+}
+
+impl Spot {
+    /// The way out of her for an arm whose hand is there, on her own axes at rest, and nothing for one that is nowhere near.
+    fn leans(&self) -> Vec3 {
+        let trunk = self.trunk.map_or(Vec3::ZERO, |(_, way, off)| Vec3::new(way.x, -way.y, 0.0) * belongs(off));
+        let head = self.head.map_or(Vec3::ZERO, |(way, off)| way * belongs(off));
+        if head.length() > trunk.length() { head } else { trunk }
+    }
 }
 
 /// How deep a point is in something, and which way is out.
@@ -61,16 +87,18 @@ impl Shell {
         // Each ring goes along with the bone that is below it.
         let carries = |z: f32| *trunk.iter().rev().find(|it| high(**it) <= z).unwrap_or(&human.pelvis);
         let mut rings = around(&body, &carries);
-        rings.extend(around(&head, &|_| human.head()));
+        let (min, max) = head.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(min, max), it| (min.min(*it), max.max(*it)));
+        let head = (head.len() > 20).then(|| ((min + max) / 2.0, (max - min) / 2.0));
+        rings.retain(|it| it.far.iter().all(|it| *it > 0.0));
         let thick = |mut it: Vec<f32>| {
             it.sort_by(f32::total_cmp);
             it.get(it.len() * 9 / 10).copied().unwrap_or(0.0)
         };
-        Self { rings, thighs: thighs.map(thick) }
+        Self { rings, thighs: thighs.map(thick), head }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rings.is_empty()
+        self.rings.is_empty() && self.head.is_none()
     }
 
     /// The ring that a point is beside, with the turn of that one and the point against its middle.
@@ -84,12 +112,11 @@ impl Shell {
         all.filter(|it| it.2.z.abs() <= STEP).min_by(|a, b| a.2.z.abs().total_cmp(&b.2.z.abs()))
     }
 
-    /// How deep a point with this much around it is in her, where it is the deepest. `leans` is where the hand of that arm is: before her or
-    /// behind her, on her own axes, and nothing for a hand at her side.
-    fn deep(&self, human: &Human, posed: &Posed, at: Vec3, thick: f32, leans: Vec2) -> Option<Deep> {
+    /// How deep a point with this much around it is in her, where it is the deepest. `leans` is the way out for that arm, on her own axes.
+    fn deep(&self, human: &Human, posed: &Posed, at: Vec3, thick: f32, leans: Vec3) -> Option<Deep> {
         let ring = self.beside(human, posed, at).map(|(ring, turn, local)| {
             let flat = local.truncate();
-            let way = (flat.normalize_or(Vec2::NEG_Y) * 0.35 + leans).normalize_or(Vec2::NEG_Y);
+            let way = (flat.normalize_or(Vec2::NEG_Y) * (1.1 - leans.truncate().length()).max(0.1) + leans.truncate()).normalize_or(Vec2::NEG_Y);
             // Along that way until it is out.
             let mut goes = 0.0;
             for _ in 0..12 {
@@ -108,52 +135,177 @@ impl Shell {
             let off = at - from.lerp(to, share);
             (self.thighs[side] + thick - off.length(), off.normalize_or(Vec3::NEG_Y))
         });
-        ring.into_iter().chain(thighs).filter(|it| it.0 > 0.0).max_by(|a, b| a.0.total_cmp(&b.0))
+        let head = self.head.map(|(middle, half)| {
+            let turn = human.turned(posed, human.head());
+            let local = turn.conjugate() * (at - self.head_at(human, posed, middle));
+            let half = half + Vec3::splat(thick);
+            let inside = (local / half).length();
+            let way = (local.normalize_or(Vec3::NEG_Y) * (1.1 - leans.length()).max(0.1) + leans).normalize_or(Vec3::NEG_Y);
+            // Where the line along that way leaves the round of her head.
+            let (a, b, c) = ((way / half).length_squared(), (way / half).dot(local / half), inside * inside - 1.0);
+            let goes = if inside < 1.0 { ((b * b - a * c).max(0.0).sqrt() - b) / a } else { 0.0 };
+            (goes, turn * way)
+        });
+        ring.into_iter().chain(thighs).chain(head).filter(|it| it.0 > 0.0).max_by(|a, b| a.0.total_cmp(&b.0))
     }
 
-    /// An arm that lies across her goes out to the front with its hand, or to the back, and not around her side.
-    fn leans(&self, human: &Human, posed: &Posed, side: usize) -> Vec2 {
-        let hand = human.fingers[side][2].first().map_or(posed.bone(human.arm[side].end).at, |it| posed.bone(*it).at);
-        let Some((ring, _, local)) = self.beside(human, posed, hand) else { return Vec2::ZERO };
-        let wide = ring.far(Vec2::new(local.x, 0.0).normalize_or(Vec2::X)).max(0.01);
-        let across = 1.0 - ((local.x.abs() / wide - 0.75) / 0.4).clamp(0.0, 1.0);
-        Vec2::Y * if local.y > 0.03 { across } else { -across }
+    fn head_at(&self, human: &Human, posed: &Posed, middle: Vec3) -> Vec3 {
+        let bone = human.head();
+        posed.bone(bone).at + human.turned(posed, bone) * (middle - human.still.bone(bone).at)
+    }
+
+    /// Where a palm has to be to lie on the same spot of her, and how much it belongs there.
+    pub fn find(&self, human: &Human, posed: &Posed, spot: &Spot) -> Option<(Vec3, f32)> {
+        let trunk = spot.trunk.and_then(|(high, way, off)| {
+            let shoulders = (posed.bone(human.arm[LEFT].root).at + posed.bone(human.arm[RIGHT].root).at) / 2.0;
+            let (ring, turn, local) = self.beside(human, posed, human.hips(posed).lerp(shoulders, high))?;
+            let middle = human.hips(posed).lerp(shoulders, high) - turn * local.truncate().extend(0.0);
+            // As wide and as deep as she is there, and exactly on her.
+            let (wide, deep) = (ring.far(Vec2::X * way.x.signum()), ring.far(Vec2::NEG_Y * way.y.signum()));
+            let out = Vec2::new(way.x * wide, -way.y * deep).normalize_or(Vec2::NEG_Y);
+            // Above the shoulders and below the hips there is nothing to lie on.
+            let fits = ((high + 0.3) / 0.15).clamp(0.0, 1.0) * ((1.12 - high) / 0.15).clamp(0.0, 1.0);
+            Some((middle + turn * (out * (ring.far(out) + PALM + off)).extend(0.0), belongs(off) * fits))
+        });
+        let head = spot.head.zip(self.head).map(|((way, off), (middle, half))| {
+            let on = way * half;
+            let out = on + on.normalize_or(way) * (PALM + off);
+            (self.head_at(human, posed, middle) + human.turned(posed, human.head()) * out, belongs(off))
+        });
+        match (trunk, head) {
+            (Some(a), Some(b)) if a.1 + b.1 > 1e-4 => Some(((a.0 * a.1 + b.0 * b.1) / (a.1 + b.1), a.1.max(b.1))),
+            (a, b) => a.or(b),
+        }
+        .filter(|it| it.1 > 1e-4)
     }
 
     /// Brings both arms out of her. A hand that lay on somebody's belly lies on hers.
-    pub fn clear(&self, human: &Human, pose: &mut Pose, posed: &mut Posed) {
+    pub fn clear(&self, human: &Human, pose: &mut Pose, posed: &mut Posed, spots: &[Spot; 2]) {
+        for side in [LEFT, RIGHT] {
+            self.aside(human, pose, posed, side, &spots[side]).apply(human, pose, posed, side);
+        }
+    }
+
+    /// The rings where they are in a pose, for whoever asks a lot about it.
+    fn stand(&self, human: &Human, posed: &Posed) -> Vec<(Vec3, Quat, &Ring)> {
+        self.rings
+            .iter()
+            .map(|ring| {
+                let turn = human.turned(posed, ring.bone);
+                (posed.bone(ring.bone).at + turn * (ring.at - human.still.bone(ring.bone).at), turn.conjugate(), ring)
+            })
+            .collect()
+    }
+
+    /// What it costs to turn an elbow by each of [`turns`] around the line from the shoulder to the wrist, by how deep that arm is in her then.
+    pub(crate) fn costs(&self, human: &Human, posed: &Posed, side: usize) -> [f32; TURNS] {
+        let rings = self.stand(human, posed);
+        let thighs = [LEFT, RIGHT].map(|side| human.leg[side].joints(posed));
+        let deep = |at: Vec3, thick: f32| {
+            let beside = rings.iter().map(|(middle, back, ring)| (*ring, *back * (at - *middle))).filter(|it| it.1.z.abs() <= STEP);
+            let nearest = beside.min_by(|a, b| a.1.z.abs().total_cmp(&b.1.z.abs()));
+            let ring = nearest.map_or(0.0, |(ring, local)| ring.far(local.truncate().normalize_or(Vec2::NEG_Y)) + thick - local.truncate().length());
+            let leg = |side: usize| {
+                let [from, to, _] = thighs[side];
+                let share = ((at - from).dot(to - from) / from.distance_squared(to)).clamp(0.2, 1.0);
+                if self.thighs[side] > 0.0 { self.thighs[side] + thick - at.distance(from.lerp(to, share)) } else { 0.0 }
+            };
+            ring.max(leg(LEFT)).max(leg(RIGHT)).max(0.0)
+        };
+        let [shoulder, elbow, wrist] = human.arm[side].joints(posed);
+        let line = (wrist - shoulder).normalize_or(Vec3::NEG_Z);
+        std::array::from_fn(|index| {
+            let turn = turns(index);
+            let elbow = shoulder + Quat::from_axis_angle(line, turn) * (elbow - shoulder);
+            let points = [(shoulder.lerp(elbow, 0.75), ELBOW), (elbow, ELBOW), (elbow.lerp(wrist, 0.35), ARM), (elbow.lerp(wrist, 0.7), ARM)];
+            let inside: f32 = points.into_iter().map(|(at, thick)| (deep(at, thick) / 0.01).powi(2)).sum();
+            inside + (turn / 0.7).powi(2)
+        })
+    }
+
+    /// How far a wrist has to go to bring what is the deepest in her of its arm and its hand out, on the axes of her chest. `spot` is where that
+    /// hand is on whoever performs, which says the way.
+    pub(crate) fn push(&self, human: &Human, posed: &Posed, side: usize, spot: &Spot) -> Vec3 {
+        let [_, elbow, wrist] = human.arm[side].joints(posed);
+        let way = spot.leans();
+        let tips = human.fingers[side].iter().filter_map(|it| it.last()).map(|bone| (posed.bone(*bone).at, TIP, 1.0));
+        let knuckles = human.fingers[side].iter().filter_map(|it| it.iter().rev().nth(2)).map(|bone| (posed.bone(*bone).at, PALM, 1.0));
+        // The nearer to the elbow, the further the wrist has to go to bring a point out. An arm that is too short to go around her comes out where
+        // the elbow is, and its hand less far around.
+        let arm = [(0.7, ARM), (1.0, WRIST)].map(|(share, thick)| (elbow.lerp(wrist, share), thick, share));
+        let bend = [(0.0, ELBOW, 0.5), (0.35, ARM, 0.65)].map(|(at, thick, share)| (elbow.lerp(wrist, at), thick, share, Vec3::ZERO));
+        let deepest = arm
+            .into_iter()
+            .chain(knuckles)
+            .chain(tips)
+            .map(|(at, thick, share)| (at, thick, share, way))
+            .chain(bend)
+            .filter_map(|(at, thick, share, way)| self.deep(human, posed, at, thick, way).map(|(deep, out)| (deep, out / share)))
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        deepest.filter(|it| it.0 > 1e-3).map_or(Vec3::ZERO, |(deep, out)| human.turned(posed, human.chest()).conjugate() * out * deep)
+    }
+
+    /// How an arm of this one moment goes out of her.
+    fn aside(&self, human: &Human, pose: &Pose, posed: &Posed, side: usize, spot: &Spot) -> Aside {
+        let mut out = Aside::default();
         if self.is_empty() {
+            return out;
+        }
+        for _ in 0..4 {
+            let (mut pose, mut posed) = (pose.clone(), posed.clone());
+            Aside { elbow: 0.0, ..out }.apply(human, &mut pose, &mut posed, side);
+            // All of the good ways together and not the best one, so that it never leaps from one to another.
+            let costs = self.costs(human, &posed, side);
+            let least = costs.iter().copied().fold(f32::INFINITY, f32::min);
+            let weights = costs.map(|it| (least - it).exp());
+            out.elbow = weights.iter().enumerate().map(|(index, it)| turns(index) * it).sum::<f32>() / weights.iter().sum::<f32>();
+            Aside { wrist: Vec3::ZERO, ..out }.apply(human, &mut pose, &mut posed, side);
+            let push = self.push(human, &posed, side, spot);
+            if push == Vec3::ZERO {
+                break;
+            }
+            out.wrist += push;
+        }
+        out
+    }
+}
+
+/// So many ways in which an elbow can turn, and by how many radians each is.
+pub(crate) const TURNS: usize = 33;
+pub(crate) fn turns(index: usize) -> f32 {
+    (index as f32 - (TURNS / 2) as f32) * 0.125
+}
+
+/// How an arm goes aside: where its wrist goes on the axes of her chest, and by how many radians its elbow goes around the line from the
+/// shoulder to the wrist.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Aside {
+    pub(crate) wrist: Vec3,
+    pub(crate) elbow: f32,
+}
+
+impl Aside {
+    pub fn apply(&self, human: &Human, pose: &mut Pose, posed: &mut Posed, side: usize) {
+        if self.size() < 1e-5 {
             return;
         }
-        for side in [LEFT, RIGHT] {
-            let limb = human.arm[side];
-            let leans = self.leans(human, posed, side);
-            for _ in 0..6 {
-                let [shoulder, elbow, wrist] = limb.joints(posed);
-                if let Some((deep, out)) = self.deep(human, posed, elbow, ELBOW, Vec2::ZERO).filter(|it| it.0 > 1e-3) {
-                    let turn = Quat::from_rotation_arc((elbow - shoulder).normalize_or(Vec3::NEG_Z), (elbow + out * deep - shoulder).normalize_or(Vec3::NEG_Z));
-                    let hand = posed.bone(limb.end).turn;
-                    human.stand(pose, posed, limb.root, turn * posed.bone(limb.root).turn);
-                    pose.place(&human.skeleton, posed);
-                    human.stand(pose, posed, limb.end, hand);
-                    pose.place(&human.skeleton, posed);
-                    continue;
-                }
-                let tips = human.fingers[side].iter().filter_map(|it| it.last()).map(|bone| (posed.bone(*bone).at, TIP, 1.0));
-                let knuckles = human.fingers[side].iter().filter_map(|it| it.iter().rev().nth(2)).map(|bone| (posed.bone(*bone).at, PALM, 1.0));
-                // The nearer to the elbow, the further the wrist has to go to bring a point out.
-                let arm = [(0.35, ARM), (0.7, ARM), (1.0, WRIST)].map(|(share, thick)| (elbow.lerp(wrist, share), thick, share.max(0.5)));
-                let deepest = arm
-                    .into_iter()
-                    .chain(knuckles)
-                    .chain(tips)
-                    .filter_map(|(at, thick, share)| self.deep(human, posed, at, thick, leans).map(|(deep, out)| (deep, out / share)))
-                    .max_by(|a, b| a.0.total_cmp(&b.0));
-                let Some((deep, out)) = deepest.filter(|it| it.0 > 1e-3) else { break };
-                let turn = posed.bone(limb.end).turn;
-                limb.reach(&human.skeleton, pose, posed, wrist + out * deep, turn);
+        let limb = human.arm[side];
+        let hand = *posed.bone(limb.end);
+        limb.reach(&human.skeleton, pose, posed, hand.at + human.turned(posed, human.chest()) * self.wrist, hand.turn);
+        if self.elbow.abs() > 1e-5 {
+            let [shoulder, _, wrist] = limb.joints(posed);
+            let turn = Quat::from_axis_angle((wrist - shoulder).normalize_or(Vec3::NEG_Z), self.elbow);
+            let turns = [turn * posed.bone(limb.root).turn, turn * posed.bone(limb.middle).turn, hand.turn];
+            for (bone, turn) in [limb.root, limb.middle, limb.end].into_iter().zip(turns) {
+                human.stand(pose, posed, bone, turn);
+                pose.place(&human.skeleton, posed);
             }
         }
+    }
+
+    /// Metres, about.
+    pub fn size(&self) -> f32 {
+        self.wrist.length() + self.elbow.abs() * 0.25
     }
 }
 
@@ -202,12 +354,12 @@ fn around(points: &[Vec3], bone: &dyn Fn(f32) -> u16) -> Vec<Ring> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{AHEAD, mannequin};
 
     /// A trunk that is 0.36 m wide and 0.3 m deep and sticks out more in front, with thighs and a head.
-    fn dressed(human: &Human) -> Shell {
+    pub(crate) fn dressed(human: &Human) -> Shell {
         let high = |bone: u16| human.still.bone(bone).at;
         let (low, top) = (high(human.pelvis).z - 0.12, high(human.chest()).z + 0.12);
         let mut points = Vec::new();
@@ -226,10 +378,10 @@ mod tests {
         Shell::of(human, points)
     }
 
-    fn deepest(shell: &Shell, human: &Human, posed: &Posed, side: usize) -> f32 {
+    pub(crate) fn deepest(shell: &Shell, human: &Human, posed: &Posed, side: usize) -> f32 {
         let [_, elbow, wrist] = human.arm[side].joints(posed);
         let points = (0..=4).map(|it| elbow.lerp(wrist, it as f32 / 4.0)).chain(human.fingers[side].iter().flatten().map(|it| posed.bone(*it).at));
-        points.filter_map(|at| shell.deep(human, posed, at, 0.0, Vec2::ZERO)).map(|it| it.0).fold(0.0, f32::max)
+        points.filter_map(|at| shell.deep(human, posed, at, 0.0, Vec3::ZERO)).map(|it| it.0).fold(0.0, f32::max)
     }
 
     #[test]
@@ -243,6 +395,8 @@ mod tests {
                 belly + Vec3::X * 0.12 - Vec3::Z * 0.1,
                 human.still.bone(human.head()).at + AHEAD * 0.06 + Vec3::Z * 0.08,
             ];
+            let trunk = |x: f32, y: f32| Spot { trunk: Some((0.4, Vec2::new(x, y), 0.0)), head: None };
+            let spots = [trunk(0.0, 1.0), trunk(1.0, 0.0), Spot { head: Some((AHEAD, 0.0)), trunk: None }];
             for (index, goal) in goals.into_iter().enumerate() {
                 for turn in [Quat::IDENTITY, Quat::from_rotation_z(0.8) * Quat::from_rotation_x(0.3)] {
                     let mut pose = human.skeleton.rest();
@@ -255,7 +409,7 @@ mod tests {
                     let (was, before) = (deepest(&shell, &human, &posed, LEFT), posed.bone(limb.end).at);
                     assert!(was > 0.02, "goal {index} is in her: {was}");
                     let right = posed.bone(human.arm[RIGHT].end).at;
-                    shell.clear(&human, &mut pose, &mut posed);
+                    shell.clear(&human, &mut pose, &mut posed, &[spots[index], Spot::default()]);
                     let after = deepest(&shell, &human, &posed, LEFT);
                     assert!(after < 0.006, "goal {index}: still {after} m in her");
                     assert!(posed.bone(limb.end).at.distance(before) < was * 3.0 + 0.09, "goal {index}: no further than it has to");
@@ -281,9 +435,9 @@ mod tests {
             human.arm[side].reach(&human.skeleton, &mut pose, &mut posed, at + (out + AHEAD) * 0.35, turn);
         }
         let before = pose.clone();
-        shell.clear(&human, &mut pose, &mut posed);
+        shell.clear(&human, &mut pose, &mut posed, &[Spot::default(); 2]);
         assert_eq!(pose, before);
-        Shell::default().clear(&human, &mut pose, &mut posed);
+        Shell::default().clear(&human, &mut pose, &mut posed, &[Spot::default(); 2]);
         assert_eq!(pose, before);
     }
 }

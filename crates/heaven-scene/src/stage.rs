@@ -213,6 +213,8 @@ pub struct Stage {
     room: Option<Room>,
     /// The outside of whoever performs, in what she wore then.
     shell: Option<(usize, Vec<(String, bool)>, Shell)>,
+    /// The recording that somebody plays, worked out for her in what she wears.
+    take: Option<(usize, Arc<heaven_clip::Seen>, Vec<(String, bool)>, heaven_anim::Take)>,
     /// The second of the strip in which she did so last.
     reacted: f64,
     /// What is in his hands. Then he has a body here as well, without a head.
@@ -553,6 +555,7 @@ impl Stage {
             studio: None,
             room: None,
             shell: None,
+            take: None,
             reacted: 0.0,
             carry: None,
             stride: None,
@@ -1253,7 +1256,7 @@ impl Stage {
         let Some((index, about)) = self.plan.cast().enumerate().find(|(_, it)| it.name == live.who) else { return };
         let person = &mut self.moment.people[index];
         live.lay(self.plan.controls(), &mut person.face);
-        if live.head.is_none() && live.body.is_none() || person.body.is_empty() {
+        if live.head.is_none() && live.body.is_none() && live.acted.is_none() || person.body.is_empty() {
             return;
         }
         self.built.resize_with(self.plan.cast().len(), || None);
@@ -1262,7 +1265,7 @@ impl Stage {
         let human = &built.human;
         let walks = live.body.as_ref().filter(|it| it.is_there() && it.has_legs());
         // Whoever walks away from her chair is not carried back to it by the scene that goes on.
-        if let Some(from) = live.from.filter(|it| walks.is_some_and(|it| it.at.is_some()) && self.plan.place_at(*it) == self.was) {
+        if let Some(from) = live.from.filter(|it| (live.acted.is_some() || walks.is_some_and(|it| it.at.is_some())) && self.plan.place_at(*it) == self.was) {
             let then = std::mem::take(&mut self.plan.at(from).people[index].body);
             if !then.is_empty() {
                 person.body = then;
@@ -1271,11 +1274,32 @@ impl Stage {
         let before = built.pose(&person.body);
         let mut pose = before.clone();
         let staged = human.place(&pose);
-        live.pose(human, &mut pose);
-        let mut posed = human.place(&pose);
         let body = self.bodies[index].as_ref();
-        if let Some(walks) = walks {
-            let lift = body.map_or(0.0, Body::lift);
+        let lift = body.map_or(0.0, Body::sole);
+        let worn: Vec<_> =
+            body.iter().flat_map(|it| &it.person.worn).filter(|it| it.visible && it.hangs.is_none()).map(|it| (it.asset.clone(), it.head)).collect();
+        if (live.body.is_some() || live.acted.is_some()) && self.shell.as_ref().is_none_or(|it| it.0 != index || it.1 != worn) {
+            let shell = self.people.shell(human, &worn);
+            self.shell = Some((index, worn.clone(), shell));
+        }
+        let none = Shell::default();
+        let shell = self.shell.as_ref().filter(|it| it.0 == index).map_or(&none, |it| &it.2);
+        if let Some(acted) = &live.acted {
+            if self.take.as_ref().is_none_or(|it| it.0 != index || !Arc::ptr_eq(&it.1, &acted.seen) || it.2 != worn) {
+                let rows: Vec<_> = acted.seen.rows.iter().map(|it| (it.1, it.2)).collect();
+                self.take = Some((index, acted.seen.clone(), worn, heaven_anim::act(human, &rows, acted.seen.fps, lift, shell)));
+            }
+            let Some((.., take)) = &self.take else { return };
+            take.fill((acted.second - acted.seen.rows[0].0).max(0.0) as f32, &mut pose);
+            if !acted.walks {
+                let hips = human.hips(&human.place(&pose)) - human.hips(&human.still);
+                human.shift(&mut pose, -hips.with_z(0.0));
+            }
+        } else {
+            live.pose(human, &mut pose, shell);
+        }
+        let mut posed = human.place(&pose);
+        if walks.is_some() || live.acted.is_some() {
             // As high as she was staged, unless the ground of the place says otherwise.
             let low = heaven_anim::repair::shoes(&staged, human, lift).iter().flatten().map(|it| it.z).fold(f32::INFINITY, f32::min);
             let place = self.next.iter().position(|it| it.name == self.was).map_or(0, |it| it + 1);
@@ -1288,19 +1312,22 @@ impl Stage {
                 });
                 found.map_or(low, |it| it.high)
             };
-            walks.tread(human, &mut pose, &mut posed, lift, &ground);
+            if live.acted.is_some() {
+                // She begins where she was staged, the way that she faced there.
+                let faces = heaven_anim::heading(human.turned(&staged, human.pelvis) * heaven_anim::AHEAD);
+                let from = human.hips(&staged) - Quat::from_rotation_z(faces) * human.hips(&human.still);
+                pose = heaven_anim::placed(human, &pose, from.with_z(low), faces);
+                if let Some(head) = live.head {
+                    crate::performed::turn(human, &mut pose, head);
+                }
+                pose.place(&human.skeleton, &mut posed);
+                heaven_anim::over(human, &mut pose, &mut posed, low, &ground);
+            } else if let Some(walks) = walks {
+                walks.tread(human, &mut pose, &mut posed, lift, &ground);
+            }
         }
-        if live.body.is_some()
-            && let Some(body) = body
-        {
-            let worn: Vec<_> = body.person.worn.iter().filter(|it| it.visible && it.hangs.is_none()).map(|it| (it.asset.clone(), it.head)).collect();
-            if self.shell.as_ref().is_none_or(|it| it.0 != index || it.1 != worn) {
-                let shell = self.people.shell(human, &worn);
-                self.shell = Some((index, worn, shell));
-            }
-            if let Some((.., shell)) = &self.shell {
-                shell.clear(human, &mut pose, &mut posed);
-            }
+        if let Some(body) = live.body.as_ref().filter(|_| live.acted.is_none()) {
+            shell.clear(human, &mut pose, &mut posed, &body.spots());
         }
         built.put(&pose, &before, &mut person.body);
     }
@@ -1336,7 +1363,7 @@ impl Stage {
             person.present = true;
             if let Some(built) = &self.built[index] {
                 let human = &built.human;
-                let lift = self.bodies[index].as_ref().map_or(0.0, Body::lift);
+                let lift = self.bodies[index].as_ref().map_or(0.0, Body::sole);
                 // The floor and the side from which one looks are those with which she began, so that one sees her walk, turn and jump.
                 let from = self.performed.as_ref().and_then(|it| it.from).filter(|it| self.plan.place_at(*it) == self.was);
                 let began = from.map(|it| std::mem::take(&mut self.plan.at(it).people[index].body)).filter(|it| !it.is_empty());
@@ -1350,7 +1377,7 @@ impl Stage {
             let switches = worn.iter().filter(|it| it.who == who.as_str()).filter_map(|it| Some((it.switch, it.state?))).collect();
             room.fill(studio, feet, faces, frame);
             if let Some(body) = &mut self.bodies[index] {
-                body.stand(person, &switches, None, passed, frame);
+                body.stand(person, &switches, Some(frame.camera.eye), passed, frame);
             }
         } else {
             room.fill(studio, feet, faces, frame);

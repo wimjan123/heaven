@@ -18,7 +18,7 @@ use heaven_gpu::Gpu;
 use heaven_play::{Host, Session, Shot};
 use heaven_render::{Camera, Frame, Readbacks};
 use heaven_scene::{
-    Atlas, Performed, Studio, Watched,
+    Acted, Atlas, Performed, Studio, Watched,
     plan::{Moment, Plan, View},
 };
 use rune::Waker;
@@ -49,6 +49,8 @@ pub struct Live {
     pub body: Option<Arc<Watched>>,
     /// The second of the scene at which she began, when it is known.
     pub from: Option<f64>,
+    /// A recording that was solved, which the engine works out as a whole.
+    pub acted: Option<Acted>,
 }
 
 impl Live {
@@ -62,7 +64,7 @@ impl Live {
         });
         // The same way around as the reader of recordings has it.
         let head = self.face.as_ref().map(|it| Quat::from_euler(EulerRot::ZXY, it.head[0], -it.head[1], it.head[2]));
-        Performed { who: self.who.clone(), curves, head, body: self.body.as_deref().copied(), from: self.from }
+        Performed { who: self.who.clone(), curves, head, body: self.body.as_deref().copied(), from: self.from, acted: self.acted.clone() }
     }
 }
 

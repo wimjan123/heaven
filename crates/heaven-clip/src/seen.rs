@@ -40,6 +40,8 @@ pub(crate) fn is(about: &serde_json::Value) -> bool {
     about["frames"][0]["world"].is_array()
 }
 
+/// How much lower the tip of a nose is for a live camera, for each metre that it is ahead of the ears.
+const NOSE: f32 = 0.25;
 /// The heels and toes, whose lowest is where a body begins.
 const SOLES: std::ops::Range<usize> = 29..33;
 
@@ -82,6 +84,8 @@ impl Row {
     /// Still in metres.
     fn watched(&self, first: Vec2) -> Result<(f64, Watched, Touch)> {
         let mut out = Watched::seen(&self.world, |_| 1.0).context("not the 33 points of a body")?;
+        // This finder has the tip of a nose as high as the ears, and the one for a live camera has it lower.
+        out.points[0].z -= NOSE * (out.points[0] - (out.points[7] + out.points[8]) / 2.0).truncate().length();
         ensure!(self.hips.is_finite() && self.at.is_finite(), "a place that is no number");
         out.hands = std::array::from_fn(|side| Fingers::seen(self.hands.get(side)?));
         out.at = Some((self.hips.truncate() - first).extend(0.0));

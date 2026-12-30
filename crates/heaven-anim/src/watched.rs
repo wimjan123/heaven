@@ -7,7 +7,7 @@ mod fingers;
 
 pub use fingers::{Fingers, HAND_POINTS};
 
-use crate::{AHEAD, Human, LEFT, Limb, Pose, Posed, RIGHT, heading, repair::shoes};
+use crate::{AHEAD, Human, LEFT, Limb, Pose, Posed, RIGHT, Shell, heading, repair::shoes, shell::Spot};
 
 /// What MediaPipe Pose and those like it find.
 pub const POINTS: usize = 33;
@@ -153,6 +153,11 @@ impl Watched {
 
     /// Brings a staged pose into this one. `head` is how the head is turned against somebody who looks straight ahead, when anybody knows.
     pub fn lay(&self, human: &Human, pose: &mut Pose, head: Option<Quat>) {
+        self.lay_on(human, pose, head, &Shell::default());
+    }
+
+    /// The same on somebody of whom it is known how large she is, so that a hand on a hip, a belly or a cheek lies on hers.
+    pub fn lay_on(&self, human: &Human, pose: &mut Pose, head: Option<Quat>, shell: &Shell) {
         if !self.is_there() {
             return;
         }
@@ -196,7 +201,9 @@ impl Watched {
                 // The hand itself says better how it is turned, for as long as the camera sees it.
                 let whole = fingers.and_then(|it| Some((within(lower, it.hand(human, side)?, WHOLE), it.sure.clamp(0.0, 1.0))));
                 set(human, pose, &mut posed, human.arm[side].end, whole.map_or(hand, |(whole, sure)| hand.slerp(whole, sure)));
-                self.touch(human, pose, &mut posed, side, stands);
+                if shell.is_empty() {
+                    self.touch(human, pose, &mut posed, side, stands);
+                }
                 if let Some(fingers) = fingers {
                     fingers.lay(human, pose, &mut posed, side);
                 }
@@ -208,10 +215,80 @@ impl Watched {
                 set(human, pose, &mut posed, human.leg[side].end, foot.map_or(lower, |it| within(lower, it, FOOT)));
             }
         }
+        if !shell.is_empty() {
+            self.hands_on(human, pose, &mut posed, shell);
+        }
         // She walks from where she was staged. When nobody knows how high she is, one foot is on the ground.
         let off = self.off.unwrap_or(0.0) * human.leg_length();
         let went = Quat::from_rotation_z(heading(stands * AHEAD)) * self.at.unwrap_or_default() * human.leg_length();
         human.shift(pose, Vec3::new(went.x, went.y, if legs { ground + off - lowest(human, &posed) } else { 0.0 }));
+    }
+
+    /// The middle of the knuckles.
+    fn palm(&self, side: usize) -> Vec3 {
+        (self.points[INDEX + side] + self.points[PINKY + side]) / 2.0
+    }
+
+    /// Where each hand is on whoever performs.
+    pub fn spots(&self) -> [Spot; 2] {
+        [LEFT, RIGHT].map(|side| {
+            let mut out = Spot::default();
+            if !self.sees_side(&[WRIST, INDEX, PINKY], side) || !self.sees(SHOULDER) || !self.sees(HIP) {
+                return out;
+            }
+            // For somebody whose size nobody knows, as wide and deep as most are for their shoulders and ears.
+            let (wide, high) = (self.across(SHOULDER).length(), self.up().length());
+            if let Some(turn) = frame(self.across(SHOULDER), self.up()).filter(|_| wide.min(high) > 0.05) {
+                // X to the left, Y up and Z ahead.
+                let local = turn.conjugate() * (self.palm(side) - self.middle(HIP));
+                let round = Vec2::new(local.x / (wide * 0.42), local.z / (wide * 0.33));
+                let far = round.length();
+                if far > 1e-3 {
+                    out.trunk = Some((local.y / high, round / far, Vec2::new(local.x, local.z).length() * (1.0 - 1.0 / far).max(0.0)));
+                }
+            }
+            let ears = self.across(EAR).length();
+            if let Some(turn) = self.looks().filter(|_| ears > 0.05) {
+                let local = turn.conjugate() * (self.palm(side) - self.middle(EAR)) - Vec3::new(0.0, 0.0, ears * 0.25);
+                let round = local / (Vec3::new(0.55, 0.7, 0.85) * ears);
+                let far = round.length();
+                if far > 1e-3 {
+                    out.head = Some((round / far, local.length() * (1.0 - 1.0 / far).max(0.0)));
+                }
+            }
+            out
+        })
+    }
+
+    /// Lays each palm where it was on whoever performs, and two hands that touch each other together.
+    fn hands_on(&self, human: &Human, pose: &mut Pose, posed: &mut Posed, shell: &Shell) {
+        let palm = |posed: &Posed, side: usize| {
+            let root = |finger: usize| human.fingers[side][finger].iter().rev().nth(2).map(|it| posed.bone(*it).at);
+            root(1).zip(root(4)).map_or(posed.bone(human.arm[side].end).at, |(index, pinky)| (index + pinky) / 2.0)
+        };
+        let move_to = |pose: &mut Pose, posed: &mut Posed, side: usize, by: Vec3| {
+            let hand = *posed.bone(human.arm[side].end);
+            human.arm[side].reach(&human.skeleton, pose, posed, hand.at + by, hand.turn);
+        };
+        for (side, spot) in self.spots().into_iter().enumerate() {
+            if let Some((at, much)) = shell.find(human, posed, &spot) {
+                let by = (at - palm(posed, side)) * much;
+                move_to(pose, posed, side, by);
+            }
+        }
+        if !self.sees(INDEX) || !self.sees(PINKY) {
+            return;
+        }
+        let theirs = frame(self.across(SHOULDER), self.up());
+        let hers = frame(posed.bone(human.arm[LEFT].root).at - posed.bone(human.arm[RIGHT].root).at, human.turned(posed, human.chest()) * Vec3::Z);
+        let apart = self.palm(LEFT) - self.palm(RIGHT);
+        let far = ((apart.length() - 0.1) / 0.15).clamp(0.0, 1.0);
+        if let Some((theirs, hers)) = theirs.zip(hers).filter(|_| far < 1.0) {
+            let wanted = hers * theirs.conjugate() * apart;
+            let by = (wanted - (palm(posed, LEFT) - palm(posed, RIGHT))) * (1.0 - far) / 2.0;
+            move_to(pose, posed, LEFT, by);
+            move_to(pose, posed, RIGHT, -by);
+        }
     }
 
     /// Near the trunk and the face it counts where a hand is and not which way the arm goes: folded hands stay folded on somebody with longer
@@ -335,12 +412,15 @@ fn follow(human: &Human, pose: &mut Pose, posed: &mut Posed, limb: &Limb, at: [V
 }
 
 #[cfg(test)]
+pub(crate) use tests::watch as perfect;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mannequin;
 
     /// What a perfect camera would see of a pose.
-    fn watch(human: &Human, pose: &Pose) -> Watched {
+    pub(crate) fn watch(human: &Human, pose: &Pose) -> Watched {
         let posed = human.place(pose);
         let mut points = [Vec3::ZERO; POINTS];
         for side in [LEFT, RIGHT] {

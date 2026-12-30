@@ -1,6 +1,6 @@
 //! A body as a camera finds it: made calm while it comes in, and read back out of a recording.
 
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
 use glam::{Mat3, Quat, Vec3};
@@ -166,7 +166,13 @@ impl Steady {
     }
 }
 
-/// The body of a recording.
+/// The body of a recording that was solved afterwards.
+pub fn solved(path: &Path) -> Result<Arc<heaven_clip::Seen>> {
+    let text = fs::read(path).with_context(|| path.display().to_string())?;
+    Ok(Arc::new(heaven_clip::Seen::read(&text)?))
+}
+
+/// The body of a recording as it was seen live.
 #[derive(Clone, Debug, Default)]
 pub struct Moves(Vec<(f64, Watched)>);
 
@@ -179,12 +185,6 @@ impl Moves {
         let file: File = serde_json::from_slice(&fs::read(path).with_context(|| path.display().to_string())?)?;
         let mut steady = Steady::of(stance);
         Ok(Self(file.frames.iter().filter_map(|it| Some((it.at, steady.step(it.at, it.watched()?)))).collect()))
-    }
-
-    /// The same out of a body that was solved afterwards, which needs no calming.
-    pub fn solved(path: &Path) -> Result<Self> {
-        let text = fs::read(path).with_context(|| path.display().to_string())?;
-        Ok(Self(heaven_clip::Seen::read(&text)?.rows.into_iter().map(|(at, body, _)| (at, body)).collect()))
     }
 
     /// At a second of the recording. None where the camera saw nobody for a while.

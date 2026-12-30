@@ -8,7 +8,7 @@ use std::{
 };
 
 use glam::Vec3;
-use heaven_scene::{Studio, Watched};
+use heaven_scene::{Acted, Studio, Watched};
 use rune::native_surface::NativeSurface;
 use rune::{ClipboardContent, Drag, Key, KeyEvent, Mods, Phase, PointerButton, TextEdit, Tx, Waker, WheelEvent};
 
@@ -80,6 +80,7 @@ pub struct Replay {
     end: u32,
     track: Option<Track>,
     moves: Option<Moves>,
+    solved: Option<Arc<heaven_clip::Seen>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1694,7 +1695,11 @@ impl RegieApp {
         let body = body.map(|it| Arc::new(Watched { at: it.at.filter(|_| self.live_steps), ..it }));
         // A recording goes on from where she was when it began.
         let from = self.replay.as_ref().and_then(|it| Some(f64::from(it.begin) / f64::from(self.plan.as_ref()?.fps.max(1))));
-        (face.is_some() || body.is_some()).then(|| Live { who, face, body, from })
+        let acted = self.replay.as_ref().and_then(|it| {
+            let second = f64::from(frame.saturating_sub(it.begin)) / f64::from(self.plan.as_ref()?.fps.max(1));
+            Some(Acted { seen: it.solved.clone()?, second, walks: self.live_steps })
+        });
+        (face.is_some() || body.is_some() || acted.is_some()).then(|| Live { who, face, body, from, acted })
     }
 
     fn poll_mocap(&mut self, tx: &mut Tx) -> bool {
@@ -1841,13 +1846,10 @@ impl RegieApp {
         }
         let track = take.face.as_ref().map(|it| Track::read(&take.path(&it.file))).transpose();
         let solved = take.solved(self.mocap.home()).filter(|_| !self.rough);
-        let moves = match solved {
-            Some(path) => Some(Moves::solved(&path)),
-            None => take.pose.as_ref().map(|it| Moves::read(&take.path(&it.file), it.stance())),
-        }
-        .transpose();
-        match track.and_then(|track| Ok((track, moves?))) {
-            Ok((track, moves)) => {
+        let moves = take.pose.as_ref().filter(|_| solved.is_none()).map(|it| Moves::read(&take.path(&it.file), it.stance())).transpose();
+        let solved = solved.map(|it| crate::mocap::body::solved(&it)).transpose();
+        match track.and_then(|track| Ok((track, moves?, solved?))) {
+            Ok((track, moves, solved)) => {
                 let frames = (take.seconds * f64::from(take.fps)).round() as u32;
                 self.seek(take.begin, false);
                 if let Some(who) = take.who.filter(|who| self.plan.as_ref().is_some_and(|it| it.people.contains(who))) {
@@ -1856,7 +1858,7 @@ impl RegieApp {
                 if self.mocap_view == MocapView::Camera {
                     self.mocap_view = MocapView::Studio;
                 }
-                self.replay = Some(Replay { id: take.id, begin: take.begin, end: take.begin + frames, track, moves });
+                self.replay = Some(Replay { id: take.id, begin: take.begin, end: take.begin + frames, track, moves, solved });
                 self.toggle_play(tx);
             }
             Err(why) => self.status = format!("De opname is niet te lezen: {why:#}"),

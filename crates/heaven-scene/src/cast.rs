@@ -59,6 +59,18 @@ impl Cast {
     }
 }
 
+/// A bone of a mesh, or the large one that it is named after when her skeleton leaves it out: `thigh_twistCor_02_l` goes along with `thigh_l`.
+fn known(human: &Human, name: &str) -> Option<u16> {
+    let parts: Vec<&str> = name.split('_').collect();
+    let side = parts.last().filter(|it| ["l", "r"].contains(it));
+    human.skeleton.find(name).or_else(|| {
+        (1..parts.len()).rev().find_map(|many| {
+            let short = parts[..many].join("_");
+            side.and_then(|side| human.skeleton.find(&format!("{short}_{side}"))).or_else(|| human.skeleton.find(&short))
+        })
+    })
+}
+
 /// Numbers that lie as 4, 8 or 12 in a row.
 fn rows<'a>(blobs: &'a Blobs, name: &str) -> Result<&'a [u16]> {
     bytemuck::try_cast_slice(blobs.bytes(name)?).map_err(|why| anyhow!("{name}: {why}"))
@@ -79,7 +91,7 @@ fn outside(human: &Human, blobs: &Blobs, head: bool, out: &mut Vec<(u16, Vec3)>)
         .bones
         .iter()
         .map(|name| {
-            let mut bone = human.skeleton.find(name)?;
+            let mut bone = known(human, name)?;
             while !ends(bone) {
                 bone = human.skeleton.parent(bone)?;
             }
@@ -180,10 +192,20 @@ impl People for Cast {
 
 #[cfg(test)]
 mod tests {
-    use heaven_anim::{AHEAD, LEFT, mannequin};
+    use heaven_anim::{AHEAD, LEFT, Spot, mannequin};
     use heaven_asset::blob::Writer;
 
     use super::*;
+
+    #[test]
+    fn small_bones_go_along_with_the_large_one_that_they_are_named_after() {
+        let human = mannequin::human();
+        let find = |name: &str| known(&human, name).map(|it| human.skeleton.names()[usize::from(it)].as_str());
+        assert_eq!(
+            ["thigh_l", "thigh_twistCor_02_l", "thigh_out_r", "spine_02_latissimus_l", "FACIAL_C_Jaw"].map(find),
+            [Some("thigh_l"), Some("thigh_l"), Some("thigh_r"), Some("spine_02"), None]
+        );
+    }
 
     /// A coat as the store packs it, with 8 weights for each point and a bone in it that hangs on a large one.
     #[test]
@@ -214,7 +236,7 @@ mod tests {
         let mut posed = human.place(&pose);
         let (limb, turn) = (human.arm[LEFT], posed.bone(human.arm[LEFT].end).turn);
         limb.reach(&human.skeleton, &mut pose, &mut posed, belly + AHEAD * 0.05, turn);
-        shell.clear(&human, &mut pose, &mut posed);
+        shell.clear(&human, &mut pose, &mut posed, &[Spot { trunk: Some((0.4, Vec2::Y, 0.0)), head: None }; 2]);
         assert!((posed.bone(limb.end).at - belly).dot(AHEAD) > 0.17, "before the coat and not in it: {}", posed.bone(limb.end).at - belly);
     }
 }
