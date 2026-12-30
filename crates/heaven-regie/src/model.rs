@@ -10,8 +10,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use glam::{Quat, Vec3};
-use heaven_render::{Camera, Quality, Settle};
+use glam::{Mat3, Quat, Vec3};
+use heaven_render::{Camera, Lens, Quality, Settle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -73,7 +73,14 @@ impl Preview {
     }
 }
 
+/// Aperture and metres to what is sharp, for a shot that has no lens of its own.
+const PLAIN_LENS: Lens = Lens { fstop: 2.8, focus: 3.0 };
+/// How near and how far a lens can be sharp, in metres.
+const FOCUS: std::ops::RangeInclusive<f32> = 0.1..=1000.0;
+const FSTOP: std::ops::RangeInclusive<f32> = 0.7..=32.0;
+
 /// Camera offset relative to the original shot's axes (metres and degrees, pan right, tilt up).
+/// As a step on top of another one, `focus` counts in tenths of the distance and `fstop` in thirds of a stop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Adjustment {
@@ -91,15 +98,42 @@ pub struct Adjustment {
     pub roll: f32,
     #[serde(skip_serializing_if = "is_zero")]
     pub fov: f32,
+    /// Metres from this camera to what is sharp. 0 keeps sharp what the shot has sharp, also from another spot.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub focus: f32,
+    /// 0 keeps the aperture of the shot.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub fstop: f32,
+    /// The camera stands still, and everything above counts from here. None moves along with the shot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub still: Option<Stand>,
+}
+
+/// Where the camera of a shot was in one of its frames.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stand {
+    pub frame: u32,
+    pub pose: CameraPose,
 }
 
 fn is_zero(v: &f32) -> bool {
     *v == 0.0
 }
 
+/// The number as it is written, without the digits that only a wider float has.
+fn exact(v: f32) -> Value {
+    json!(v.to_string().parse::<f64>().unwrap_or(f64::from(v)))
+}
+
+/// To one part in `parts`, and never to minus zero.
+fn round(v: f32, parts: f32) -> f32 {
+    let n = (v * parts).round() / parts;
+    if n == 0.0 { 0.0 } else { n }
+}
+
 impl Adjustment {
     pub fn is_empty(&self) -> bool {
-        self.right == 0.0 && self.forward == 0.0 && self.up == 0.0 && self.pan == 0.0 && self.tilt == 0.0 && self.roll == 0.0 && self.fov == 0.0
+        *self == Self::default()
     }
 
     pub fn offset(&self) -> Vec3 {
@@ -108,15 +142,57 @@ impl Adjustment {
 
     pub fn apply(&self, original: Camera) -> Camera {
         // Translation stays relative to the original shot, even after turning the lens.
+        let eye = original.eye + original.turn * self.offset();
         Camera {
-            eye: original.eye + original.turn * self.offset(),
+            eye,
             turn: original.turn
                 * Quat::from_rotation_z(-self.pan.to_radians())
                 * Quat::from_rotation_x(self.tilt.to_radians())
                 * Quat::from_rotation_y(self.roll.to_radians()),
             width: if self.fov == 0.0 { original.width } else { self.fov.clamp(10.0, 130.0).to_radians() },
-            ..original
+            lens: self.lens(original, eye),
         }
+    }
+
+    fn lens(&self, original: Camera, eye: Vec3) -> Option<Lens> {
+        if original.lens.is_none() && self.focus == 0.0 && self.fstop == 0.0 {
+            return None;
+        }
+        let own = original.lens.unwrap_or(PLAIN_LENS);
+        let focus = if self.focus != 0.0 {
+            self.focus
+        } else if eye == original.eye {
+            own.focus
+        } else {
+            // What the shot looks at stays sharp when the camera goes somewhere else.
+            (original.eye + original.turn * Vec3::Y * own.focus).distance(eye).max(*FOCUS.start())
+        };
+        Some(Lens { fstop: if self.fstop == 0.0 { own.fstop } else { self.fstop }, focus })
+    }
+
+    /// This with a step on top. What still follows the shot goes on from what the camera has now, when it counts from `base`.
+    pub fn moved(&self, step: &Self, base: &CameraPose) -> Self {
+        let mut to = *self;
+        to.right += step.right;
+        to.forward += step.forward;
+        to.up += step.up;
+        to.pan += step.pan;
+        to.tilt += step.tilt;
+        to.roll += step.roll;
+        if step.fov != 0.0 {
+            to.fov = if self.fov == 0.0 { base.fov } else { self.fov } + step.fov;
+        }
+        let lens = self.apply(base.camera()).lens.unwrap_or(PLAIN_LENS);
+        if step.focus != 0.0 {
+            let from = if self.focus == 0.0 { lens.focus } else { self.focus };
+            to.focus = round(from * 1.1_f32.powf(step.focus), 100.0);
+        }
+        if step.fstop != 0.0 {
+            let from = if self.fstop == 0.0 { lens.fstop } else { self.fstop };
+            to.fstop = round(from * 2.0_f32.powf(step.fstop / 3.0), 10.0);
+        }
+        to.clamp();
+        to
     }
 
     /// Rotate a local camera-frame motion vector into the original shot's translation axes.
@@ -136,18 +212,18 @@ impl Adjustment {
         if self.fov != 0.0 {
             self.fov = self.fov.clamp(10.0, 130.0);
         }
+        if self.focus != 0.0 {
+            self.focus = self.focus.clamp(*FOCUS.start(), *FOCUS.end());
+        }
+        if self.fstop != 0.0 {
+            self.fstop = self.fstop.clamp(*FSTOP.start(), *FSTOP.end());
+        }
     }
 
     /// Rounded display/export copy matching the precision used in saved notes.
     pub fn rounded(&self) -> Self {
-        let r3 = |v: f32| {
-            let n = (v * 1000.0).round() / 1000.0;
-            if n == 0.0 { 0.0 } else { n }
-        };
-        let r1 = |v: f32| {
-            let n = (v * 10.0).round() / 10.0;
-            if n == 0.0 { 0.0 } else { n }
-        };
+        let r3 = |v: f32| round(v, 1000.0);
+        let r1 = |v: f32| round(v, 10.0);
         Self {
             right: r3(self.right),
             forward: r3(self.forward),
@@ -156,6 +232,9 @@ impl Adjustment {
             tilt: r1(self.tilt),
             roll: r1(self.roll),
             fov: if self.fov == 0.0 { 0.0 } else { self.fov.round().clamp(10.0, 130.0) },
+            focus: round(self.focus, 100.0),
+            fstop: r1(self.fstop),
+            still: self.still,
         }
     }
 
@@ -163,25 +242,31 @@ impl Adjustment {
         let r = self.rounded();
         let mut map = Map::new();
         if r.right != 0.0 {
-            map.insert("right".into(), json!(r.right));
+            map.insert("right".into(), exact(r.right));
         }
         if r.forward != 0.0 {
-            map.insert("forward".into(), json!(r.forward));
+            map.insert("forward".into(), exact(r.forward));
         }
         if r.up != 0.0 {
-            map.insert("up".into(), json!(r.up));
+            map.insert("up".into(), exact(r.up));
         }
         if r.pan != 0.0 {
-            map.insert("pan".into(), json!(r.pan));
+            map.insert("pan".into(), exact(r.pan));
         }
         if r.tilt != 0.0 {
-            map.insert("tilt".into(), json!(r.tilt));
+            map.insert("tilt".into(), exact(r.tilt));
         }
         if r.roll != 0.0 {
-            map.insert("roll".into(), json!(r.roll));
+            map.insert("roll".into(), exact(r.roll));
         }
         if r.fov != 0.0 {
-            map.insert("fov".into(), json!(r.fov));
+            map.insert("fov".into(), exact(r.fov));
+        }
+        if r.focus != 0.0 {
+            map.insert("focus".into(), exact(r.focus));
+        }
+        if r.fstop != 0.0 {
+            map.insert("fstop".into(), exact(r.fstop));
         }
         Value::Object(map)
     }
@@ -202,22 +287,49 @@ pub fn camera_jumped(before: Option<Camera>, after: Camera) -> bool {
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LensPose {
+    pub fstop: f32,
+    /// Metres to what is sharp.
+    pub focus: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CameraPose {
     pub eye: [f32; 3],
     pub forward: [f32; 3],
     pub up: [f32; 3],
     pub fov: f32,
+    /// None has everything sharp. Notes from before this was kept have none either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens: Option<LensPose>,
 }
 
 impl CameraPose {
     pub fn from_camera(camera: Camera) -> Self {
-        Self { eye: camera.eye.to_array(), forward: (camera.turn * Vec3::Y).to_array(), up: (camera.turn * Vec3::Z).to_array(), fov: camera.width.to_degrees() }
+        Self {
+            eye: camera.eye.to_array(),
+            forward: (camera.turn * Vec3::Y).to_array(),
+            up: (camera.turn * Vec3::Z).to_array(),
+            fov: camera.width.to_degrees(),
+            lens: camera.lens.map(|it| LensPose { fstop: it.fstop, focus: it.focus }),
+        }
+    }
+
+    pub fn camera(&self) -> Camera {
+        let (forward, up) = (Vec3::from(self.forward), Vec3::from(self.up));
+        Camera {
+            eye: self.eye.into(),
+            turn: Quat::from_mat3(&Mat3::from_cols(forward.cross(up), forward, up)).normalize(),
+            width: self.fov.to_radians(),
+            lens: self.lens.map(|it| Lens { fstop: it.fstop, focus: it.focus }),
+        }
     }
 
     pub fn describe(&self) -> String {
         let fmt = |v: [f32; 3]| format!("[{:.5}, {:.5}, {:.5}]", v[0], v[1], v[2]);
-        format!("positie {} m, vooruit {}, omhoog {}, horizontale beeldhoek {:.2}°", fmt(self.eye), fmt(self.forward), fmt(self.up), self.fov,)
+        let lens = self.lens.map(|it| format!(", scherp op {:.2} m, diafragma f/{:.1}", it.focus, it.fstop)).unwrap_or_default();
+        format!("positie {} m, vooruit {}, omhoog {}, horizontale beeldhoek {:.2}°{lens}", fmt(self.eye), fmt(self.forward), fmt(self.up), self.fov)
     }
 }
 
@@ -226,6 +338,7 @@ pub struct ShotInfo {
     pub frame: u32,
     pub size: [u32; 2],
     pub place: String,
+    /// What the adjustment counts from: the shot itself in this frame, or in the one from which the camera stands still.
     pub original: CameraPose,
     pub view: CameraPose,
 }
@@ -260,6 +373,9 @@ pub struct CutSummary {
     pub frame: u32,
     pub directed: bool,
     pub fov: f32,
+    /// Seen through the eyes of somebody who stays about where she is. A camera that is taken out of them had better not turn with her head.
+    #[serde(default)]
+    pub eyes: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -276,6 +392,11 @@ pub struct PlanSummary {
 }
 
 impl PlanSummary {
+    /// The first frame of the shot that this frame is in.
+    pub fn shot_start(&self, frame: u32) -> u32 {
+        self.cuts.iter().rev().map(|it| it.frame).find(|start| *start <= frame).unwrap_or(0)
+    }
+
     pub fn read_file(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))?;
         let plan: Self = serde_json::from_str(&text).with_context(|| format!("invalid plan in {}", path.display()))?;
@@ -474,7 +595,15 @@ fn feedback(notes: &[Note], pictures: &[Option<String>], game: &str, film_comman
             lines.push(format!("Camera in {}, wereldassen met Z omhoog, op het eerste beeld.", note.shot.place));
             lines.push(format!("Origineel {}", note.shot.original.describe()));
             lines.push(format!("Voorstel {}", note.shot.view.describe()));
-            lines.push(format!("Aanpassing in de assen van het originele shot (m en graden, pan naar rechts, tilt omhoog) {}", note.camera.to_json_object()));
+            lines.push(format!(
+                "Aanpassing in de assen van het originele shot (m en graden, pan naar rechts, tilt omhoog, focus in m) {}",
+                note.camera.to_json_object()
+            ));
+            lines.push(match note.camera.still {
+                Some(from) => format!("De camera staat het hele shot stil. Origineel is het standpunt van het shot op beeld {}.", from.frame),
+                None => "De camera beweegt mee met het originele shot.".into(),
+            });
+            lines.push("Dit voorstel geldt alleen voor dit shot, tot de volgende cut.".into());
         }
         lines.push(picture.as_ref().map_or_else(|| "Beeld ontbreekt".into(), |name| format!("Beeld {name}")));
     }
@@ -541,13 +670,13 @@ mod tests {
                 BeatSummary { id: "door".into(), start: 32, end: 116, kind: "Cue".into() },
             ],
             bridges: vec![BridgeSummary { from: 1, to: 0, start: 118, end: 130 }],
-            cuts: vec![CutSummary { frame: 0, directed: true, fov: 75.0 }, CutSummary { frame: 45, directed: true, fov: 50.0 }],
+            cuts: vec![CutSummary { frame: 0, directed: true, fov: 75.0, eyes: false }, CutSummary { frame: 45, directed: true, fov: 50.0, eyes: false }],
         }
     }
 
     fn sample_shot() -> ShotInfo {
-        let base = CameraPose { eye: [1.0, 2.0, 3.0], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], fov: 75.0 };
-        ShotInfo { frame: 29, size: [160, 90], place: "Studio".into(), original: base.clone(), view: CameraPose { eye: [1.25, 2.0, 3.0], ..base } }
+        let base = CameraPose { eye: [1.0, 2.0, 3.0], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], fov: 75.0, lens: None };
+        ShotInfo { frame: 29, size: [160, 90], place: "Studio".into(), original: base, view: CameraPose { eye: [1.25, 2.0, 3.0], ..base } }
     }
 
     #[test]
@@ -567,7 +696,7 @@ mod tests {
         assert!(turned.abs_diff_eq(Vec3::X, 1e-5));
 
         let pitch = 30.0_f32.to_radians();
-        let pitched = CameraPose { eye: [0.0; 3], forward: [0.0, pitch.cos(), pitch.sin()], up: [0.0, -pitch.sin(), pitch.cos()], fov: 75.0 };
+        let pitched = CameraPose { eye: [0.0; 3], forward: [0.0, pitch.cos(), pitch.sin()], up: [0.0, -pitch.sin(), pitch.cos()], fov: 75.0, lens: None };
         let up = world_up(&pitched);
         assert!(up.abs_diff_eq(Vec3::new(0.0, 0.5, pitch.cos()), 1e-5));
     }
@@ -591,9 +720,66 @@ mod tests {
     }
 
     #[test]
+    fn what_the_shot_looks_at_stays_sharp_until_the_focus_is_set() {
+        let own = Lens { fstop: 8.0, focus: 0.4 };
+        let base = Camera { eye: Vec3::Z, turn: Quat::IDENTITY, lens: Some(own), ..Camera::default() };
+        let lens = |it: Adjustment| it.apply(base).lens.unwrap();
+        // Turning on the spot leaves the lens alone, and going back takes the focus along.
+        assert_eq!(lens(Adjustment { pan: 60.0, ..Adjustment::default() }), own);
+        let back = lens(Adjustment { forward: -10.0, ..Adjustment::default() });
+        assert!((back.focus - 10.4).abs() < 1e-4 && back.fstop == 8.0);
+        assert_eq!(lens(Adjustment { forward: -10.0, focus: 3.0, fstop: 1.4, ..Adjustment::default() }), Lens { fstop: 1.4, focus: 3.0 });
+
+        // A shot without a lens only gets one when somebody asks.
+        let plain = Camera { lens: None, ..base };
+        assert_eq!(Adjustment { forward: -10.0, ..Adjustment::default() }.apply(plain).lens, None);
+        assert_eq!(Adjustment { focus: 5.0, ..Adjustment::default() }.apply(plain).lens, Some(Lens { focus: 5.0, ..PLAIN_LENS }));
+    }
+
+    #[test]
+    fn a_pose_gives_its_camera_back() {
+        let turn = Quat::from_euler(glam::EulerRot::ZXY, 2.0, 0.6, -0.3);
+        let camera = Camera { eye: Vec3::new(1.0, -2.0, 3.0), turn, width: 1.1, lens: Some(Lens { fstop: 4.0, focus: 2.5 }) };
+        let back = CameraPose::from_camera(camera).camera();
+        assert_eq!((back.eye, back.lens), (camera.eye, camera.lens));
+        assert!(back.turn.angle_between(turn) < 1e-3 && (back.width - 1.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn steps_of_the_lens_go_on_from_what_is_shown() {
+        let base = CameraPose { lens: Some(LensPose { fstop: 4.0, focus: 2.0 }), ..sample_shot().original };
+        // From 8 m further back the shot looks at something 10 m away.
+        let back = Adjustment { forward: -8.0, ..Adjustment::default() };
+        let nearer = back.moved(&Adjustment { focus: -1.0, ..Adjustment::default() }, &base);
+        assert_eq!(nearer.focus, 9.09);
+        assert_eq!(nearer.fstop, 0.0);
+        let open = nearer.moved(&Adjustment { fstop: -3.0, ..Adjustment::default() }, &base);
+        assert_eq!((open.focus, open.fstop), (9.09, 2.0));
+        // It never sticks at the near end, and never goes past it.
+        let near = Adjustment { focus: 0.1, ..Adjustment::default() };
+        assert!(near.moved(&Adjustment { focus: 1.0, ..Adjustment::default() }, &base).focus > 0.1);
+        assert_eq!(near.moved(&Adjustment { focus: -1.0, ..Adjustment::default() }, &base).focus, 0.1);
+    }
+
+    #[test]
+    fn notes_from_before_the_lens_still_open() {
+        let old = r#"{"eye":[1.0,2.0,3.0],"forward":[0.0,1.0,0.0],"up":[0.0,0.0,1.0],"fov":75.0}"#;
+        assert_eq!(serde_json::from_str::<CameraPose>(old).unwrap().lens, None);
+        let camera: Adjustment = serde_json::from_str(r#"{"right":0.25}"#).unwrap();
+        assert_eq!(camera, Adjustment { right: 0.25, ..Adjustment::default() });
+    }
+
+    #[test]
     fn notes_round_trip_feedback_and_png() {
         let plan = sample_plan();
-        let mut note = make_note(&plan, 29, 100, sample_shot(), Adjustment { right: 0.25, ..Adjustment::default() }, Some([0.1, 0.2, 0.3, 0.4]));
+        let mut note = make_note(
+            &plan,
+            29,
+            100,
+            sample_shot(),
+            Adjustment { right: 0.25, focus: 4.2, still: Some(Stand { frame: 12, pose: sample_shot().original }), ..Adjustment::default() },
+            Some([0.1, 0.2, 0.3, 0.4]),
+        );
         note.text = "Draai iets voor de deur.".into();
         let dir = std::env::temp_dir().join(format!("heaven-regie-model-test-{}", next_id()));
         fs::create_dir_all(&dir).unwrap();
@@ -622,6 +808,8 @@ mod tests {
             "Studio",
             "Draai iets voor de deur.",
             "BuildData/Story/Take/montage.json",
+            "\"focus\":4.2",
+            "op beeld 12",
             "Beeld 01-Take.png",
             "Beeld ontbreekt",
         ] {

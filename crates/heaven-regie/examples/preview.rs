@@ -13,7 +13,7 @@ use heaven_regie::{
     app::{RegieApp, SidebarTab},
     audio::AudioPlayer,
     engine::{DrawRequest, RenderBackend, RenderEvent},
-    model::{BeatSummary, BridgeSummary, CameraPose, CutSummary, make_note, save_annotated_png},
+    model::{BeatSummary, BridgeSummary, CameraPose, CutSummary, LensPose, make_note, save_annotated_png},
     view,
 };
 use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
@@ -44,11 +44,11 @@ impl SyntheticBackend {
                 ],
                 bridges: vec![BridgeSummary { from: 3, to: 4, start: 2050, end: 2100 }],
                 cuts: vec![
-                    CutSummary { frame: 0, directed: true, fov: 75.0 },
-                    CutSummary { frame: 480, directed: true, fov: 50.0 },
-                    CutSummary { frame: 1050, directed: true, fov: 85.0 },
-                    CutSummary { frame: 1850, directed: false, fov: 75.0 },
-                    CutSummary { frame: 2700, directed: true, fov: 65.0 },
+                    CutSummary { frame: 0, directed: true, fov: 75.0, eyes: false },
+                    CutSummary { frame: 480, directed: true, fov: 50.0, eyes: false },
+                    CutSummary { frame: 1050, directed: true, fov: 85.0, eyes: false },
+                    CutSummary { frame: 1850, directed: false, fov: 75.0, eyes: true },
+                    CutSummary { frame: 2700, directed: true, fov: 65.0, eyes: false },
                 ],
             },
             events: VecDeque::new(),
@@ -83,11 +83,12 @@ impl SyntheticBackend {
         let _ = self
             .surface
             .push_bytes(ByteFrame { width: w, height: h, format: Format::Rgbx, color: ColorInfo::default(), planes: [pixels.clone(), Vec::new()] }, self.seq);
-        let orig = CameraPose { eye: [0.0, -4.0, 1.7], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], fov: 60.0 };
+        let orig =
+            CameraPose { eye: [0.0, -4.0, 1.7], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], fov: 60.0, lens: Some(LensPose { fstop: 4.0, focus: 4.0 }) };
         let view = CameraPose {
             eye: [req.camera.right, -4.0 + req.camera.forward, 1.7 + req.camera.up],
             fov: if req.camera.fov == 0.0 { 60.0 } else { req.camera.fov },
-            ..orig.clone()
+            ..orig
         };
         (ShotInfo { frame: req.frame, size: [w, h], place: "Stage".into(), original: orig, view }, Arc::from(pixels))
     }
@@ -100,7 +101,7 @@ impl RenderBackend for SyntheticBackend {
 
     fn request_draw(&mut self, req: DrawRequest) {
         let (shot, pixels) = self.push_synthetic(&req);
-        self.events.push_back(RenderEvent::Frame { generation: req.generation, request: req, shot, pixels });
+        self.events.push_back(RenderEvent::Frame { generation: req.generation, request: req, shot, pixels, distance: None });
     }
 
     fn drain_events(&mut self) -> Vec<RenderEvent> {
@@ -118,8 +119,14 @@ fn build_state() -> RegieApp {
     let surface = NativeSurface::new();
     let mut backend = SyntheticBackend::new(surface.clone());
     let plan = backend.plan.clone();
-    let (shot, pixels) =
-        backend.push_synthetic(&DrawRequest { generation: 1, frame: 600, camera: Adjustment::default(), still: true, quality: heaven_regie::Preview::Normal });
+    let (shot, pixels) = backend.push_synthetic(&DrawRequest {
+        generation: 1,
+        frame: 600,
+        camera: Adjustment::default(),
+        still: true,
+        quality: heaven_regie::Preview::Normal,
+        measure: None,
+    });
     let config = Config {
         game: "Heaven Preview".into(),
         film_command: "film".into(),
@@ -148,7 +155,8 @@ fn build_state() -> RegieApp {
 fn scene_camera(app: &mut RegieApp) {
     app.set_tab(SidebarTab::Camera);
     app.active_area = None;
-    app.camera = Adjustment { right: 0.45, forward: 1.72, up: 0.06, pan: 15.0, tilt: 1.8, roll: 0.0, fov: 0.0 };
+    app.show_time(0);
+    app.set_camera(Adjustment { right: 0.45, forward: 1.72, up: 0.06, pan: 15.0, tilt: 1.8, focus: 3.2, ..Adjustment::default() });
 }
 
 fn main() {
