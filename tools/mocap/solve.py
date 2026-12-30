@@ -192,6 +192,12 @@ def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
         turn = u @ np.diag([1, 1, np.sign(np.linalg.det(u @ v))]) @ v
         turns.append(turn)
         steps.append(np.median(view.stands[both] - first.stands[both] @ turn.T, axis=0))
+    # A hand begins as the camera has it that counts the most for it. One that begins as a guess, with the palm the other way, never turns over.
+    counts = np.stack([view.sure * view.there[:, None] * calm for view, calm in zip(views, calmer(views))])
+    held = np.stack([view.shape @ turn for view, turn in zip(views, turns)])
+    for hand in HANDS:
+        best = held[counts[:, :, hand].mean(-1).argmax(0), np.arange(count)][:, hand]
+        points[:, hand] = points[:, hand[:1]] + best - best[:, :1]
     body = tensor(points).requires_grad_()
     spin = tensor([vector_of(turn) for turn in turns[1:]]).reshape(-1, 3).requires_grad_()
     step = tensor(steps[1:]).reshape(-1, 3).requires_grad_()

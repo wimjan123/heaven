@@ -91,7 +91,7 @@ def wander(random, count, fps, seconds, shape):
     return smooth[:count]
 
 
-def film(path, begin, fps, seconds, at, looks, focal, taken, seed, blind=None):
+def film(path, begin, fps, seconds, at, looks, focal, taken, seed, blind=None, flips=None):
     """What the model for single pictures says about a film: right in the picture, and wrong in depth, slowly and with a tremble."""
     random = np.random.default_rng(seed)
     times = begin + np.arange(int(seconds * fps)) / fps
@@ -122,6 +122,16 @@ def film(path, begin, fps, seconds, at, looks, focal, taken, seed, blind=None):
         leaps = np.repeat(random.normal(size=(len(there), 1, 3)) * [0.15, 0.15, 0.1], 1, 1)[np.arange(len(there)) // 4]
         image[there[:, None], hand] += leaps[..., :2] * focal / true[there[:, None], hand][..., 2:]
         shape[there[:, None], hand] += leaps
+    if flips:
+        # A hand of which it only guesses how it is turned: the back of it is where the palm is, and the thumb at the other side.
+        hand, first, last = flips
+        there = np.flatnonzero((times >= first) & (times < last))
+        guess = shape[there[:, None], hand]
+        across = guess[:, 5:6] - guess[:, 17:18]
+        across /= np.linalg.norm(across, axis=-1, keepdims=True)
+        away = guess - guess[:, :1]
+        shape[there[:, None], hand] = guess - 2 * (away * across).sum(-1, keepdims=True) * across
+        image[there[:, None], hand] = (shape[there[:, None], hand] + middle[there, None])[..., :2] / true[there[:, None], hand][..., 2:] * focal + size / 2
     np.savez(path, sure=sure, at=times - begin, image=image, shape=shape, stands=stands, focal=np.full(len(times), taken), size=size)
 
 
@@ -176,6 +186,24 @@ class Solves(unittest.TestCase):
             blind = (times >= 5) & (times < 6)
             print(f"a hand that one of two cameras sees {off[blind][:, HANDS[0]].mean():.0f} mm, at most {off[blind][:, HANDS[0][0]].max():.0f}, and the other one {off[blind][:, HANDS[1]].mean():.0f}")
             self.assertLess(off[blind][:, HANDS[0]].mean(), 45)
+
+    def test_a_hand_that_one_camera_has_the_wrong_way_around_does_not_flip(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            film(folder / "front.npz", 0.0, 30, 7, [0, 0, 0.9], [0, 3, 0.9], 1450, 1560, 1, flips=(HANDS[0], 4.6, 7.0))
+            film(folder / "side.npz", 0.0, 30, 7, [2.6, 0.9, 1.1], [0.1, 3.2, 0.9], 1700, 1560, 2)
+            # Neither of them counts for much, as with small hands that turn away.
+            for name, sure in (("front.npz", 0.03), ("side.npz", 0.1)):
+                file = dict(np.load(folder / name))
+                file["sure"][:, HANDS[0]] = sure
+                np.savez(folder / name, **file)
+            times = np.arange(130, 200) / 30
+            points, *_ = solver.solve([solver.View(folder / name, 0, times) for name in ("front.npz", "side.npz")], 30)
+            turn, _ = solver.lay_over(points.reshape(-1, 3), dance(times).reshape(-1, 3), np.ones(points.size // 3))
+            across = lambda body: body[:, HANDS[0][5]] - body[:, HANDS[0][17]]  # noqa: E731
+            same = (across(points @ turn.T) * across(dance(times))).sum(-1)
+            print(f"the wrong way around in {(same < 0).sum()} of {len(times)} pictures")
+            self.assertEqual((same < 0).sum(), 0)
 
     def test_what_is_behind_a_body_is_hidden(self):
         # From straight ahead, with one hand before the belly and one behind the back.

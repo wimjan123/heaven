@@ -117,7 +117,7 @@ class Finder:
         import onnxruntime
 
         options = onnxruntime.SessionOptions()
-        options.intra_op_num_threads = 6
+        options.intra_op_num_threads = min(8, os.cpu_count() or 1)
         self.runs = onnxruntime.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
         asks = self.runs.get_inputs()[0]
         self.name, self.size = asks.name, asks.shape[2]
