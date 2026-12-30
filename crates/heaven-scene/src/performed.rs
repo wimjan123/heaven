@@ -15,6 +15,9 @@ pub struct Performed {
     /// How the head is turned against one that looks straight ahead, for somebody who faces [`heaven_anim::AHEAD`].
     pub head: Option<Quat>,
     pub body: Option<Watched>,
+    /// The second of the scene at which she began. From there she goes where the body goes, whatever the staging does with her meanwhile.
+    /// Without it she begins anew from where she is staged now.
+    pub from: Option<f64>,
 }
 
 impl Performed {

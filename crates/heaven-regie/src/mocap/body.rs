@@ -120,6 +120,7 @@ impl Steady {
         let new = new.turned(self.stance.level.conjugate());
         let last = self.last.take().filter(|it| (1e-4..NEW).contains(&(at - it.at)));
         let seconds = last.as_ref().map_or(0.0, |it| (at - it.at) as f32);
+        let was = last.as_ref().map(|it| it.body.stands);
         let mut now = match last {
             None => Last { at, body: new, speeds: vec![Vec3::ZERO; new.points.len()], fingers: Default::default(), walks: None },
             Some(Last { body: was, mut speeds, mut fingers, walks, .. }) => {
@@ -155,6 +156,10 @@ impl Steady {
             now.walks = Some(walk(&now.body, seen, now.walks, seconds));
         }
         now.body.at = now.walks.map(|it| it.0 - *self.stance.at.get_or_insert(it.0));
+        // One that is as low as the other one stands, or is about to.
+        let low = [0, 1].map(|side| -now.body.foot(side).z / now.body.leg().max(0.1));
+        let flat = [0, 1].map(|side| if now.body.has_legs() && low[side] > low[1 - side] - LOWER * 1.5 { 1.0 } else { 0.0 });
+        now.body.stands = was.map_or(flat, |was| std::array::from_fn(|side| was[side] + (flat[side] - was[side]) * share(HANDS * 1.5, seconds)));
         let out = now.body;
         self.last = Some(now);
         out
@@ -198,7 +203,7 @@ mod tests {
     use super::*;
 
     fn body(x: f32) -> Watched {
-        Watched { points: [Vec3::X * x; 33], sure: [1.0; 33], hands: [None; 2], at: None, off: None }
+        Watched { points: [Vec3::X * x; 33], sure: [1.0; 33], hands: [None; 2], at: None, off: None, stands: [0.0; 2] }
     }
 
     #[test]
@@ -211,7 +216,7 @@ mod tests {
         let last = (0..60).map(|it| steady.step(f64::from(it) / 30.0, body(2.0 * it as f32 / 30.0)).points[0].x).last().unwrap();
         assert!((2.0 * 59.0 / 30.0 - last).abs() < 0.05, "{last}");
         // Somebody who comes back is there at once.
-        assert_eq!(steady.step(9.0, body(-1.0)), body(-1.0));
+        assert_eq!(steady.step(9.0, body(-1.0)).points, body(-1.0).points);
     }
 
     /// Somebody of 0.9 m of leg, as a camera at the height of her hips sees her, with her hips and both ankles here.

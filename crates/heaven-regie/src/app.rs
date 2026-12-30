@@ -8,7 +8,7 @@ use std::{
 };
 
 use glam::Vec3;
-use heaven_scene::Watched;
+use heaven_scene::{Studio, Watched};
 use rune::native_surface::NativeSurface;
 use rune::{ClipboardContent, Drag, Key, KeyEvent, Mods, Phase, PointerButton, TextEdit, Tx, Waker, WheelEvent};
 
@@ -47,9 +47,30 @@ pub enum OpenMenu {
 /// What the big picture shows while somebody records motion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MocapView {
-    #[default]
     Scene,
+    /// Her alone and whole, before a plain background.
+    #[default]
+    Studio,
     Camera,
+}
+
+/// The backgrounds of the studio, as somebody sees them, and the way that he looks at her there.
+pub const BACKDROPS: [(&str, [u8; 3]); 4] = [("Zwart", [0, 0, 0]), ("Grijs", [104, 108, 114]), ("Wit", [255, 255, 255]), ("Groen", [0, 160, 70])];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StudioView {
+    /// One of [`BACKDROPS`].
+    pub color: usize,
+    pub around: f32,
+    pub above: f32,
+    pub away: f32,
+}
+
+impl Default for StudioView {
+    fn default() -> Self {
+        let own = Studio::of("");
+        Self { color: 1, around: own.around, above: own.above, away: own.away }
+    }
 }
 
 /// A recording that plays on its character.
@@ -145,6 +166,7 @@ pub struct RegieApp {
     pub ranging_armed: bool,
     pub active_area: Option<[f32; 4]>,
     pub monitor_drag: Option<MonitorDrag>,
+    around_drag: Option<[f32; 2]>,
     pub timeline_left: f32,
     pub timeline_length: f32,
     pub timeline_drag: Option<TimelineDrag>,
@@ -154,6 +176,7 @@ pub struct RegieApp {
 
     pub mocap: Mocap,
     pub mocap_view: MocapView,
+    pub studio: StudioView,
     /// Who of the cast has the live face.
     pub performer: Option<String>,
     /// The live face is on her in the picture.
@@ -272,6 +295,7 @@ impl RegieApp {
             ranging_armed: false,
             active_area: None,
             monitor_drag: None,
+            around_drag: None,
             timeline_left: 0.0,
             timeline_length: 1.0,
             timeline_drag: None,
@@ -279,7 +303,8 @@ impl RegieApp {
             open_menu: None,
             last_clipboard: None,
             mocap: Mocap::new(store::home()),
-            mocap_view: MocapView::Scene,
+            mocap_view: MocapView::default(),
+            studio: StudioView::default(),
             performer: None,
             live: true,
             live_body: true,
@@ -684,7 +709,16 @@ impl RegieApp {
         // The point is only where it was in the picture that somebody clicked in.
         self.measuring = self.measuring.filter(|it| it.frame == frame && it.camera == camera);
         let measure = self.measuring.map(|it| it.at);
-        let req = DrawRequest { generation: self.generation, frame, camera, still, quality: self.quality, measure, live: self.live_at(frame) };
+        let req = DrawRequest {
+            generation: self.generation,
+            frame,
+            camera,
+            still,
+            quality: self.quality,
+            measure,
+            live: self.live_at(frame),
+            studio: self.studio_now(),
+        };
         if self.in_flight {
             self.queued_draw = Some(req);
         } else {
@@ -1227,6 +1261,10 @@ impl RegieApp {
     }
 
     pub fn handle_monitor_drag(&mut self, drag: &Drag, tx: &mut Tx) {
+        if self.studio_now().is_some() {
+            self.turn_around(drag);
+            return;
+        }
         // Whoever performs does not mark anything in the picture.
         if !self.is_ready() || self.tab == SidebarTab::Mocap {
             return;
@@ -1315,7 +1353,47 @@ impl RegieApp {
         }
     }
 
+    /// The studio, when that is what the big picture shows.
+    pub fn studio_now(&self) -> Option<Studio> {
+        if self.tab != SidebarTab::Mocap || self.mocap_view != MocapView::Studio {
+            return None;
+        }
+        let StudioView { color, around, above, away } = self.studio;
+        let shown = BACKDROPS[color.min(BACKDROPS.len() - 1)].1.map(|it| (f32::from(it) / 255.0).powf(2.2));
+        Some(Studio { who: self.performer.clone()?, color: shown.into(), around, above, away })
+    }
+
+    /// Goes around her with the mouse.
+    fn turn_around(&mut self, drag: &Drag) {
+        match drag.phase {
+            Phase::Down => {
+                self.open_menu = None;
+                self.around_drag = Some([drag.x, drag.y]);
+            }
+            Phase::Move => {
+                let Some([x, y]) = self.around_drag.replace([drag.x, drag.y]) else { return };
+                self.studio.around = (self.studio.around - (drag.x - x) * 0.008).rem_euclid(std::f32::consts::TAU);
+                self.studio.above = (self.studio.above + (drag.y - y) * 0.006).clamp(-0.1, 1.4);
+                self.show_studio();
+            }
+            Phase::Up => self.around_drag = None,
+        }
+    }
+
+    /// Draws again after something about the studio changed.
+    pub fn show_studio(&mut self) {
+        if self.is_ready() && !self.playing {
+            self.send_draw(self.frame, true);
+        }
+    }
+
     pub fn handle_monitor_wheel(&mut self, ev: WheelEvent, tx: &mut Tx) -> bool {
+        if self.studio_now().is_some() && self.is_ready() {
+            let steps = ev.ticks.unwrap_or(-ev.dy / 40.0);
+            self.studio.away = (self.studio.away * (1.0 - steps * 0.08)).clamp(1.2, 9.0);
+            self.show_studio();
+            return steps != 0.0;
+        }
         if self.tab != SidebarTab::Camera || !self.is_ready() {
             return false;
         }
@@ -1612,7 +1690,9 @@ impl RegieApp {
             (face, self.mocap.body().filter(|_| self.live_body))
         };
         let body = body.map(|it| Arc::new(Watched { at: it.at.filter(|_| self.live_steps), ..it }));
-        (face.is_some() || body.is_some()).then(|| Live { who, face, body })
+        // A recording goes on from where she was when it began.
+        let from = self.replay.as_ref().and_then(|it| Some(f64::from(it.begin) / f64::from(self.plan.as_ref()?.fps.max(1))));
+        (face.is_some() || body.is_some()).then(|| Live { who, face, body, from })
     }
 
     fn poll_mocap(&mut self, tx: &mut Tx) -> bool {
@@ -1771,7 +1851,9 @@ impl RegieApp {
                 if let Some(who) = take.who.filter(|who| self.plan.as_ref().is_some_and(|it| it.people.contains(who))) {
                     self.performer = Some(who);
                 }
-                self.mocap_view = MocapView::Scene;
+                if self.mocap_view == MocapView::Camera {
+                    self.mocap_view = MocapView::Studio;
+                }
                 self.replay = Some(Replay { id: take.id, begin: take.begin, end: take.begin + frames, track, moves });
                 self.toggle_play(tx);
             }

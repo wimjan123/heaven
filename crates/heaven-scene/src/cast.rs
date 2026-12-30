@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use glam::Vec2;
-use heaven_anim::{Take, walk::Eyes};
+use glam::{Vec2, Vec3};
+use heaven_anim::{Human, Shell, Take, walk::Eyes};
 use heaven_asset::{blob::Blobs, pack, raw, trail};
 use heaven_bake::{Store, axes};
 use heaven_clip::{Inputs, People};
@@ -44,6 +44,56 @@ impl Cast {
 fn bone(name: String, parent: i32, rest: &raw::Place) -> pack::Bone {
     let (at, turn, scale) = axes::place(rest);
     pack::Bone { name, parent: u16::try_from(parent).ok(), rest: pack::Place { at: at.to_array(), turn: turn.to_array(), scale: scale.to_array() } }
+}
+
+impl Cast {
+    /// The outside of somebody at rest in what she has on now, by the names of those files. A piece that is not here leaves her thinner there.
+    pub fn shell(&self, human: &Human, worn: &[(String, bool)]) -> Shell {
+        let mut points = Vec::new();
+        for (asset, head) in worn {
+            if let Err(why) = self.outside(human, asset, *head, &mut points) {
+                trail::lost(format!("arms can go through {asset}: {why:#}"));
+            }
+        }
+        Shell::of(human, points)
+    }
+
+    fn outside(&self, human: &Human, asset: &str, head: bool, out: &mut Vec<(u16, Vec3)>) -> Result<()> {
+        let blobs = self.store.mesh(asset)?;
+        let about: pack::Mesh = blobs.header()?;
+        let many = about.influences as usize;
+        if many == 0 {
+            return Ok(());
+        }
+        // Small bones in between, such as those of a muscle, go along with the first large one above them.
+        let trunk = |bone: u16| bone == human.pelvis || human.spine.contains(&bone);
+        let counts = |bone: u16| trunk(bone) || human.neck.contains(&bone) || human.leg.iter().any(|it| [it.root, it.middle].contains(&bone));
+        let ends = |bone: u16| counts(bone) || human.clavicle.contains(&bone) || human.arm.iter().any(|it| it.root == bone);
+        let large: Vec<Option<u16>> = about
+            .bones
+            .iter()
+            .map(|name| {
+                let mut bone = human.skeleton.find(name)?;
+                while !ends(bone) {
+                    bone = human.skeleton.parent(bone)?;
+                }
+                counts(bone).then_some(bone)
+            })
+            .collect();
+        let chin = human.still.bone(human.head()).at.z - 0.03;
+        let (points, joints, weights) = (blobs.get::<[f32; 3]>("points")?, blobs.get::<u16>("joints")?, blobs.get::<u16>("weights")?);
+        for ((at, joints), weights) in points.iter().zip(joints.chunks_exact(many)).zip(weights.chunks_exact(many)) {
+            let at = Vec3::from(*at);
+            let most = joints.iter().zip(weights).max_by_key(|it| it.1).and_then(|it| *large.get(usize::from(*it.0))?);
+            // A face has bones of its own that her body does not know.
+            if head && at.z > chin {
+                out.push((human.head(), at));
+            } else if let Some(bone) = most {
+                out.push((bone, at));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl People for Cast {

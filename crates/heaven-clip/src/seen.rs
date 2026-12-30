@@ -88,6 +88,8 @@ impl Row {
         // The points count from the hips and have Y down.
         let low = self.world[SOLES].iter().map(|it| self.hips.z - it[1]).fold(f32::INFINITY, f32::min);
         out.off = Some(low.max(0.0));
+        // Flat is a foot of which both ends stand.
+        out.stands = self.stands.map(|it| it[0].min(it[1]));
         let mut touch = Touch::NONE;
         for side in [LEFT, RIGHT] {
             for (sure, what) in self.stands[side].into_iter().zip([Touch::HEEL[side], Touch::BALL[side]]) {

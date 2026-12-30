@@ -7,7 +7,7 @@ mod fingers;
 
 pub use fingers::{Fingers, HAND_POINTS};
 
-use crate::{AHEAD, Human, LEFT, Limb, Pose, Posed, RIGHT, heading};
+use crate::{AHEAD, Human, LEFT, Limb, Pose, Posed, RIGHT, heading, repair::shoes};
 
 /// What MediaPipe Pose and those like it find.
 pub const POINTS: usize = 33;
@@ -45,6 +45,8 @@ pub struct Watched {
     pub at: Option<Vec3>,
     /// How far the lower foot is off the ground, in lengths of the legs. One camera does not know, and then it is on it.
     pub off: Option<f32>,
+    /// How sure it is that each foot stands flat on the ground. Nothing says so while one camera looks.
+    pub stands: [f32; 2],
 }
 
 /// A turn that brings X along the first way and Y as near as it can to the second one.
@@ -70,7 +72,14 @@ impl Watched {
     pub fn seen(world: &[[f32; 3]], sure: impl Fn(usize) -> f32) -> Option<Self> {
         let points: &[[f32; 3]; POINTS] = world.try_into().ok()?;
         let points = points.map(|[right, down, away]| Vec3::new(right, away, -down));
-        points.iter().all(|it| it.is_finite()).then(|| Self { points, sure: std::array::from_fn(sure), hands: [None; 2], at: None, off: None })
+        points.iter().all(|it| it.is_finite()).then(|| Self {
+            points,
+            sure: std::array::from_fn(sure),
+            hands: [None; 2],
+            at: None,
+            off: None,
+            stands: [0.0; 2],
+        })
     }
 
     fn sees(&self, point: usize) -> bool {
@@ -129,6 +138,7 @@ impl Watched {
                 (from, to) => from.or(*to),
             }),
             at: self.at.zip(to.at).map(|(from, to)| from.lerp(to, share)).or(self.at).or(to.at),
+            stands: std::array::from_fn(|it| self.stands[it] + (to.stands[it] - self.stands[it]) * share),
             off: self.off.zip(to.off).map(|(from, to)| from + (to - from) * share).or(self.off).or(to.off),
         }
     }
@@ -201,6 +211,53 @@ impl Watched {
         let off = self.off.unwrap_or(0.0) * human.leg_length();
         let went = Quat::from_rotation_z(heading(stands * AHEAD)) * self.at.unwrap_or_default() * human.leg_length();
         human.shift(pose, Vec3::new(went.x, went.y, if legs { ground + off - lowest(human, &posed) } else { 0.0 }));
+    }
+
+    /// Puts her on the ground in her shoes, whose soles are `lift` under her own. `ground` is how high it is below a point. A foot that
+    /// stands lies flat on it, and nothing of the other one is in it.
+    pub fn tread(&self, human: &Human, pose: &mut Pose, posed: &mut Posed, lift: f32, ground: &dyn Fn(Vec3) -> f32) {
+        if !self.has_legs() {
+            return;
+        }
+        pose.place(&human.skeleton, posed);
+        for side in [LEFT, RIGHT] {
+            let bone = human.leg[side].end;
+            let turn = human.turned(posed, bone);
+            let flat = Quat::from_rotation_z(heading(turn * AHEAD));
+            set(human, pose, posed, bone, turn.slerp(flat, self.stands[side].clamp(0.0, 1.0)));
+        }
+        // How far the lowest point of each shoe is over the ground below that foot.
+        let over = |posed: &Posed| {
+            let shoes = shoes(posed, human, lift);
+            [LEFT, RIGHT].map(|side| {
+                let middle = shoes[side].iter().sum::<Vec3>() / shoes[side].len() as f32;
+                shoes[side].iter().map(|it| it.z).fold(f32::INFINITY, f32::min) - ground(middle)
+            })
+        };
+        let high = over(posed);
+        let up = self.off.unwrap_or(0.0) * human.leg_length() - high[LEFT].min(high[RIGHT]);
+        human.shift(pose, Vec3::Z * up);
+        pose.place(&human.skeleton, posed);
+        let high = over(posed);
+        let goals = [LEFT, RIGHT].map(|side| {
+            let down = if high[side] < 0.0 { high[side] } else { high[side] * self.stands[side].clamp(0.0, 1.0) };
+            let foot = *posed.bone(human.leg[side].end);
+            (foot.at - Vec3::Z * down, foot.turn)
+        });
+        // Her hips come down with a foot that stands and is out of reach.
+        for _ in 0..3 {
+            let mut short = 0.0_f32;
+            for (side, (at, turn)) in goals.into_iter().enumerate() {
+                if posed.bone(human.leg[side].end).at.distance(at) > 1e-4 {
+                    short = short.max(human.leg[side].reach(&human.skeleton, pose, posed, at, turn));
+                }
+            }
+            if short < 1e-3 {
+                break;
+            }
+            human.shift(pose, Vec3::NEG_Z * short * 1.3);
+            pose.place(&human.skeleton, posed);
+        }
     }
 
     fn sees_side(&self, points: &[usize], side: usize) -> bool {
@@ -336,6 +393,37 @@ mod tests {
             assert!(went.distance(Quat::from_rotation_z(yaw) * AHEAD * 0.5 * human.leg_length()) < 0.01, "at {yaw}: {went}");
         }
         assert!((watch(&human, &human.skeleton.rest()).leg() - human.leg_length()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn no_shoe_is_in_the_ground_and_one_that_stands_is_flat_on_it() {
+        let human = mannequin::human();
+        // Uphill, in shoes with a sole of 3 cm.
+        let ground = |at: Vec3| 0.4 + at.x * 0.3;
+        let (x, lift) = (Quat::from_rotation_x, 0.03);
+        for (stands, off) in [([1.0, 0.0], Some(0.0)), ([1.0, 1.0], Some(0.0)), ([0.0, 0.0], None), ([0.0, 0.0], Some(0.2))] {
+            // One foot forward and up, and both with the toes down.
+            let wanted = moved(
+                &human,
+                &[(human.leg[RIGHT].root, x(-0.7)), (human.leg[RIGHT].middle, x(0.9)), (human.leg[LEFT].end, x(0.25)), (human.leg[RIGHT].end, x(0.4))],
+            );
+            let watched = Watched { stands, off, ..watch(&human, &wanted) };
+            let mut pose = human.skeleton.rest();
+            watched.lay(&human, &mut pose, None);
+            let mut posed = human.place(&pose);
+            watched.tread(&human, &mut pose, &mut posed, lift, &ground);
+            let shoes = shoes(&posed, &human, lift);
+            let over = shoes.map(|shoe| {
+                let below = ground(shoe.iter().sum::<Vec3>() / 8.0);
+                shoe.map(|it| it.z - below)
+            });
+            let low = over.map(|it| it.into_iter().fold(f32::INFINITY, f32::min));
+            let jumps = off.unwrap_or(0.0) * human.leg_length();
+            assert!((low[LEFT].min(low[RIGHT]) - jumps).abs() < 0.004, "{stands:?}: {low:?}");
+            for side in [LEFT, RIGHT] {
+                assert!(stands[side] == 0.0 || over[side].iter().all(|it| it.abs() < 0.012), "side {side} of {stands:?}: {:?}", over[side]);
+            }
+        }
     }
 
     #[test]

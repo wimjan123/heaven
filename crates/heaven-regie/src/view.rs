@@ -3,7 +3,7 @@
 use rune::{Color, Cursor, Cx, El, LineCap, PointerButton, ScrollSpec, Shape, SurfaceFit, TextStyle, Tx, canvas, col, el, row, text, text_input};
 
 use crate::{
-    app::{MocapView, OpenMenu, PLAYBACK_RATES, RegieApp, SidebarTab, fit_16_9},
+    app::{BACKDROPS, MocapView, OpenMenu, PLAYBACK_RATES, RegieApp, SidebarTab, StudioView, fit_16_9},
     mocap::{
         phone::Link,
         web::{Address, Seen},
@@ -611,6 +611,12 @@ fn camera_panel(s: &RegieApp) -> El {
 fn mocap_monitor(s: &RegieApp, mut viewport: El, size: [f32; 2]) -> El {
     let camera = s.mocap.web().and_then(|web| Some((web, web.size()?)));
     let films = s.mocap_view == MocapView::Camera;
+    let looks = |key: &'static str, name: &'static str, to: MocapView| {
+        btn(key, name, s.mocap_view == to, false, true).on_press(move |s: &mut RegieApp| {
+            s.mocap_view = to;
+            s.show_studio();
+        })
+    };
     if let Some((web, own)) = camera {
         let share = own[0].max(1) as f32 / own[1].max(1) as f32;
         let place = if films {
@@ -641,9 +647,29 @@ fn mocap_monitor(s: &RegieApp, mut viewport: El, size: [f32; 2]) -> El {
             .key("mocap-view")
             .absolute(14.0, 14.0)
             .gap(6.0)
-            .child(btn("view-scene", "Personage", !films, false, true).on_press(|s: &mut RegieApp| s.mocap_view = MocapView::Scene))
-            .child(btn("view-camera", "Camera", films, false, true).on_press(|s: &mut RegieApp| s.mocap_view = MocapView::Camera)),
+            .child(looks("view-studio", "Studio", MocapView::Studio))
+            .child(looks("view-scene", "Scène", MocapView::Scene))
+            .child(looks("view-camera", "Camera", MocapView::Camera)),
     );
+    if s.studio_now().is_some() {
+        let mut swatches = row().key("studio-colors").absolute(14.0, size[1] - 46.0).gap(6.0).items_center();
+        for (index, (name, [r, g, b])) in BACKDROPS.into_iter().enumerate() {
+            swatches = swatches.child(
+                btn(format!("studio-{index}"), name, s.studio.color == index, false, true)
+                    .gap(6.0)
+                    .child(el().w(10.0).h(10.0).radius(5.0).fill(rgb(r, g, b)).border(1.0, BORDER))
+                    .on_press(move |s: &mut RegieApp| {
+                        s.studio.color = index;
+                        s.show_studio();
+                    }),
+            );
+        }
+        let front = btn("studio-front", "Voorkant", false, false, true).on_press(|s: &mut RegieApp| {
+            s.studio = StudioView { color: s.studio.color, ..StudioView::default() };
+            s.show_studio();
+        });
+        viewport = viewport.child(swatches.child(front));
+    }
     if let Some(count) = s.mocap.counts() {
         viewport = viewport.child(
             col()

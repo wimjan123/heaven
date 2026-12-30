@@ -9,6 +9,7 @@ use std::{
 use anyhow::{Context, Result};
 use glam::{Affine3A, Mat3A, Quat, Vec2, Vec3};
 use heaven_anim::{
+    Shell,
     mount::{Holds, Mount, hold, standing},
     own::{Beat, Goes},
 };
@@ -39,6 +40,7 @@ use crate::{
     prints::{Brought, Gives, Prints, bring, pads},
     shelter::Shelter,
     snow::{Snow, shape},
+    studio::{Room, Studio},
     tracks::{Footfall, Tracks},
 };
 
@@ -206,6 +208,11 @@ pub struct Stage {
     reaction: Reaction,
     /// Somebody who performs right now, instead of the staging.
     pub performed: Option<Performed>,
+    /// One of the cast by herself before a plain background instead of the scene. Say it with [`Stage::enter_studio`].
+    studio: Option<Studio>,
+    room: Option<Room>,
+    /// The outside of whoever performs, in what she wore then.
+    shell: Option<(usize, Vec<(String, bool)>, Shell)>,
     /// The second of the strip in which she did so last.
     reacted: f64,
     /// What is in his hands. Then he has a body here as well, without a head.
@@ -343,6 +350,7 @@ impl Stage {
         self.between.iter_mut().for_each(|it| it.hangs.lets_go());
         (self.reacts, self.reaction) = (None, Reaction::default());
         self.performed = None;
+        self.studio = None;
         self.carry = None;
         self.stride.iter_mut().for_each(Walks::cut);
         self.whole = false;
@@ -542,6 +550,9 @@ impl Stage {
             reacts: None,
             reaction: Reaction::default(),
             performed: None,
+            studio: None,
+            room: None,
+            shell: None,
             reacted: 0.0,
             carry: None,
             stride: None,
@@ -643,6 +654,10 @@ impl Stage {
             closet.change(body, worn.iter().find(|it| it.who == who.name && it.switch == OUTFIT).and_then(|it| it.state));
         }
         self.hang_from_lips(second, passed.filter(|_| !frame.cut));
+        if self.studio.is_some() {
+            self.stand_in_studio(&way, second, passed, frame);
+            return;
+        }
         let climate = self.climate(&way, second);
         self.climate = (!self.reel.is_empty()).then(|| climate.clone());
         let mood = self.mood(&way, second);
@@ -1244,10 +1259,103 @@ impl Stage {
         self.built.resize_with(self.plan.cast().len(), || None);
         build(&mut self.built[index], about, &self.people);
         let Some(built) = &self.built[index] else { return };
+        let human = &built.human;
+        let walks = live.body.as_ref().filter(|it| it.is_there() && it.has_legs());
+        // Whoever walks away from her chair is not carried back to it by the scene that goes on.
+        if let Some(from) = live.from.filter(|it| walks.is_some_and(|it| it.at.is_some()) && self.plan.place_at(*it) == self.was) {
+            let then = std::mem::take(&mut self.plan.at(from).people[index].body);
+            if !then.is_empty() {
+                person.body = then;
+            }
+        }
         let before = built.pose(&person.body);
         let mut pose = before.clone();
-        live.pose(&built.human, &mut pose);
+        let staged = human.place(&pose);
+        live.pose(human, &mut pose);
+        let mut posed = human.place(&pose);
+        let body = self.bodies[index].as_ref();
+        if let Some(walks) = walks {
+            let lift = body.map_or(0.0, Body::lift);
+            // As high as she was staged, unless the ground of the place says otherwise.
+            let low = heaven_anim::repair::shoes(&staged, human, lift).iter().flatten().map(|it| it.z).fold(f32::INFINITY, f32::min);
+            let place = self.next.iter().position(|it| it.name == self.was).map_or(0, |it| it + 1);
+            let solid = self.shelters.get(place).and_then(Option::as_ref).filter(|_| self.studio.is_none());
+            let ground = |at: Vec3| {
+                let found = solid.and_then(|(ground, _)| {
+                    let at = at.with_z(low);
+                    ground.solids.fetch(at, 1.0);
+                    ground.solids.floor(at, 0.5, 1.5, 0.05)
+                });
+                found.map_or(low, |it| it.high)
+            };
+            walks.tread(human, &mut pose, &mut posed, lift, &ground);
+        }
+        if live.body.is_some()
+            && let Some(body) = body
+        {
+            let worn: Vec<_> = body.person.worn.iter().filter(|it| it.visible && it.hangs.is_none()).map(|it| (it.asset.clone(), it.head)).collect();
+            if self.shell.as_ref().is_none_or(|it| it.0 != index || it.1 != worn) {
+                let shell = self.people.shell(human, &worn);
+                self.shell = Some((index, worn, shell));
+            }
+            if let Some((.., shell)) = &self.shell {
+                shell.clear(human, &mut pose, &mut posed);
+            }
+        }
         built.put(&pose, &before, &mut person.body);
+    }
+
+    /// From now on one of the cast stands before a plain background, or all of them in their scene again.
+    pub fn enter_studio(&mut self, gpu: &mut Gpu, renderer: &mut Renderer, studio: Option<Studio>) -> Result<()> {
+        if let Some(studio) = &studio {
+            if self.room.is_none() {
+                self.room = Some(Room::open(gpu, renderer)?);
+            }
+            if let Some(room) = &self.room {
+                room.paint(renderer, studio.color);
+            }
+        }
+        self.studio = studio;
+        Ok(())
+    }
+
+    /// Only her, whole, with nobody and nothing around her.
+    fn stand_in_studio(&mut self, way: &[usize], second: f64, passed: Option<f32>, frame: &mut Frame) {
+        let (Some(studio), Some(room)) = (&self.studio, &self.room) else { return };
+        let index = self.plan.cast().position(|it| it.name == studio.who);
+        let (mut feet, mut faces) = (Vec3::ZERO, 0.0);
+        if let Some(index) = index.filter(|it| !self.moment.people[*it].body.is_empty()) {
+            if self.built.get(index).is_none_or(Option::is_none) {
+                self.built.resize_with(self.plan.cast().len(), || None);
+                if let Some(about) = self.plan.cast().nth(index) {
+                    build(&mut self.built[index], about, &self.people);
+                }
+            }
+            let person = &mut self.moment.people[index];
+            // Also when the shot does not have her.
+            person.present = true;
+            if let Some(built) = &self.built[index] {
+                let human = &built.human;
+                let lift = self.bodies[index].as_ref().map_or(0.0, Body::lift);
+                // The floor and the side from which one looks are those with which she began, so that one sees her walk, turn and jump.
+                let from = self.performed.as_ref().and_then(|it| it.from).filter(|it| self.plan.place_at(*it) == self.was);
+                let began = from.map(|it| std::mem::take(&mut self.plan.at(it).people[index].body)).filter(|it| !it.is_empty());
+                let first = human.place(&built.pose(began.as_ref().unwrap_or(&person.body)));
+                let low = heaven_anim::repair::shoes(&first, human, lift).iter().flatten().map(|it| it.z).fold(f32::INFINITY, f32::min);
+                faces = heaven_anim::heading(human.turned(&first, human.pelvis) * heaven_anim::AHEAD);
+                feet = human.hips(&human.place(&built.pose(&person.body))).with_z(low);
+            }
+            let worn = self.plan.worn(way, second);
+            let who = &studio.who;
+            let switches = worn.iter().filter(|it| it.who == who.as_str()).filter_map(|it| Some((it.switch, it.state?))).collect();
+            room.fill(studio, feet, faces, frame);
+            if let Some(body) = &mut self.bodies[index] {
+                body.stand(person, &switches, None, passed, frame);
+            }
+        } else {
+            room.fill(studio, feet, faces, frame);
+        }
+        (self.lit, self.climate) = (Mood::default(), None);
     }
 
     /// What somebody has between her lips goes along with those, and hangs from them.

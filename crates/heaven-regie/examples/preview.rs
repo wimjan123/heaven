@@ -133,6 +133,7 @@ fn build_state() -> RegieApp {
         quality: heaven_regie::Preview::Normal,
         measure: None,
         live: None,
+        studio: None,
     });
     let config = Config {
         game: "Heaven Preview".into(),

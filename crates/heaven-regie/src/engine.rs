@@ -18,7 +18,7 @@ use heaven_gpu::Gpu;
 use heaven_play::{Host, Session, Shot};
 use heaven_render::{Camera, Frame, Readbacks};
 use heaven_scene::{
-    Atlas, Performed, Watched,
+    Atlas, Performed, Studio, Watched,
     plan::{Moment, Plan, View},
 };
 use rune::Waker;
@@ -47,6 +47,8 @@ pub struct Live {
     pub who: String,
     pub face: Option<LiveFace>,
     pub body: Option<Arc<Watched>>,
+    /// The second of the scene at which she began, when it is known.
+    pub from: Option<f64>,
 }
 
 impl Live {
@@ -60,7 +62,7 @@ impl Live {
         });
         // The same way around as the reader of recordings has it.
         let head = self.face.as_ref().map(|it| Quat::from_euler(EulerRot::ZXY, it.head[0], -it.head[1], it.head[2]));
-        Performed { who: self.who.clone(), curves, head, body: self.body.as_deref().copied() }
+        Performed { who: self.who.clone(), curves, head, body: self.body.as_deref().copied(), from: self.from }
     }
 }
 
@@ -75,6 +77,8 @@ pub struct DrawRequest {
     pub measure: Option<[f32; 2]>,
     /// Somebody who performs instead of the staging.
     pub live: Option<Live>,
+    /// Only her, whole, before a plain background.
+    pub studio: Option<Studio>,
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +112,7 @@ struct Drawn {
     camera: Camera,
     /// The first frame of its shot.
     shot: u32,
+    studio: bool,
 }
 
 struct SharedWorker {
@@ -480,16 +485,24 @@ fn draw_one(
         None
     };
     open.stage.performed = req.live.as_ref().map(|it| it.performed(controls));
+    open.stage.enter_studio(open.gpu, open.renderer, req.studio.clone())?;
     open.stage.frame(at, frame);
     frame.words.clear();
-    let original = stands.unwrap_or(frame.camera);
-    frame.camera = req.camera.apply(original);
-    let jumped = camera_jumped(before.map(|it| it.camera), frame.camera);
+    let own = req.studio.is_some();
+    let original = stands.filter(|_| !own).unwrap_or(frame.camera);
+    frame.camera = if own { original } else { req.camera.apply(original) };
+    let jumped = camera_jumped(before.as_ref().map(|it| it.camera), frame.camera);
     // Two shots can lie so near each other that only the plan knows of the cut between them.
-    let cut = changed || !(0.0..=0.15).contains(&delta) || jumped || before.is_none_or(|it| it.shot != shot_start);
+    let cut = changed
+        || before.as_ref().is_none_or(|it| it.studio != own)
+        || !(0.0..=0.15).contains(&delta)
+        || jumped
+        || before.is_none_or(|it| it.shot != shot_start);
     frame.cut |= cut;
-    *last = Some(Drawn { at, camera: frame.camera, shot: shot_start });
-    open.weather(at, if cut { 0.0 } else { delta as f32 }, frame)?;
+    *last = Some(Drawn { at, camera: frame.camera, shot: shot_start, studio: own });
+    if !own {
+        open.weather(at, if cut { 0.0 } else { delta as f32 }, frame)?;
+    }
 
     let draws = if req.still { if frame.cut { 8 } else { 4 } } else { 1 };
     for draw_index in 0..draws {

@@ -168,7 +168,7 @@ def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
         parts["size"] = ((size - lengths[:bones].log()) / 0.3).square().sum() * 0.5
         jolt = (body[2:] - 2 * body[1:-1] + body[:-2]) / jolts[:, None]
         parts["jolt"] = loose(jolt.square().sum(-1), 3.0).sum() / count
-        total = total + parts["length"] + parts["size"] + parts["jolt"] + (late * 1000 / 15).square().sum()
+        total = total + parts["length"] + parts["size"] + parts["jolt"] + (late * 1000 / 100).square().sum()
         if stands is not None:
             feet = body[:, soles]
             slides = (feet[1:] - feet[:-1]) * fps / 0.03
@@ -192,7 +192,7 @@ def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
         body.mul_(by), step.mul_(by), size.add_(by.log())
 
     def improve(steps_, stands=None, up=None, ground=None):
-        ways = [{"params": [body], "lr": 0.012}, {"params": [spin, step], "lr": 0.004}, {"params": [lens, size], "lr": 0.003}, {"params": [late], "lr": 0.0005}]
+        ways = [{"params": [body], "lr": 0.012}, {"params": [spin, step], "lr": 0.004}, {"params": [lens, size], "lr": 0.003}, {"params": [late], "lr": 0.002}]
         tries = torch.optim.Adam(ways, betas=(0.9, 0.98))
         slower = torch.optim.lr_scheduler.LambdaLR(tries, lambda it: min(1, (it + 5) / 25) * (0.02 + 0.98 * (0.5 + 0.5 * math.cos(math.pi * min(1, it / steps_)))))
         for turn in range(steps_):
@@ -224,16 +224,18 @@ def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
     for index, camera in enumerate(cameras):
         camera["focal"] = float(views[index].focal * lens[index].detach().exp())
         camera["late"] = float(late[index - 1].detach()) if index else 0.0
-        camera["pixels"] = misses(found, views[index], camera)
+        camera["pixels"] = misses(found, views[index], camera, fps)
     return found, stands.reshape(count, 2, 3), cameras
 
 
-def misses(points, view, camera):
+def misses(points, view, camera, fps):
     """How many pixels the middle point is off in the pictures of a camera."""
     turn, at = np.array(camera["turn"]), np.array(camera["at"])
     local = (points - at) @ turn
     flat = local[..., :2] / local[..., 2:] * camera["focal"] + view.size / 2
-    off = np.linalg.norm(flat - view.image, axis=-1)[view.there]
+    # Where he was when that camera looked, which is a little earlier or later than its clock says.
+    wanted = view.image + np.gradient(view.image, axis=0) * fps * camera["late"]
+    off = np.linalg.norm(flat - wanted, axis=-1)[view.there]
     return round(float(np.median(off)), 2) if off.size else None
 
 
@@ -303,10 +305,11 @@ def main():
     begin, end = told.range or (at[0], at[-1])
     times = np.arange(math.ceil(max(begin, at[0]) * told.fps), math.floor(min(end, at[-1]) * told.fps) + 1) / told.fps
     views = [View(path, offset - told.zero, times) for path, offset in zip(told.films, [0.0] + told.offset)]
-    # It begins and ends where some camera sees somebody. A gap in between is filled by what comes before and after it.
-    seen = np.flatnonzero(np.any([view.there for view in views], 0))
+    # It begins and ends where every camera sees somebody. A gap in between is filled by what comes before and after it.
+    # Before and after that is only a guess of one of them, such as when somebody walks up to a camera to stop it.
+    seen = np.flatnonzero(np.all([view.there for view in views], 0))
     if not len(seen):
-        sys.exit("nobody is in any of the films in these seconds")
+        sys.exit("nobody is in all of the films at once in these seconds")
     if seen[0] > 0 or seen[-1] < len(times) - 1:
         times = times[seen[0]:seen[-1] + 1]
         views = [View(path, offset - told.zero, times) for path, offset in zip(told.films, [0.0] + told.offset)]
