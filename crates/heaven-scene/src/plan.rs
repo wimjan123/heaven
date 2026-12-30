@@ -423,11 +423,16 @@ impl Plan {
         out
     }
 
-    /// The same in a moment you already have.
-    pub fn fill(&self, second: f64, out: &mut Moment) {
+    /// The frame of a second, with what is between two frames behind the comma.
+    fn frame_at(&self, second: f64) -> f64 {
         // A hair past a frame is that frame. Otherwise a second that cannot be written exactly shows the one before.
         let frame = (second * self.fps()).clamp(0.0, f64::from(self.file.frames));
-        let frame = if (frame - frame.round()).abs() < 1e-6 { frame.round() } else { frame };
+        if (frame - frame.round()).abs() < 1e-6 { frame.round() } else { frame }
+    }
+
+    /// The same in a moment you already have.
+    pub fn fill(&self, second: f64, out: &mut Moment) {
+        let frame = self.frame_at(second);
         let outside = self.is_outside(frame);
         out.people.resize_with(self.people.len(), Person::default);
         for (person, to) in self.people.iter().zip(&mut out.people) {
@@ -533,6 +538,11 @@ impl Plan {
         // The first row has nothing before it, and what comes before it would be the cut itself.
         let before = if row == 0 { [0.0; 3] } else { before };
         (0..3).any(|it| here[it] > 1.0 && here[it] > 3.0 * before[it].max(after[it]))
+    }
+
+    /// Whether one of [`Self::things`] is there at a second.
+    pub(crate) fn shows(&self, thing: usize, second: f64) -> bool {
+        self.props.get(thing).is_some_and(|it| self.thing(it, self.frame_at(second)).visible)
     }
 
     /// The sounds that begin from one second up to another.
@@ -685,6 +695,30 @@ mod tests {
         };
         assert_eq!(seen((-5000).into()), [false, true]);
         assert_eq!(seen(serde_json::Value::Null), [false, false], "a plan that says nothing keeps the usual depth");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn one_frame_on_is_the_next_frame_also_for_seconds_that_do_not_come_out_even() {
+        let folder = std::env::temp_dir().join(format!("heaven-frames-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // There in every even frame.
+        let rows: Vec<[f32; 7]> = (0..=200).map(|it| [0.0, 0.0, if it % 2 == 0 { 0.0 } else { -90000.0 }, 0.0, 0.0, 0.0, 1.0]).collect();
+        std::fs::write(folder.join("Prop.bin"), rows.as_flattened().iter().flat_map(|it| it.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        let plan = serde_json::json!({
+            "scene": "Room", "key": "", "fps": 30, "frames": 200, "place": "Room", "origin": [0, 0, 0], "yaw": 0, "beats": [], "cast": [], "sounds": [],
+            "lamps": [], "props": [{"name": "Rod_0", "mesh": "Cube", "material": "", "size": [1, 1, 1], "file": "Prop.bin", "frames": 201}]
+        });
+        std::fs::write(folder.join("plan.json"), plan.to_string()).unwrap();
+        let plan = Plan::open(&folder.join("plan.json"), |_| anyhow::bail!("nobody speaks")).unwrap();
+        for frame in 1..200 {
+            let here = f64::from(frame) / 30.0;
+            assert_eq!(plan.frame_at(here), f64::from(frame), "nothing of the next one is in it");
+            assert_eq!(plan.at(here).things[0].visible, frame % 2 == 0, "frame {frame}");
+            for beside in [-1.0, 1.0] {
+                assert_eq!(plan.shows(0, here + beside / 30.0), frame % 2 != 0, "{beside} from frame {frame}");
+            }
+        }
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

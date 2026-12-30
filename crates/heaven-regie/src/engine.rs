@@ -421,8 +421,8 @@ fn draw_one(
     let at = f64::from(req.frame) / fps;
     let before = last.take();
     let delta = before.map_or(0.0, |it| at - it.at);
+    open.stage.alone = open.stage.leaves_him(at);
     let plan = &open.stage.plan;
-    open.stage.alone = !plan.directs(at);
     // A camera that stands still counts from where the shot was in one frame, and not from where it goes.
     let stands = req.camera.still.map(|it| it.pose.camera());
     open.stage.lens = if open.stage.alone {

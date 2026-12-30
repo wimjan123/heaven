@@ -307,11 +307,12 @@ impl Store {
         }
         // An engine from before pleats had a cage of their own bakes another one from the same file.
         let pleats = if (0..about.patterns.len()).any(|it| file.has(&format!("p{it}_map_Fullness"))) { " pleats 2" } else { "" };
+        let pushes = if about.pushes.is_empty() { "" } else { " pushes 1" };
         let skin = self.raw_path(body);
         // Several people have a body with the same last name, and the cage lies on the skin of this one.
         let path = self.baked_path(
             outfit,
-            &format!("on-{}.{:016x}.cage", last(body), short(format!("{} {} {} {SOFT}{pleats}", self.stamp(outfit)?, plain(body), self.stamp(body)?))),
+            &format!("on-{}.{:016x}.cage", last(body), short(format!("{} {} {} {SOFT}{pleats}{pushes}", self.stamp(outfit)?, plain(body), self.stamp(body)?))),
         );
         if !path.exists() {
             cloth::bake(&self.raw_path(outfit), &skin).with_context(|| format!("baking {outfit} on {body}"))?.save(&path)?;

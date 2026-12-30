@@ -1,7 +1,7 @@
 //! A scene: the plan says what everybody does, the place stands around them, and a [`Frame`] comes out.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     sync::Arc,
 };
@@ -29,6 +29,7 @@ use crate::{
     companion::{Frees, Reaction, Reacts},
     cushions::Cushions,
     ground::Ground,
+    lips::{self, Between},
     location::Location,
     own::{Held, Walks, busy},
     owned::Uses,
@@ -245,6 +246,10 @@ pub struct Stage {
     snow: Vec<Snow>,
     /// What gives way under whoever sits on it.
     cushions: Cushions,
+    /// What the staging puts between somebody's lips, with `"lips": true` in the prop.
+    between: Vec<Between>,
+    /// The cues and lines that show the hands of a player who looks for himself.
+    shows_hands: BTreeSet<String>,
 }
 
 /// Where everybody and everything of a scene is, for a player who walks in it.
@@ -332,6 +337,7 @@ impl Stage {
         self.mounts.clear();
         self.parts.clear();
         self.stands.clear();
+        self.between.iter_mut().for_each(|it| it.hangs.lets_go());
         (self.reacts, self.reaction) = (None, Reaction::default());
         self.carry = None;
         self.stride.iter_mut().for_each(Walks::cut);
@@ -423,7 +429,27 @@ impl Stage {
             let known = &staged["props"];
             known.get(name).or_else(|| known.get(name.rsplit_once('_')?.0))?["held"].as_str()
         };
-        let holds = plan.things().map(|(name, ..)| Some(held(name)?.split('.').next()?.to_owned())).collect();
+        let holds: Vec<Option<String>> = plan.things().map(|(name, ..)| Some(held(name)?.split('.').next()?.to_owned())).collect();
+        let at_lips = |name: &str| {
+            let known = &staged["props"];
+            let about = known.get(name).or_else(|| known.get(name.rsplit_once('_')?.0));
+            about.is_some_and(|it| it["lips"] == true && it["held"].as_str().is_some_and(|it| it.ends_with(".head")))
+        };
+        let between = plan
+            .cast()
+            .enumerate()
+            .map(|(who, about)| {
+                let hers = plan.things().zip(&holds).enumerate().filter(|(_, ((name, ..), by))| by.as_ref() == Some(&about.name) && at_lips(name));
+                Between { who, things: hers.map(|it| it.0).collect(), hangs: Default::default() }
+            })
+            .filter(|it| !it.things.is_empty())
+            .collect();
+        let shows_hands = [&staged["cues"], &staged["lines"]]
+            .into_iter()
+            .flat_map(|it| it.as_object().into_iter().flatten())
+            .filter(|(_, it)| it["hands"] == true || it["hands"] == "there")
+            .map(|(name, _)| name.clone())
+            .collect();
         // A lamp hangs on somebody, or on a thing that somebody holds.
         let shines = plan.lamps().map(|name| {
             let lamp = &staged["lamps"][name];
@@ -533,6 +559,8 @@ impl Stage {
             brought: all_brought,
             snow,
             cushions,
+            between,
+            shows_hands,
         })
     }
 
@@ -597,15 +625,18 @@ impl Stage {
         let passed_here = passed.filter(|_| !frame.cut);
         self.tread(&way, second, passed_here, passed_here.filter(|it| goes_on(last, second, *it)), &lifted);
         self.react(second, passed);
+        // What she has on decides which face she has.
+        let worn = self.plan.worn(&way, second);
+        for ((who, body), closet) in self.plan.cast().zip(&mut self.bodies).zip(&mut self.closets) {
+            closet.change(body, worn.iter().find(|it| it.who == who.name && it.switch == OUTFIT).and_then(|it| it.state));
+        }
+        self.hang_from_lips(second, passed.filter(|_| !frame.cut));
         let climate = self.climate(&way, second);
         self.climate = (!self.reel.is_empty()).then(|| climate.clone());
         let mood = self.mood(&way, second);
         self.lit = mood.clone();
         let moment = &self.moment;
         let worn = self.plan.worn(&way, second);
-        for ((who, body), closet) in self.plan.cast().zip(&mut self.bodies).zip(&mut self.closets) {
-            closet.change(body, worn.iter().find(|it| it.who == who.name && it.switch == OUTFIT).and_then(|it| it.state));
-        }
         self.wore = worn.iter().filter_map(|it| Some((it.who.to_string(), it.switch.to_string(), it.state?.to_string()))).collect();
 
         let names: Vec<&str> = self.plan.things().map(|(name, ..)| name).collect();
@@ -1187,6 +1218,40 @@ impl Stage {
         built.put(&pose, &before, &mut person.body);
         self.moment.things.iter_mut().zip(&self.holds).filter(|it| holds(it.1)).for_each(|(it, _)| it.place.at += by);
         self.moment.lamps.iter_mut().zip(&self.shines).filter(|it| holds(&it.1.0)).for_each(|(it, _)| it.place.at += by);
+    }
+
+    /// What somebody has between her lips goes along with those, and hangs from them.
+    fn hang_from_lips(&mut self, second: f64, passed: Option<f32>) {
+        self.bodies.iter_mut().flatten().for_each(Body::begins);
+        for Between { who, things, hangs } in &mut self.between {
+            let person = &self.moment.people[*who];
+            // Before the eyes of a player who looks for himself it already has another place.
+            let own = self.carry.is_some() && self.plan.cast().nth(*who).is_some_and(|it| it.viewer);
+            let now = things.iter().copied().find(|it| self.moment.things[*it].visible).filter(|_| !own && person.present && !person.body.is_empty());
+            let mouth = now.and_then(|_| self.bodies[*who].as_mut()?.lips(person));
+            let (Some(now), Some(mouth)) = (now, mouth) else {
+                hangs.lets_go();
+                continue;
+            };
+            // A lit one that takes over from the same one stays between her lips.
+            let hers = |at: f64| things.iter().any(|it| self.plan.shows(*it, at));
+            let step = 1.0 / self.plan.fps();
+            let far = |way: f64| (1..).map(|k| f64::from(k) * step).find(|it| *it > lips::TAKES + step || !hers(second + way * it)).unwrap_or(0.0) - step;
+            let planned = self.moment.things[now].place;
+            let hung = lips::hang(hangs, &mouth, planned, lips::share(far(-1.0), far(1.0)), passed);
+            // A shape of several parts goes as one.
+            for part in things.iter().copied().filter(|it| self.moment.things[*it].visible).collect::<Vec<_>>() {
+                let part = &mut self.moment.things[part];
+                part.place = heaven_anim::Place { scale: part.place.scale, ..part.place.against(&planned).within(&hung) };
+            }
+        }
+    }
+
+    /// Whether nobody stands where the one is whose eyes the camera is, because he walks and looks for himself then. In a cue that shows his
+    /// hands he has the body that the staging gives him, also where no camera directs.
+    pub fn leaves_him(&self, second: f64) -> bool {
+        let shown = || self.plan.beat_at(second).is_some_and(|it| self.shows_hands.contains(&self.plan.beats()[it].id));
+        !self.plan.directs(second) && !shown()
     }
 
     /// The light at a second of the strip, after the beats that somebody came through.
