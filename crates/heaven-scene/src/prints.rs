@@ -569,7 +569,7 @@ impl Prints {
         build_people: impl FnOnce() -> Vec<Option<(Built, f32)>>,
     ) -> Result<Self> {
         let grounds_src = include_str!("../../../assets/grounds.json");
-        let cache_file = cast_sig.filter(|_| crate::derived_cache_enabled()).map(|sig| {
+        let cache_file = cast_sig.filter(|_| crate::derived_cache_enabled() && ground_arg.as_ref().solids.cache_stable()).map(|sig| {
             let key = prints_cache_key(gives, plan, ground_arg.as_ref(), brought, lies, sig, grounds_src);
             prints_cache_path(key)
         });
@@ -799,6 +799,7 @@ impl Prints {
         };
         let kinds: Vec<Kind> = (first..).zip(gives.iter().zip(contacts.into_iter().zip(his))).map(kind).collect::<Result<_>>()?;
         if let Some(path) = cache_file
+            && ground_final.solids.cache_stable()
             && save_prints_cache(path, &sinks, &kinds).is_ok()
         {
             crate::prune_derived_cache();

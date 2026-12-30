@@ -298,13 +298,13 @@ const AT_ONCE: usize = 128;
 /// Metres beside a cushion in which the hips of whoever touches it can be.
 const REACH: f32 = 1.3;
 
-const CUSHIONS_CACHE_MAGIC: &[u8; 8] = b"HCUSH004";
+const CUSHIONS_CACHE_MAGIC: &[u8; 8] = b"HCUSH005";
 
 fn cushions_cache_path(key: u64) -> PathBuf {
     crate::derived_cache_root().join(format!("cushions/{key:016x}.bin"))
 }
 
-fn cushions_cache_key(plan: &Plan, raw_json: &[u8], matched: &[(usize, String, Vec3, String)], cast_sig: u64) -> u64 {
+fn cushions_cache_key(plan: &Plan, raw_json: &[u8], matched: &[(usize, String, Vec3, PathBuf, String)], cast_sig: u64) -> u64 {
     let mut h = DefaultHasher::new();
     CUSHIONS_CACHE_MAGIC.hash(&mut h);
     plan.key().hash(&mut h);
@@ -312,12 +312,13 @@ fn cushions_cache_key(plan: &Plan, raw_json: &[u8], matched: &[(usize, String, V
     plan.fps().to_bits().hash(&mut h);
     raw_json.hash(&mut h);
     cast_sig.hash(&mut h);
-    for (thing, mesh, scale, stamp) in matched {
+    for (thing, mesh, scale, path, stamp) in matched {
         thing.hash(&mut h);
         mesh.hash(&mut h);
         for f in [scale.x, scale.y, scale.z] {
             f.to_bits().hash(&mut h);
         }
+        path.hash(&mut h);
         stamp.hash(&mut h);
     }
     h.finish()
@@ -446,6 +447,8 @@ fn load_cushions_cache(path: &Path, fps: f64) -> Option<Cushions> {
     Some(Cushions { all, follows, fps })
 }
 
+type MeshOrigin<'a> = &'a dyn Fn(&str) -> Option<(PathBuf, String)>;
+
 impl Cushions {
     /// `people` gives how each of the cast is built, and is only asked when there is a cushion. `mesh` gives the triangles of a mesh on its
     /// own axes.
@@ -455,9 +458,9 @@ impl Cushions {
         people: impl FnOnce() -> Vec<Option<Built>>,
         mesh: impl Fn(&str) -> Result<Vec<Triangle>>,
         cast_sig: u64,
-        stamp: impl Fn(&str) -> String,
+        origin: impl Fn(&str) -> Option<(PathBuf, String)>,
     ) -> Result<Self> {
-        let meta = (cast_sig, &stamp as &dyn Fn(&str) -> String);
+        let meta = (cast_sig, &origin as MeshOrigin<'_>);
         Self::open_with_cache(data, plan, people, mesh, Some(meta))
     }
 
@@ -466,7 +469,7 @@ impl Cushions {
         plan: &Plan,
         people: impl FnOnce() -> Vec<Option<Built>>,
         mesh: impl Fn(&str) -> Result<Vec<Triangle>>,
-        cache: Option<(u64, &dyn Fn(&str) -> String)>,
+        cache: Option<(u64, MeshOrigin<'_>)>,
     ) -> Result<Self> {
         let path = data.join("Cushions.json");
         if !trail::exists(&path) {
@@ -491,11 +494,17 @@ impl Cushions {
         if matched.is_empty() {
             return Ok(Self::default());
         }
-        let cache_file = cache.filter(|_| crate::derived_cache_enabled()).map(|(cast_sig, stamp)| {
-            let sigs: Vec<_> = matched.iter().map(|(t, n, s, _)| (*t, n.clone(), *s, stamp(n))).collect();
-            cushions_cache_path(cushions_cache_key(plan, &raw_json, &sigs, cast_sig))
+        let cache_state = cache.filter(|_| crate::derived_cache_enabled()).and_then(|(cast_sig, origin)| {
+            let mut sigs = Vec::with_capacity(matched.len());
+            let mut before = Vec::with_capacity(matched.len());
+            for (t, n, s, _) in &matched {
+                let (p, st) = origin(n)?;
+                before.push((n.clone(), (p.clone(), st.clone())));
+                sigs.push((*t, n.clone(), *s, p, st));
+            }
+            Some((cushions_cache_path(cushions_cache_key(plan, &raw_json, &sigs, cast_sig)), origin, before))
         });
-        if let Some(file) = &cache_file
+        if let Some((file, _, _)) = &cache_state
             && let Some(cached) = load_cushions_cache(file, plan.fps())
         {
             let _s = heaven_asset::trace::span("stage", "cushions.cache_hit");
@@ -512,6 +521,10 @@ impl Cushions {
                 found.push((thing, lies, gives, cover));
             }
         }
+        // Revalidate every matched mesh's resolved path and stamp after fetching so a checkout-local
+        // override or concurrent update cannot persist replacement geometry under an older cache key.
+        let cache_file =
+            cache_state.and_then(|(file, origin, before)| before.iter().all(|(name, expected)| origin(name).as_ref() == Some(expected)).then_some(file));
         if found.is_empty() {
             return Ok(Self::default());
         }

@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 
@@ -325,6 +325,8 @@ pub(crate) type Origin = Arc<dyn Fn(&str) -> Option<Source> + Send + Sync>;
 struct Slot {
     shape: OnceLock<Shape>,
     source: Option<Source>,
+    /// Set if fetching failed or its resolved origin/stamp changed around fetch.
+    tainted: AtomicBool,
 }
 
 /// The slots of every place that is open, by their source.
@@ -354,7 +356,7 @@ impl Slots {
             self.all.retain(|_, it| it.strong_count() > 0);
             self.sweep = (2 * self.all.len()).max(256);
         }
-        let made = Arc::new(Slot { shape: OnceLock::new(), source: Some(source.clone()) });
+        let made = Arc::new(Slot { shape: OnceLock::new(), source: Some(source.clone()), tainted: AtomicBool::new(false) });
         self.all.insert(source, Arc::downgrade(&made));
         made
     }
@@ -445,6 +447,9 @@ impl Slot {
             }
             let read = fetch(name);
             let still_same = valid_before && origin.and_then(|o| o(name)) == self.source;
+            if read.is_none() || (origin.is_some() && !still_same) {
+                self.tainted.store(true, Ordering::Release);
+            }
             if let Some(source) = &self.source
                 && (read.is_none() || !still_same)
             {
@@ -687,6 +692,13 @@ impl Solids {
             piece.moves.hash(&mut h);
         }
         h.finish()
+    }
+
+    /// Whether every registered mesh slot loaded cleanly and still resolves to its registered origin/stamp.
+    pub(crate) fn cache_stable(&self) -> bool {
+        self.meshes.iter().all(|mesh| {
+            !mesh.slot.tainted.load(Ordering::Acquire) && (self.origin.is_none() || self.origin.as_ref().and_then(|o| o(&mesh.name)) == mesh.slot.source)
+        })
     }
 
     pub fn len(&self) -> usize {

@@ -166,6 +166,7 @@ pub(crate) mod tests {
             }
         }
         let src = (folder.join("grid.heav"), "v1".to_owned());
+        let seat_origin = (folder.join("seat.heav"), "v1".to_owned());
 
         // 1. Cold run with trail off warms Prints, Cushions, and Solids disk caches.
         let print_calls = AtomicUsize::new(0);
@@ -185,7 +186,7 @@ pub(crate) mod tests {
             },
             |_| Ok(seat_tris.clone()),
             sig,
-            |_| "v1".into(),
+            |_| Some(seat_origin.clone()),
         )
         .unwrap();
         {
@@ -220,7 +221,7 @@ pub(crate) mod tests {
             },
             |_| Ok(seat_tris.clone()),
             sig,
-            |_| "v1".into(),
+            |_| Some(seat_origin.clone()),
         )
         .unwrap();
         {
@@ -267,7 +268,7 @@ pub(crate) mod tests {
                 Ok(seat_tris.clone())
             },
             sig,
-            |_| "v1".into(),
+            |_| Some(seat_origin.clone()),
         )
         .unwrap();
         {
@@ -294,6 +295,111 @@ pub(crate) mod tests {
         assert!(heard.files.contains(&cushion_rig_dep), "packaging trail must collect cushions/rig dependency even with warm cache");
         assert!(heard.files.contains(&cushion_mesh_dep), "packaging trail must collect cushions/mesh dependency even with warm cache");
         assert!(heard.files.contains(&solid_mesh_dep), "packaging trail must collect solid mesh dependency even with warm cache");
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn prints_and_cushions_do_not_persist_when_mesh_origin_changes_or_fetch_fails() {
+        use std::sync::Mutex;
+
+        let folder = std::env::temp_dir().join(format!("heaven-cache-origin-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let _cache = TestCacheGuard::new(folder.join("cache"));
+
+        let prop_rows: Vec<f32> = (0..3).flat_map(|_| [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]).collect();
+        std::fs::write(folder.join("Seat.bin"), prop_rows.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        std::fs::write(folder.join("Cushions.json"), r#"{"Seat": {"up": [0, 0, 1], "deepest": 0.08}}"#).unwrap();
+        let plan_json = serde_json::json!({
+            "scene": "Lane", "key": "origin-race", "fps": 30, "frames": 2, "place": "Lane", "origin": [0, 0, 0], "yaw": 0,
+            "beats": [], "cast": [], "sounds": [], "lamps": [],
+            "props": [{"name": "Seat_0", "mesh": "/Game/Lane/Meshes/Seat", "material": "", "size": [1, 1, 1], "file": "Seat.bin", "frames": 3}]
+        });
+        std::fs::write(folder.join("plan.json"), plan_json.to_string()).unwrap();
+        let plan = Plan::open(&folder.join("plan.json"), |_| anyhow::bail!("nobody speaks")).unwrap();
+        let gives = [Gives { ground: "packed_snow".into(), on: vec!["Road".into()], fixed: false, sinks: 0.01, deepest: 0.02, runners: 0.0 }];
+        let sig = 0xBADC_0FFE_u64;
+
+        // 1a. Prints: solid origin switches to a local override AFTER cache key computation (during build)
+        // -> cache_stable() is true at entry, false before save_prints_cache -> must NOT persist.
+        let shared_road = (folder.join("shared/road.heav"), "v1".to_owned());
+        let local_road = (folder.join("local/road.heav"), "v1".to_owned());
+        let cur_road = Arc::new(Mutex::new(shared_road.clone()));
+        let cur_origin = Arc::clone(&cur_road);
+        let cur_fetch = Arc::clone(&cur_road);
+        let local_road_cb = local_road.clone();
+        let mut s_override = Solids::common(
+            Arc::new(move |_| {
+                *cur_fetch.lock().unwrap() = local_road_cb.clone();
+                Some(vec![[vec3(-2.0, -2.0, 0.0), vec3(2.0, -2.0, 0.0), vec3(0.0, 2.0, 0.0)]])
+            }),
+            Arc::new(move |_| Some(cur_origin.lock().unwrap().clone())),
+        );
+        s_override.stand("/Game/Lane/Meshes/Road", Affine3A::IDENTITY, (Vec3::splat(-2.0), Vec3::splat(2.0)), false);
+        s_override.ready();
+        assert!(s_override.cache_stable());
+        let g_override = Ground { name: "Lane".into(), solids: s_override, controls: Vec::new(), loose: Vec::new(), arranged: Vec::new(), start: None };
+        let _ = Prints::open_shared_cached(&gives, &plan, &g_override, None, Some(sig), || {
+            // Simulate lazy solid fetch observing an override mid-Prints::build.
+            assert!(g_override.solids.ray(vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0), &|_| false).is_some());
+            Vec::new()
+        })
+        .unwrap();
+        assert!(!g_override.solids.cache_stable());
+        assert!(!folder.join("cache/prints").exists() || std::fs::read_dir(folder.join("cache/prints")).unwrap().next().is_none());
+
+        // 1b. Also when solid fetch fails (returns None) mid-build -> must NOT persist prints cache.
+        let shared_road2 = (folder.join("shared/road2.heav"), "v1".to_owned());
+        let sr2 = shared_road2.clone();
+        let mut s_fail = Solids::common(Arc::new(|_| None), Arc::new(move |_| Some(sr2.clone())));
+        s_fail.stand("/Game/Lane/Meshes/Road", Affine3A::IDENTITY, (Vec3::splat(-2.0), Vec3::splat(2.0)), false);
+        s_fail.ready();
+        assert!(s_fail.cache_stable());
+        let g_fail = Ground { name: "Lane".into(), solids: s_fail, controls: Vec::new(), loose: Vec::new(), arranged: Vec::new(), start: None };
+        let _ = Prints::open_shared_cached(&gives, &plan, &g_fail, None, Some(sig), || {
+            let _ = g_fail.solids.ray(vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0), &|_| false);
+            Vec::new()
+        })
+        .unwrap();
+        assert!(!g_fail.solids.cache_stable());
+        assert!(!folder.join("cache/prints").exists() || std::fs::read_dir(folder.join("cache/prints")).unwrap().next().is_none());
+
+        // 2. Cushions: mesh origin switches to a local override during triangle fetch -> must NOT persist under shared key.
+        let shared_seat = (folder.join("shared/seat.heav"), "v1".to_owned());
+        let local_seat = (folder.join("local/seat.heav"), "v1".to_owned());
+        let seat_tris =
+            vec![[vec3(-0.3, -0.3, 0.0), vec3(0.3, -0.3, 0.0), vec3(0.3, 0.3, 0.0)], [vec3(-0.3, -0.3, 0.0), vec3(0.3, 0.3, 0.0), vec3(-0.3, 0.3, 0.0)]];
+        let cur_seat = Arc::new(Mutex::new(shared_seat.clone()));
+        let _ = Cushions::open_cached(
+            &folder,
+            &plan,
+            Vec::new,
+            |_| {
+                *cur_seat.lock().unwrap() = local_seat.clone();
+                Ok(seat_tris.clone())
+            },
+            sig,
+            |_| Some(cur_seat.lock().unwrap().clone()),
+        )
+        .unwrap();
+        assert!(!folder.join("cache/cushions").exists() || std::fs::read_dir(folder.join("cache/cushions")).unwrap().next().is_none());
+
+        // Subsequent run once shared origin is restored must NOT hit a poisoned cache; it computes and persists cleanly.
+        let calls = AtomicUsize::new(0);
+        let _ = Cushions::open_cached(
+            &folder,
+            &plan,
+            || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Vec::new()
+            },
+            |_| Ok(seat_tris.clone()),
+            sig,
+            |_| Some(shared_seat.clone()),
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
 
         let _ = std::fs::remove_dir_all(&folder);
     }

@@ -751,7 +751,7 @@ impl Stage {
                 built,
                 |mesh| crate::ground::triangles(&store, mesh),
                 cast_sig,
-                |mesh| store.stamp(mesh).unwrap_or_default(),
+                |mesh| Some((store.raw_path(mesh), store.stamp(mesh).ok()?)),
             )?
         };
         Ok(Self {
