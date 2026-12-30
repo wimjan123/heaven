@@ -102,12 +102,18 @@ impl SyntheticBackend {
 
 impl RenderBackend for SyntheticBackend {
     fn open_scene(&mut self, generation: u64, _scene: &str) {
-        self.events.push_back(RenderEvent::Ready { generation, plan: self.plan.clone(), audio: None, audio_error: Some("Voorvertoning".into()) });
+        self.events.push_back(RenderEvent::Ready {
+            generation,
+            plan: self.plan.clone(),
+            audio: None,
+            audio_error: Some("Voorvertoning".into()),
+            audio_pending: false,
+        });
     }
 
     fn request_draw(&mut self, req: DrawRequest) {
         let (shot, pixels) = self.push_synthetic(&req);
-        self.events.push_back(RenderEvent::Frame { generation: req.generation, request: Box::new(req), shot, pixels, distance: None });
+        self.events.push_back(RenderEvent::Frame { generation: req.generation, request: Box::new(req), shot, pixels, distance: None, more_settle: 0 });
     }
 
     fn drain_events(&mut self) -> Vec<RenderEvent> {

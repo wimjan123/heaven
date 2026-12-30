@@ -79,7 +79,7 @@ const EDGED: f32 = 0.12;
 const STEEP: f32 = 0.15;
 
 pub enum SnowGround {
-    Owned(Ground),
+    Owned(Box<Ground>),
     Shared(Arc<Ground>),
 }
 
@@ -124,7 +124,7 @@ fn eased([from, to]: [f32; 2], x: f32) -> f32 {
 
 impl Snow {
     pub fn new(data: &Path, kinds: &[Gives], ground: Ground) -> Result<Self> {
-        Self::from_ground(data, kinds, SnowGround::Owned(ground))
+        Self::from_ground(data, kinds, SnowGround::Owned(Box::new(ground)))
     }
 
     pub fn new_shared(data: &Path, kinds: &[Gives], ground: Arc<Ground>) -> Result<Self> {
@@ -252,7 +252,7 @@ pub(crate) mod tests {
         Snow {
             place: "Hill".into(),
             snow: vec![Some(gives), None],
-            ground: SnowGround::Owned(ground),
+            ground: SnowGround::Owned(Box::new(ground)),
             shapes: BTreeMap::from([("Runner".into(), Under::Runner(Runner { from: -0.6, until: 0.7, half: 0.04 }))]),
         }
     }
