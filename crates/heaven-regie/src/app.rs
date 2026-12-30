@@ -1699,7 +1699,7 @@ impl RegieApp {
             let second = f64::from(frame.saturating_sub(it.begin)) / f64::from(self.plan.as_ref()?.fps.max(1));
             Some(Acted { seen: it.solved.clone()?, second, walks: self.live_steps })
         });
-        (face.is_some() || body.is_some() || acted.is_some()).then(|| Live { who, face, body, from, acted })
+        (face.is_some() || body.is_some() || acted.is_some()).then_some(Live { who, face, body, from, acted })
     }
 
     fn poll_mocap(&mut self, tx: &mut Tx) -> bool {

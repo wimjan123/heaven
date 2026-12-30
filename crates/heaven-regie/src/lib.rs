@@ -193,7 +193,7 @@ mod tests {
             let view = CameraPose { eye: [orig.eye[0] + req.camera.right, orig.eye[1] + req.camera.forward, orig.eye[2] + req.camera.up], ..orig };
             self.events.push_back(RenderEvent::Frame {
                 generation: req.generation,
-                request: req.clone(),
+                request: Box::new(req.clone()),
                 shot: ShotInfo { frame: req.frame, size: [w, h], place: "Studio".into(), original: orig, view },
                 pixels: Arc::from(pixels),
                 distance: req.measure.map(|at| 4.0 + at[0]),

@@ -87,7 +87,7 @@ pub struct DrawRequest {
 pub enum RenderEvent {
     Progress { generation: u64, text: String },
     Ready { generation: u64, plan: PlanSummary, audio: Option<Arc<Vec<[f32; 2]>>>, audio_error: Option<String> },
-    Frame { generation: u64, request: DrawRequest, shot: ShotInfo, pixels: Arc<[u8]>, distance: Option<f32> },
+    Frame { generation: u64, request: Box<DrawRequest>, shot: ShotInfo, pixels: Arc<[u8]>, distance: Option<f32> },
     Failed { generation: u64, message: String },
 }
 
@@ -329,7 +329,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                         },
                         seq,
                     );
-                    shared.push_event(RenderEvent::Frame { generation: req.generation, request: req, shot, pixels, distance });
+                    shared.push_event(RenderEvent::Frame { generation: req.generation, request: Box::new(req), shot, pixels, distance });
                 }
                 Err(why) => {
                     shared.push_event(RenderEvent::Failed { generation: req.generation, message: format!("{why:#}") });
