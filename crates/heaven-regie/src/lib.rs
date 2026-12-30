@@ -226,6 +226,7 @@ mod tests {
                 shot: ShotInfo { frame: req.frame, size: [w, h], place: "Studio".into(), original: orig, view },
                 pixels: Arc::from(pixels),
                 distance: req.measure.map(|at| 4.0 + at[0]),
+                more_settle: 0,
             });
         }
 

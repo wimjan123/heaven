@@ -5,7 +5,7 @@ mod flex;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -172,17 +172,44 @@ struct Wears {
 }
 
 /// Another map in which the scene goes on.
-struct Next {
-    name: String,
+struct LoadedNext {
     place: Place,
-    /// How the axes of the place where the scene began lie in this one.
-    lies: heaven_anim::Place,
     /// What each thing of the scene is called here. Empty for one that this place does not have.
     actors: Vec<String>,
 }
 
+struct Next {
+    name: String,
+    map: String,
+    /// How the axes of the place where the scene began lie in this one.
+    lies: heaven_anim::Place,
+    loaded: Option<LoadedNext>,
+}
+
 fn needs_shelter(reel: &Reel, place: &Place, next: &[Next]) -> bool {
-    !reel.is_empty() || place.air.has_breath() || next.iter().any(|it| it.place.air.has_breath())
+    !reel.is_empty() || place.air.has_breath() || next.iter().any(|it| it.loaded.as_ref().is_some_and(|l| l.place.air.has_breath()))
+}
+
+fn load_next_place(
+    gpu: &mut Gpu,
+    renderer: &mut Renderer,
+    library: &mut Library,
+    plan: &Plan,
+    map: &str,
+    lies: &heaven_anim::Place,
+    data: &Path,
+) -> Result<LoadedNext> {
+    let place = Place::open(gpu, renderer, library, map, data)?;
+    let first = plan.at(0.0);
+    let actors = plan
+        .things()
+        .zip(&first.things)
+        .map(|((actor, mesh, _), thing)| {
+            let shape = mesh.rsplit('/').next().unwrap_or_default().split('.').next().unwrap_or_default();
+            if place.has(actor) { actor.to_owned() } else { place.called(shape, Some(lies.point(thing.place.at))).pop().map(|it| it.0).unwrap_or_default() }
+        })
+        .collect();
+    Ok(LoadedNext { place, actors })
 }
 
 pub struct Stage {
@@ -289,6 +316,10 @@ pub struct Stage {
     between: Vec<Between>,
     /// The cues and lines that show the hands of a player who looks for himself.
     shows_hands: BTreeSet<String>,
+    /// Root checkout path, atlas, and cast signature for lazy loading of secondary places.
+    root: PathBuf,
+    atlas: Atlas,
+    cast_sig: u64,
 }
 
 /// Where everybody and everything of a scene is, for a player who walks in it.
@@ -391,6 +422,15 @@ impl Stage {
 
     /// `root` is the checkout: BuildData beside Saved/Scenes with the plan.
     pub fn open(gpu: &mut Gpu, renderer: &mut Renderer, library: &mut Library, root: &Path, scene: &str) -> Result<Self> {
+        Self::open_mode(gpu, renderer, library, root, scene, false)
+    }
+
+    /// Like [`Self::open`], deferring loading of secondary places until [`Self::prepare_place`] is called for a frame in them.
+    pub fn open_lazy(gpu: &mut Gpu, renderer: &mut Renderer, library: &mut Library, root: &Path, scene: &str) -> Result<Self> {
+        Self::open_mode(gpu, renderer, library, root, scene, true)
+    }
+
+    fn open_mode(gpu: &mut Gpu, renderer: &mut Renderer, library: &mut Library, root: &Path, scene: &str, lazy_next: bool) -> Result<Self> {
         let _span_stage = heaven_asset::trace::span_detail("stage", "stage.open", || scene.to_owned());
         let path = root.join(format!("Saved/Scenes/{scene}/plan.json"));
         let store = library.store.clone();
@@ -436,29 +476,28 @@ impl Stage {
             let _s = heaven_asset::trace::span("stage", "stage.places_next");
             for name in plan.places().into_iter().skip(1) {
                 let (Some(home), Some(lies)) = (atlas.find(&name), atlas.across(&name, plan.place_at(0.0))) else { continue };
-                let place = Place::open(gpu, renderer, library, &home.map, &root.join("BuildData"))?;
                 let lies = heaven_anim::Place::new(lies.at, Quat::from_rotation_z(lies.yaw));
-                let first = plan.at(0.0);
-                let actors = plan
-                    .things()
-                    .zip(&first.things)
-                    .map(|((actor, mesh, _), thing)| {
-                        let shape = mesh.rsplit('/').next().unwrap_or_default().split('.').next().unwrap_or_default();
-                        if place.has(actor) {
-                            actor.to_owned()
-                        } else {
-                            place.called(shape, Some(lies.point(thing.place.at))).pop().map(|it| it.0).unwrap_or_default()
-                        }
-                    })
-                    .collect();
-                next.push(Next { name, place, lies, actors });
+                let loaded = if lazy_next { None } else { Some(load_next_place(gpu, renderer, library, &plan, &home.map, &lies, &root.join("BuildData"))?) };
+                next.push(Next { name, map: home.map.clone(), lies, loaded });
             }
         }
-        let maps = std::iter::once(plan.place_at(0.0)).chain(next.iter().map(|it: &Next| it.name.as_str()));
-        let shelters = {
+        let mut shelters = {
             let _s = heaven_asset::trace::span("stage", "stage.shelters");
-            sheltered(needs_shelter(&reel, &place, &next), &store, &library.own, &atlas, &root.join("BuildData"), maps)
+            if lazy_next {
+                let mut out =
+                    sheltered(needs_shelter(&reel, &place, &next), &store, &library.own, &atlas, &root.join("BuildData"), std::iter::once(plan.place_at(0.0)));
+                if !out.is_empty() {
+                    out.resize_with(1 + next.len(), || None);
+                }
+                out
+            } else {
+                let maps = std::iter::once(plan.place_at(0.0)).chain(next.iter().map(|it: &Next| it.name.as_str()));
+                sheltered(needs_shelter(&reel, &place, &next), &store, &library.own, &atlas, &root.join("BuildData"), maps)
+            }
         };
+        if !lazy_next && shelters.len() < 1 + next.len() && !shelters.is_empty() {
+            shelters.resize_with(1 + next.len(), || None);
+        }
         let staged: serde_json::Value = if trail::exists(&told) {
             serde_json::from_slice(&trail::read(&told)?).with_context(|| told.display().to_string())?
         } else {
@@ -621,11 +660,15 @@ impl Stage {
             h.finish()
         };
         let (mut prints, mut snow, mut all_brought) = (Vec::new(), Vec::new(), Vec::new());
-        let first = (plan.place_at(0.0).to_owned(), None, &place);
-        let gives = std::iter::once(first).chain(next.iter().map(|it: &Next| (it.name.clone(), Some(&it.lies), &it.place)));
+        let first = (0usize, plan.place_at(0.0).to_owned(), None, &place);
+        let gives = std::iter::once(first).chain(
+            next.iter()
+                .enumerate()
+                .filter_map(|(i, it): (usize, &Next)| it.loaded.as_ref().map(|loaded| (i + 1, it.name.clone(), Some(&it.lies), &loaded.place))),
+        );
         {
             let _s_prints = heaven_asset::trace::span("stage", "stage.prints_total");
-            for (place_idx, (name, lies, place)) in gives.enumerate() {
+            for (place_idx, name, lies, place) in gives {
                 let gives = Gives::open(&root.join("BuildData"), &name)?;
                 if gives.is_empty() {
                     continue;
@@ -750,7 +793,81 @@ impl Stage {
             cushions,
             between,
             shows_hands,
+            root: root.to_path_buf(),
+            atlas,
+            cast_sig,
         })
+    }
+
+    /// Ensure the secondary place used at `second` is loaded (when opened with [`Self::open_lazy`]).
+    pub fn prepare_place(&mut self, gpu: &mut Gpu, renderer: &mut Renderer, library: &mut Library, second: f64) -> Result<()> {
+        let here = self.plan.place_at(second);
+        let Some(idx) = self.next.iter().position(|it| it.name == here && it.loaded.is_none()) else {
+            return Ok(());
+        };
+        let _s = heaven_asset::trace::span_detail("stage", "stage.prepare_place", || here.to_owned());
+        let data = self.root.join("BuildData");
+        let name = self.next[idx].name.clone();
+        let map = self.next[idx].map.clone();
+        let lies = self.next[idx].lies;
+        let loaded = load_next_place(gpu, renderer, library, &self.plan, &map, &lies, &data)?;
+        let need_shelter = !self.reel.is_empty() || loaded.place.air.has_breath();
+        if need_shelter {
+            if self.shelters.len() < 1 + self.next.len() {
+                self.shelters.resize_with(1 + self.next.len(), || None);
+            }
+            if self.shelters[idx + 1].is_none() {
+                let mut one = sheltered(true, &library.store, &library.own, &self.atlas, &data, std::iter::once(name.as_str()));
+                if let Some(entry) = one.pop() {
+                    self.shelters[idx + 1] = entry;
+                }
+            }
+        }
+        let gives = Gives::open(&data, &name)?;
+        if !gives.is_empty() {
+            let build_people = || -> Vec<_> {
+                let _s = heaven_asset::trace::span("stage", "stage.prints_built");
+                self.plan
+                    .cast()
+                    .zip(&self.bodies)
+                    .map(|(who, body)| {
+                        let built = Built::of(who, &self.people).map_err(|why| trail::lost(format!("{} leaves no prints: {why:#}", who.name))).ok()?;
+                        Some((built, body.as_ref().map_or(0.0, Body::sole)))
+                    })
+                    .collect()
+            };
+            let soft = |mesh: &str| gives.iter().any(|it| it.has(shape(mesh)));
+            let own_soft: Vec<(usize, String)> = self
+                .plan
+                .things()
+                .enumerate()
+                .filter(|(index, it)| self.props[*index].thing.is_some() && soft(it.1))
+                .map(|(i, it)| (i, it.1.to_owned()))
+                .collect();
+            let shelter_ground = self.shelters.get(idx + 1).and_then(Option::as_ref).map(|(g, _)| Arc::clone(g));
+            let (mut trod, snow_one, brought) = if own_soft.is_empty()
+                && let Some(shared_ground) = shelter_ground
+            {
+                let trod = Prints::open_shared_cached(&gives, &self.plan, &shared_ground, Some(&lies), self.cast_sig, build_people)?;
+                let snow_one = Snow::new_shared(&data, &gives, shared_ground)?;
+                (trod, snow_one, Vec::new())
+            } else {
+                let mut ground = Ground::open(&library.store, &data, &library.own, &self.atlas, &name)?;
+                let brought = own_soft
+                    .iter()
+                    .map(|(thing, mesh)| Ok(Brought { thing: *thing, piece: ground.bring(&library.store, mesh)? }))
+                    .collect::<Result<Vec<_>>>()?;
+                let trod = Prints::open_cached(&gives, &self.plan, &mut ground, &brought, Some(&lies), self.cast_sig, build_people)?;
+                let snow_one = Snow::new(&data, &gives, ground)?;
+                (trod, snow_one, brought)
+            };
+            trod.find(|names| loaded.place.numbers(names));
+            self.prints.push(trod);
+            self.snow.push(snow_one);
+            self.brought.push(brought);
+        }
+        self.next[idx].loaded = Some(loaded);
+        Ok(())
     }
 
     /// Everything as it is at a second of the strip.
@@ -869,7 +986,7 @@ impl Stage {
                 }
                 (Some(_), None) => {}
                 (None, at) => {
-                    moved.insert(next.map_or(&self.props[index].actor, |it| &self.next[it].actors[index]), at);
+                    moved.insert(next.and_then(|it| self.next[it].loaded.as_ref()).map_or(&self.props[index].actor, |it| &it.actors[index]), at);
                 }
             }
         }
@@ -877,17 +994,14 @@ impl Stage {
             moved.entry(name).or_insert(Some(*place));
         }
         let lit = |name: &str| crate::place::lit(&self.only, name);
-        next.map_or(&self.place, |it| &self.next[it].place).stand(&moved, lit, &climate, &mood, frame);
-        let air = &next.map_or(&self.place, |it| &self.next[it].place).air;
+        let active_place = next.and_then(|it| self.next[it].loaded.as_ref()).map_or(&self.place, |it| &it.place);
+        active_place.stand(&moved, lit, &climate, &mood, frame);
+        let air = &active_place.air;
         for (index, ((_, mesh, _), thing)) in self.plan.things().zip(&moment.things).enumerate().filter(|it| it.1.1.visible) {
             air.smokes(number(index), mesh, &thing.place.matrix(), &climate, frame);
         }
         // Only where there is weather, only when the staging asks for wind, and not for somebody in a room.
-        let gust = if self.climate.is_some() || next.map_or(&self.place, |it| &self.next[it].place).air.day.is_some() {
-            climate.gust(second as f32)
-        } else {
-            Vec3::ZERO
-        };
+        let gust = if self.climate.is_some() || active_place.air.day.is_some() { climate.gust(second as f32) } else { Vec3::ZERO };
         let breath = air.has_breath() && lit("Smoke");
         if !breath || passed.is_none() {
             self.breaths.clear();
@@ -1041,7 +1155,7 @@ impl Stage {
             frame.soft.extend(prints.lay(&way, self.plan.behind(second), second, eye, &own, self.walks));
         }
         // A thing of the scene has a number of its own, and one that belongs to the place has that of the place where everybody is now.
-        let (props, next) = (&self.props, next.map(|it| &self.next[it]));
+        let (props, next) = (&self.props, next.and_then(|it| self.next[it].loaded.as_ref()));
         let here = |thing: usize| match next {
             _ if !shown[thing] => None,
             _ if props[thing].thing.is_some() => Some(number(thing)),
@@ -1723,7 +1837,9 @@ impl Stage {
         let name = self.plan.place_at(0.0).to_owned();
         {
             let _s = heaven_asset::trace::span("stage", "stage.refresh_places");
-            for (name, place) in std::iter::once((&name, &mut self.place)).chain(self.next.iter_mut().map(|it| (&it.name, &mut it.place))) {
+            for (name, place) in
+                std::iter::once((&name, &mut self.place)).chain(self.next.iter_mut().filter_map(|it| it.loaded.as_mut().map(|l| (&it.name, &mut l.place))))
+            {
                 // What gives way can have other numbers now.
                 if place.refresh(gpu, renderer, library)? {
                     self.prints.iter_mut().filter(|it| it.place == *name).for_each(|it| it.find(|names| place.numbers(names)));
@@ -1732,8 +1848,16 @@ impl Stage {
         }
         if self.shelters.is_empty() && needs_shelter(&self.reel, &self.place, &self.next) {
             let data = library.root().join("BuildData");
-            let maps = std::iter::once(name.as_str()).chain(self.next.iter().map(|it| it.name.as_str()));
-            self.shelters = sheltered(true, &library.store, &library.own, &Atlas::open(&data)?, &data, maps);
+            let mut out = sheltered(true, &library.store, &library.own, &Atlas::open(&data)?, &data, std::iter::once(name.as_str()));
+            for it in &self.next {
+                if it.loaded.is_some() {
+                    let mut one = sheltered(true, &library.store, &library.own, &self.atlas, &data, std::iter::once(it.name.as_str()));
+                    out.push(one.pop().flatten());
+                } else {
+                    out.push(None);
+                }
+            }
+            self.shelters = out;
         }
         Ok(())
     }
@@ -1741,7 +1865,7 @@ impl Stage {
     /// What is wrong with the files of its places as they lie on the disk now.
     pub fn wrong(&self) -> impl Iterator<Item = &String> {
         std::iter::once(&self.place)
-            .chain(self.next.iter().map(|it| &it.place))
+            .chain(self.next.iter().filter_map(|it| it.loaded.as_ref().map(|l| &l.place)))
             .filter_map(Place::wrong)
             .chain(&self.sky.wrong)
             .chain(&self.grips.wrong)
@@ -1791,7 +1915,7 @@ impl Stage {
             people: shown.map(|(it, who)| (who.name.clone(), it.body[0].at)).collect(),
             things: things
                 .flat_map(|(index, ((name, ..), it))| {
-                    let actor = next.map_or(&self.props[index].actor, |it| &self.next[it].actors[index]);
+                    let actor = next.and_then(|it| self.next[it].loaded.as_ref()).map_or(&self.props[index].actor, |it| &it.actors[index]);
                     let actor = Some(actor.clone()).filter(|it| !it.is_empty() && it != name);
                     let place = it.place.matrix();
                     [Some(name.to_owned()), actor].into_iter().flatten().map(move |name| (name, place))

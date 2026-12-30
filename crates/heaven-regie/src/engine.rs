@@ -89,7 +89,7 @@ pub enum RenderEvent {
     Progress { generation: u64, text: String },
     Ready { generation: u64, plan: PlanSummary, audio: Option<Arc<Vec<[f32; 2]>>>, audio_error: Option<String>, audio_pending: bool },
     AudioReady { generation: u64, audio: Option<Arc<Vec<[f32; 2]>>>, audio_error: Option<String> },
-    Frame { generation: u64, request: Box<DrawRequest>, shot: ShotInfo, pixels: Arc<[u8]>, distance: Option<f32> },
+    Frame { generation: u64, request: Box<DrawRequest>, shot: ShotInfo, pixels: Arc<[u8]>, distance: Option<f32>, more_settle: u8 },
     Failed { generation: u64, message: String },
 }
 
@@ -114,13 +114,22 @@ struct Mailbox {
 }
 
 /// The last picture that was drawn, to know whether the next one goes on from it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Drawn {
     at: f64,
     camera: Camera,
     /// The first frame of its shot.
     shot: u32,
     studio: bool,
+    /// Snapshot of the request that populated `frame_buf`, so progressive settle refinement
+    /// can reuse `frame_buf` directly without re-running `Stage::frame`.
+    scene: String,
+    frame: u32,
+    adj: Adjustment,
+    quality: Preview,
+    live: Option<Live>,
+    studio_req: Option<Studio>,
+    shot_info: ShotInfo,
 }
 
 struct SharedWorker {
@@ -381,7 +390,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
             shared.vram_bytes.store(vram, Ordering::Relaxed);
             trace::counter("vram_mib", vram >> 20);
             match draw_res {
-                Ok((shot, pixels, distance)) => {
+                Ok((shot, pixels, distance, more_settle)) => {
                     let seq = surface_seq.fetch_add(1, Ordering::Relaxed);
                     {
                         let _s_push = trace::span("worker", "draw.surface_push");
@@ -397,7 +406,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                         );
                     }
                     trace::instant("worker", "worker.event_frame", "");
-                    shared.push_event(RenderEvent::Frame { generation: req.generation, request: Box::new(req), shot, pixels, distance });
+                    shared.push_event(RenderEvent::Frame { generation: req.generation, request: Box::new(req), shot, pixels, distance, more_settle });
                 }
                 Err(why) => {
                     shared.push_event(RenderEvent::Failed { generation: req.generation, message: format!("{why:#}") });
@@ -420,6 +429,7 @@ fn ensure_session_and_atlas(host: &Host, session: &mut Option<Session>, atlas: &
             let _s = trace::span("open", "open.session_new");
             Session::new_with_sharpest(host, gpu, &shot, 1024)?
         };
+        sess.set_lazy_places(std::env::var_os("HEAVEN_REGIE_EAGER_PLACES").is_none());
         if let Ok((gpu, renderer)) = sess.renderer() {
             if renderer.readbacks.available() + renderer.readbacks.pending() < READBACK_SLOTS {
                 let _s = trace::span("open", "open.readbacks_alloc");
@@ -578,7 +588,7 @@ fn draw_one(
     controls: &Controls,
     frame: &mut Frame,
     last: &mut Option<Drawn>,
-) -> Result<(ShotInfo, Arc<[u8]>, Option<f32>)> {
+) -> Result<(ShotInfo, Arc<[u8]>, Option<f32>, u8)> {
     let mut open = {
         let _s = trace::span("draw", "draw.sess_stage");
         session.stage(scene)?
@@ -594,9 +604,52 @@ fn draw_one(
         open.renderer.resize(open.gpu, size)?;
     }
     open.renderer.settle = settle;
+
+    // Fast path for progressive settle refinement of the exact same frame & camera:
+    // reuse `frame` directly without re-running `Stage::frame` or `weather`.
+    let same_refine = !req.still
+        && !changed
+        && req.measure.is_none()
+        && last.as_ref().is_some_and(|prev| {
+            prev.scene == scene
+                && prev.frame == req.frame
+                && prev.adj == req.camera
+                && prev.quality == req.quality
+                && prev.live == req.live
+                && prev.studio_req == req.studio
+        });
+    if same_refine {
+        frame.cut = false;
+        frame.readbacks.clear();
+        frame.readbacks.push(None);
+        let timings = {
+            let _s = trace::span("draw", "draw.gpu_draw_refine");
+            open.renderer.draw(open.gpu, frame)?.1
+        };
+        if trace::enabled() {
+            for t in &timings {
+                trace::record_gpu_pass(t.name, t.ms);
+            }
+        }
+        frame.readbacks.clear();
+        let readback = {
+            let _s = trace::span("draw", "draw.readback_wait");
+            open.renderer.readbacks.take_wait(open.gpu)?.context("missing regie readback")?
+        };
+        let expected = (size[0] as usize) * (size[1] as usize) * 4;
+        ensure!(readback.pixels().len() == expected, "readback size mismatch");
+        let pixels: Arc<[u8]> = {
+            let _s = trace::span("draw", "draw.pixels_copy");
+            Arc::from(readback.pixels())
+        };
+        open.renderer.readbacks.recycle(readback);
+        let shot = last.as_ref().expect("checked same_refine").shot_info.clone();
+        return Ok((shot, pixels, None, 0));
+    }
+
     let at = f64::from(req.frame) / fps;
     let before = last.take();
-    let delta = before.map_or(0.0, |it| at - it.at);
+    let delta = before.as_ref().map_or(0.0, |it| at - it.at);
     open.stage.alone = open.stage.leaves_him(at);
     let plan = &open.stage.plan;
     // A camera that stands still counts from where the shot was in one frame, and not from where it goes.
@@ -616,6 +669,7 @@ fn draw_one(
     };
     open.stage.performed = req.live.as_ref().map(|it| it.performed(controls));
     open.stage.enter_studio(open.gpu, open.renderer, req.studio.clone())?;
+    open.stage.prepare_place(open.gpu, open.renderer, open.library, at)?;
     {
         let _s = trace::span("draw", "draw.stage_frame");
         open.stage.frame(at, frame);
@@ -626,19 +680,23 @@ fn draw_one(
     frame.camera = if own { original } else { req.camera.apply(original) };
     let jumped = camera_jumped(before.as_ref().map(|it| it.camera), frame.camera);
     // Two shots can lie so near each other that only the plan knows of the cut between them.
-    let cut = changed
-        || before.as_ref().is_none_or(|it| it.studio != own)
-        || !(0.0..=0.15).contains(&delta)
-        || jumped
-        || before.is_none_or(|it| it.shot != shot_start);
+    // During interactive scrubbing (`!req.still`) within the same shot, avoid triggering a full 2x-gpu.idle cut_probe on every step.
+    let time_cut = if req.still { !(0.0..=0.15).contains(&delta) } else { delta.abs() > 2.0 };
+    let cut = changed || before.as_ref().is_none_or(|it| it.studio != own) || time_cut || jumped || before.is_none_or(|it| it.shot != shot_start);
     frame.cut |= cut;
-    *last = Some(Drawn { at, camera: frame.camera, shot: shot_start, studio: own });
     if !own {
         let _s = trace::span("draw", "draw.weather");
-        open.weather(at, if cut { 0.0 } else { delta as f32 }, frame)?;
+        let dt = if cut { 0.0 } else { delta.clamp(0.0, 0.15) as f32 };
+        open.weather(at, dt, frame)?;
     }
 
-    let draws = if req.still { if frame.cut { 8 } else { 4 } } else { 1 };
+    let progressive = std::env::var_os("HEAVEN_REGIE_NO_PROGRESSIVE").is_none();
+    let (draws, more_settle) = if req.still {
+        let total: u8 = if frame.cut { 8 } else { 4 };
+        if progressive { (1usize, total - 1) } else { (total as usize, 0) }
+    } else {
+        (1, 0)
+    };
     for draw_index in 0..draws {
         frame.readbacks.clear();
         if draw_index + 1 == draws {
@@ -677,7 +735,20 @@ fn draw_one(
         original: CameraPose::from_camera(original),
         view: CameraPose::from_camera(frame.camera),
     };
-    Ok((shot, pixels, distance))
+    *last = Some(Drawn {
+        at,
+        camera: frame.camera,
+        shot: shot_start,
+        studio: own,
+        scene: scene.to_owned(),
+        frame: req.frame,
+        adj: req.camera,
+        quality: req.quality,
+        live: req.live.clone(),
+        studio_req: req.studio.clone(),
+        shot_info: shot.clone(),
+    });
+    Ok((shot, pixels, distance, more_settle))
 }
 
 #[cfg(test)]

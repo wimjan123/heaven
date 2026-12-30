@@ -43,6 +43,7 @@ pub struct Session {
     /// Goes up when what is on the card has to be fetched again, for whoever keeps something of it outside a stage or a place.
     pub renewed: u32,
     weather: Option<Box<dyn Weathers>>,
+    lazy_places: bool,
     pub gpu: Gpu,
 }
 
@@ -110,8 +111,14 @@ impl Session {
             known: (0, 0),
             renewed: 0,
             weather,
+            lazy_places: false,
             gpu,
         })
+    }
+
+    /// Defer loading secondary places of multi-place scenes until a frame enters them (interactive editors).
+    pub fn set_lazy_places(&mut self, lazy: bool) {
+        self.lazy_places = lazy;
     }
 
     fn plan(&self, scene: &str) -> PathBuf {
@@ -165,7 +172,14 @@ impl Session {
         if self.stages.get(scene).is_none_or(|it| it.0.is_due()) {
             let _s = heaven_asset::trace::span_detail("session", "session.stage_open", || scene.to_owned());
             let seen = Seen::of(&file);
-            let (made, watch) = Watch::over(|| Stage::open(&mut self.gpu, renderer, &mut self.library, &self.root, scene));
+            let lazy = self.lazy_places;
+            let (made, watch) = Watch::over(|| {
+                if lazy {
+                    Stage::open_lazy(&mut self.gpu, renderer, &mut self.library, &self.root, scene)
+                } else {
+                    Stage::open(&mut self.gpu, renderer, &mut self.library, &self.root, scene)
+                }
+            });
             match (made, self.stages.get_mut(scene)) {
                 (Ok(it), _) => drop(self.stages.insert(scene.into(), (Opened { it, stale: false, fails: None }, seen))),
                 (Err(why), Some((known, was))) if live::is_on() => (known.stale, known.fails, *was) = (false, Some((format!("{why:#}"), watch)), seen),

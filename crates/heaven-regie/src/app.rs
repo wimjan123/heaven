@@ -561,10 +561,10 @@ impl RegieApp {
         changed
     }
 
-    /// Block until the initial scene finishes loading and renders its first frame (for headless captures).
+    /// Block until the initial scene finishes loading and renders its settled first frame (for headless captures).
     pub fn wait_for_initial_frame(&mut self, timeout: Duration) {
         let deadline = std::time::Instant::now() + timeout;
-        while self.view.is_none() && std::time::Instant::now() < deadline {
+        while std::time::Instant::now() < deadline {
             let mut failed = false;
             for event in self.backend.drain_events() {
                 if matches!(event, RenderEvent::Failed { .. }) {
@@ -572,7 +572,7 @@ impl RegieApp {
                 }
                 self.handle_render_event(event, None);
             }
-            if failed || self.view.is_some() {
+            if failed || (self.view.is_some() && !self.in_flight && self.queued_draw.is_none() && self.settle_left == 0) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -648,7 +648,7 @@ impl RegieApp {
                 }
                 true
             }
-            RenderEvent::Frame { generation, request, shot, pixels, distance } => {
+            RenderEvent::Frame { generation, request, shot, pixels, distance, more_settle } => {
                 if generation != self.generation {
                     return false;
                 }
@@ -696,7 +696,12 @@ impl RegieApp {
                 }
                 self.catch_up();
 
-                if let Some(pending) = self.pending_note.as_ref()
+                if more_settle > 0 && self.settle_left == 0 {
+                    self.settle_left = more_settle;
+                }
+
+                if self.settle_left == 0
+                    && let Some(pending) = self.pending_note.as_ref()
                     && shot_frame == pending.start
                     && request.camera == pending.camera
                     && request.live.is_none()
@@ -706,16 +711,11 @@ impl RegieApp {
                 }
                 if self.autoplay {
                     self.autoplay = false;
+                    self.settle_left = 0;
                     if let Some(tx) = tx {
                         self.toggle_play(tx);
                     }
-                } else if self.settle_left > 0
-                    && !self.playing
-                    && self.pending_note.is_none()
-                    && self.held_keys.is_empty()
-                    && self.monitor_drag.is_none()
-                    && self.timeline_drag.is_none()
-                {
+                } else if self.settle_left > 0 && !self.playing && self.held_keys.is_empty() && self.monitor_drag.is_none() && self.timeline_drag.is_none() {
                     self.settle_left -= 1;
                     if !self.in_flight && self.queued_draw.is_none() {
                         self.send_draw(self.frame, false);
