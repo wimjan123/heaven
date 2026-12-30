@@ -853,6 +853,35 @@ mod tests {
         // Step 2 (final settled refinement) has shade = 40 + 2 * 80 = 200 (step 0 was 40, step 1 was 120).
         assert_eq!(px, &[200, 200, 200], "saved note PNG must capture the final settled frame, not an intermediate refinement frame");
 
+        // Starting another capture during refinement: timeline drag must not strand pending_note,
+        // and explicit Escape / seek cancels pending_note and restores is_ready().
+        rt.state.seek(20, true);
+        rt.frame(0.300);
+        assert!(!rt.state.displayed_settled);
+        rt.update(|s, tx| s.add_note(20, 20, None, tx));
+        assert!(rt.state.pending_note.is_some());
+        assert!(!rt.state.is_ready());
+        // Attempting a timeline drag while capture is pending is ignored so the capture isn't stranded.
+        let drag_x = rt.state.timeline_x(60.0, 1252.0) + 14.0;
+        rt.pointer_down(drag_x, 700.0);
+        rt.pointer_up(drag_x, 700.0);
+        assert_eq!(rt.state.frame, 20, "timeline drag during note capture must not supersede target frame");
+        assert!(rt.state.pending_note.is_some(), "note capture must still be pending before Escape");
+        // Pressing Escape cancels the pending capture without creating a note and restores readiness.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.332);
+        assert!(rt.state.pending_note.is_none());
+        assert!(rt.state.is_ready());
+        assert_eq!(rt.state.entries().len(), 1);
+        // Explicit seek also cancels a pending capture cleanly.
+        rt.update(|s, tx| s.add_note(30, 30, None, tx));
+        assert!(rt.state.pending_note.is_some());
+        assert!(!rt.state.is_ready());
+        rt.state.seek(40, true);
+        assert!(rt.state.pending_note.is_none());
+        assert!(rt.state.is_ready());
+        assert_eq!(rt.state.entries().len(), 1);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

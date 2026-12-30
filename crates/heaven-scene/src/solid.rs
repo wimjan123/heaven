@@ -196,17 +196,34 @@ impl Tree {
         if boxes.is_empty() {
             return Self { nodes: Vec::new(), order };
         }
-        // Run parallel BVH construction on a dedicated pool so holding Slot's OnceLock
-        // from a global Rayon worker can never deadlock with nested Rayon work-stealing.
-        let nodes = if boxes.len() > 16_384
+        // Build large BVHs on a dedicated pool. When called from a Rayon worker (e.g. parallel
+        // footprint sampling holding Slot's OnceLock), wait on a plain blocking channel instead
+        // of `ThreadPool::install` so Rayon cannot steal tasks from the caller's pool and
+        // re-enter the same OnceLock.
+        if boxes.len() > 16_384
             && let Some(pool) = bvh_pool()
         {
-            pool.install(|| build_par(boxes, &mut order, 0))
-        } else {
-            let mut nodes = Vec::with_capacity(order.len() / 2 + 1);
-            build_seq(boxes, &mut order, 0, &mut nodes);
-            nodes
-        };
+            if rayon::current_thread_index().is_some() {
+                let owned_boxes = boxes.to_vec();
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                pool.spawn(move || {
+                    let mut order = order;
+                    let nodes = build_par(&owned_boxes, &mut order, 0);
+                    let _ = tx.send((nodes, order));
+                });
+                if let Ok((nodes, order)) = rx.recv() {
+                    return Self { nodes, order };
+                }
+                let mut order: Vec<u32> = (0..boxes.len() as u32).collect();
+                let mut nodes = Vec::with_capacity(order.len() / 2 + 1);
+                build_seq(boxes, &mut order, 0, &mut nodes);
+                return Self { nodes, order };
+            }
+            let nodes = pool.install(|| build_par(boxes, &mut order, 0));
+            return Self { nodes, order };
+        }
+        let mut nodes = Vec::with_capacity(order.len() / 2 + 1);
+        build_seq(boxes, &mut order, 0, &mut nodes);
         Self { nodes, order }
     }
 
@@ -1220,5 +1237,37 @@ mod tests {
         let mut b = Solids::new(fetch);
         b.stand("box#0", rot, (vec3(-0.5, -1.0, -0.5), vec3(0.5, 1.0, 0.5)), false);
         assert_ne!(a.fingerprint(), b.fingerprint());
+    }
+
+    #[test]
+    fn parallel_rayon_workers_contending_on_same_large_mesh_never_deadlock() {
+        use rayon::prelude::*;
+
+        let mut tris = Vec::with_capacity(20_000);
+        for y in 0..100 {
+            for x in 0..100 {
+                let (x0, y0) = (x as f32 * 0.1, y as f32 * 0.1);
+                let (x1, y1) = (x0 + 0.1, y0 + 0.1);
+                tris.push([vec3(x0, y0, 0.0), vec3(x1, y0, 0.0), vec3(x1, y1, 0.0)]);
+                tris.push([vec3(x0, y0, 0.0), vec3(x1, y1, 0.0), vec3(x0, y1, 0.0)]);
+            }
+        }
+        let fetch: Fetch = Arc::new(move |_| Some(tris.clone()));
+        let mut solids = Solids::new(fetch);
+        solids.stand("grid", Affine3A::IDENTITY, (vec3(0.0, 0.0, -1.0), vec3(10.0, 10.0, 1.0)), false);
+        solids.ready();
+
+        let outer = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let hits: usize = outer.install(|| {
+            (0..64)
+                .into_par_iter()
+                .filter(|&i| {
+                    let x = (i % 8) as f32 + 0.5;
+                    let y = (i / 8) as f32 + 0.5;
+                    solids.ray(vec3(x, y, 2.0), vec3(x, y, -2.0), &|_| false).is_some()
+                })
+                .count()
+        });
+        assert_eq!(hits, 64);
     }
 }

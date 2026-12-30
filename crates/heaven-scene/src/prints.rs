@@ -471,9 +471,15 @@ fn load_prints_cache(path: &Path, expected_kinds: usize) -> Option<CachedKinds> 
     }
     cur = &cur[8..];
     let n_sinks = get_u32(&mut cur)? as usize;
+    if n_sinks > cur.len() / 4 {
+        return None;
+    }
     let mut sinks = Vec::with_capacity(n_sinks);
     for _ in 0..n_sinks {
         let len = get_u32(&mut cur)? as usize;
+        if len > cur.len() / 4 {
+            return None;
+        }
         let mut row = Vec::with_capacity(len);
         for _ in 0..len {
             row.push(get_f32(&mut cur)?);
@@ -481,12 +487,16 @@ fn load_prints_cache(path: &Path, expected_kinds: usize) -> Option<CachedKinds> 
         sinks.push(row);
     }
     let n_kinds = get_u32(&mut cur)? as usize;
-    if n_kinds != expected_kinds {
+    if n_kinds != expected_kinds || n_kinds > cur.len() / 4 {
         return None;
     }
     let mut kinds = Vec::with_capacity(n_kinds);
     for _ in 0..n_kinds {
         let n = get_u32(&mut cur)? as usize;
+        // Minimum serialized size per contact: 4+1+4+4+12+12+12+8+4+1+12+1+4 = 79 bytes.
+        if n > cur.len() / 79 {
+            return None;
+        }
         let mut contacts = Vec::with_capacity(n);
         let mut his = Vec::with_capacity(n);
         for _ in 0..n {
@@ -1110,6 +1120,11 @@ mod tests {
             assert_eq!((wc.print.half, wc.print.yaw, wc.print.oval), (gc.print.half, gc.print.yaw, gc.print.oval));
         }
         assert!(load_prints_cache(&path, 2).is_none());
+        // Corrupt header with absurd counts must return None without attempting huge allocations.
+        let mut corrupt = Vec::from(*PRINTS_CACHE_MAGIC);
+        corrupt.extend_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&path, &corrupt).unwrap();
+        assert!(load_prints_cache(&path, 1).is_none());
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -3,6 +3,7 @@
 
 use std::{
     collections::VecDeque,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -136,10 +137,18 @@ struct Drawn {
     shot_info: ShotInfo,
 }
 
-type AudioEntry = ((String, String), Arc<Vec<[f32; 2]>>);
+struct AudioEntry {
+    scene: String,
+    plan_key: String,
+    plan_seen: Seen,
+    samples: Arc<Vec<[f32; 2]>>,
+}
 
 struct PendingAudio {
-    cache_key: (String, String),
+    scene: String,
+    plan_key: String,
+    plan_seen: Seen,
+    plan_path: PathBuf,
     score: Arc<sound::Score>,
     duration: f64,
 }
@@ -166,25 +175,28 @@ impl SharedWorker {
         }
     }
 
-    fn take_cached_audio(&self, key: &(String, String)) -> Option<Arc<Vec<[f32; 2]>>> {
+    fn take_cached_audio(&self, scene: &str, plan_key: &str, plan_path: &Path) -> Option<Arc<Vec<[f32; 2]>>> {
         let mut q = self.cached_audio.lock().ok()?;
-        let pos = q.iter().position(|(k, _)| k == key)?;
+        let pos = q.iter().position(|e| e.scene == scene && e.plan_key == plan_key && e.plan_seen.is_still(plan_path))?;
         let entry = q.remove(pos)?;
-        let samples = Arc::clone(&entry.1);
+        let samples = Arc::clone(&entry.samples);
         q.push_back(entry);
         Some(samples)
     }
 
-    fn cache_audio(&self, key: (String, String), samples: Arc<Vec<[f32; 2]>>) {
-        if let Ok(mut q) = self.cached_audio.lock() {
-            if let Some(pos) = q.iter().position(|(k, _)| *k == key) {
-                q.remove(pos);
-            }
-            while q.len() >= MAX_CACHED_AUDIO {
-                q.pop_front();
-            }
-            q.push_back((key, samples));
+    fn cache_audio(&self, generation: u64, scene: String, plan_key: String, plan_seen: Seen, plan_path: &Path, samples: Arc<Vec<[f32; 2]>>) -> bool {
+        let Ok(mut q) = self.cached_audio.lock() else {
+            return false;
+        };
+        if self.active_audio_gen.load(Ordering::Acquire) != generation || !plan_seen.is_still(plan_path) {
+            return false;
         }
+        q.retain(|e| e.scene != scene);
+        while q.len() >= MAX_CACHED_AUDIO {
+            q.pop_front();
+        }
+        q.push_back(AudioEntry { scene, plan_key, plan_seen, samples });
+        true
     }
 }
 
@@ -403,12 +415,12 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                     if let Some(job) = pending_audio {
                         let shared_audio = Arc::clone(&shared);
                         if let Err(why) = thread::Builder::new().name("heaven-regie-audio".into()).spawn(move || {
-                            let _s = trace::span_detail("audio", "audio.mix_film", || job.cache_key.0.clone());
+                            let _s = trace::span_detail("audio", "audio.mix_film", || job.scene.clone());
                             if shared_audio.active_audio_gen.load(Ordering::Acquire) != generation {
                                 return;
                             }
                             let samples = Arc::new(sound::mix_film(&job.score, 0.0..job.duration));
-                            shared_audio.cache_audio(job.cache_key, Arc::clone(&samples));
+                            shared_audio.cache_audio(generation, job.scene, job.plan_key, job.plan_seen, &job.plan_path, Arc::clone(&samples));
                             if shared_audio.active_audio_gen.load(Ordering::Acquire) == generation {
                                 trace::instant("audio", "audio.event_ready", "");
                                 shared_audio.push_event(RenderEvent::AudioReady { generation, audio: Some(samples), audio_error: None });
@@ -441,11 +453,15 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
                 let _s_draw = trace::span_detail("worker", "worker.draw_one", || format!("{scene}:f{}:still={}", req.frame, req.still));
                 draw_one(sess, atlas_ref, scene, &req, shot_start, &controls, &mut frame_buf, &mut last)
             };
+            if matches!(draw_res, Ok((_, _, _, _, true))) {
+                let budget = vram_budget(sess);
+                sess.evict_lru_over(scene, budget);
+            }
             let vram = sess.gpu.memory();
             shared.vram_bytes.store(vram, Ordering::Relaxed);
             trace::counter("vram_mib", vram >> 20);
             match draw_res {
-                Ok((shot, pixels, distance, more_settle)) => {
+                Ok((shot, pixels, distance, more_settle, _loaded_place)) => {
                     let seq = surface_seq.fetch_add(1, Ordering::Relaxed);
                     {
                         let _s_push = trace::span("worker", "draw.surface_push");
@@ -502,6 +518,11 @@ fn ensure_session_and_atlas(host: &Host, session: &mut Option<Session>, atlas: &
     Ok(())
 }
 
+fn vram_budget(sess: &Session) -> u64 {
+    let device_budget = sess.gpu.memory_budget();
+    if device_budget > 0 { VRAM_BUDGET_CAP.min(device_budget * 3 / 4) } else { VRAM_BUDGET_CAP }
+}
+
 fn open_scene_on_session(
     host: &Host,
     session: &mut Option<Session>,
@@ -512,12 +533,12 @@ fn open_scene_on_session(
 ) -> Result<(PlanSummary, Option<Arc<Vec<[f32; 2]>>>, Option<String>, Option<PendingAudio>)> {
     ensure_session_and_atlas(host, session, atlas)?;
     let sess = session.as_mut().context("missing render session")?;
-    let device_budget = sess.gpu.memory_budget();
-    let vram_budget = if device_budget > 0 { VRAM_BUDGET_CAP.min(device_budget * 3 / 4) } else { VRAM_BUDGET_CAP };
+    let vram_budget = vram_budget(sess);
     {
         let _s = trace::span("open", "open.sess_evict_lru");
         sess.evict_lru_over(scene, vram_budget);
     }
+    sess.check_plan(scene);
     let open = {
         let _s = trace::span_detail("open", "open.sess_stage", || scene.to_owned());
         sess.stage(scene)?
@@ -527,25 +548,25 @@ fn open_scene_on_session(
         open.renderer.readbacks = Readbacks::new(open.gpu, MAX_SIZE, READBACK_SLOTS)?;
     }
     let plan_path = host.root.join(format!("Saved/Scenes/{scene}/plan.json"));
-    let summary = if let Some((_, cached)) = cached_summaries.get(scene).filter(|(seen, it)| seen.is_still(&plan_path) && it.key == open.stage.plan.key()) {
-        cached.clone()
-    } else {
-        let seen = Seen::of(&plan_path);
-        let mut summary = {
-            let _s = trace::span("open", "open.plan_summary");
-            PlanSummary::read_file(&plan_path)?
+    let (plan_seen, summary) =
+        if let Some((seen, cached)) = cached_summaries.get(scene).filter(|(seen, it)| seen.is_still(&plan_path) && it.key == open.stage.plan.key()) {
+            (seen.clone(), cached.clone())
+        } else {
+            let seen = Seen::of(&plan_path);
+            let mut summary = {
+                let _s = trace::span("open", "open.plan_summary");
+                PlanSummary::read_file(&plan_path)?
+            };
+            ensure!(summary.key == open.stage.plan.key(), "Het scèneplan is veranderd. Open de scène opnieuw.");
+            summary.cuts = {
+                let _s = trace::span("open", "open.detect_camera_cuts");
+                detect_camera_cuts(&open.stage.plan)
+            };
+            summary.people = open.stage.plan.cast().map(|it| it.name.clone()).collect();
+            cached_summaries.insert(scene.to_owned(), (seen.clone(), summary.clone()));
+            (seen, summary)
         };
-        ensure!(summary.key == open.stage.plan.key(), "Het scèneplan is veranderd. Open de scène opnieuw.");
-        summary.cuts = {
-            let _s = trace::span("open", "open.detect_camera_cuts");
-            detect_camera_cuts(&open.stage.plan)
-        };
-        summary.people = open.stage.plan.cast().map(|it| it.name.clone()).collect();
-        cached_summaries.insert(scene.to_owned(), (seen, summary.clone()));
-        summary
-    };
-    let cache_key = (scene.to_owned(), summary.key.clone());
-    let (audio, audio_error, pending_audio) = if let Some(cached_audio) = shared.take_cached_audio(&cache_key) {
+    let (audio, audio_error, pending_audio) = if let Some(cached_audio) = shared.take_cached_audio(scene, &summary.key, &plan_path) {
         (Some(cached_audio), None, None)
     } else {
         let duration = f64::from(open.stage.plan.frames()) / open.stage.plan.fps();
@@ -554,7 +575,11 @@ fn open_scene_on_session(
             sound::Score::open_film(&open.stage.plan)
         };
         match score_res {
-            Ok(score) => (None, None, Some(PendingAudio { cache_key, score: Arc::new(score), duration })),
+            Ok(score) => (
+                None,
+                None,
+                Some(PendingAudio { scene: scene.to_owned(), plan_key: summary.key.clone(), plan_seen, plan_path, score: Arc::new(score), duration }),
+            ),
             Err(why) => (None, Some(format!("{why:#}")), None),
         }
     };
@@ -634,7 +659,7 @@ fn draw_one(
     controls: &Controls,
     frame: &mut Frame,
     last: &mut Option<Drawn>,
-) -> Result<(ShotInfo, Arc<[u8]>, Option<f32>, u8)> {
+) -> Result<(ShotInfo, Arc<[u8]>, Option<f32>, u8, bool)> {
     let mut open = {
         let _s = trace::span("draw", "draw.sess_stage");
         session.stage(scene)?
@@ -690,7 +715,7 @@ fn draw_one(
         };
         open.renderer.readbacks.recycle(readback);
         let shot = last.as_ref().expect("checked same_refine").shot_info.clone();
-        return Ok((shot, pixels, None, 0));
+        return Ok((shot, pixels, None, 0, false));
     }
 
     let at = f64::from(req.frame) / fps;
@@ -715,7 +740,7 @@ fn draw_one(
     };
     open.stage.performed = req.live.as_ref().map(|it| it.performed(controls));
     open.stage.enter_studio(open.gpu, open.renderer, req.studio.clone())?;
-    open.stage.prepare_place(open.gpu, open.renderer, open.library, at)?;
+    let loaded_place = open.stage.prepare_place(open.gpu, open.renderer, open.library, at)?;
     {
         let _s = trace::span("draw", "draw.stage_frame");
         open.stage.frame(at, frame);
@@ -795,7 +820,7 @@ fn draw_one(
         studio_req: req.studio.clone(),
         shot_info: shot.clone(),
     });
-    Ok((shot, pixels, distance, more_settle))
+    Ok((shot, pixels, distance, more_settle, loaded_place))
 }
 
 #[cfg(test)]
@@ -838,25 +863,48 @@ mod tests {
     }
 
     #[test]
-    fn audio_cache_is_lru_bounded() {
+    fn audio_cache_is_lru_bounded_and_invalidates_on_plan_change_or_stale_gen() {
+        let dir = std::env::temp_dir().join(format!("heaven-regie-audio-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let shared = SharedWorker {
             mailbox: Mutex::new(Mailbox::default()),
             wake_worker: Condvar::new(),
             events: Mutex::new(VecDeque::new()),
             waker: Mutex::new(None),
             vram_bytes: AtomicU64::new(0),
-            active_audio_gen: AtomicU64::new(0),
+            active_audio_gen: AtomicU64::new(1),
             cached_audio: Mutex::new(VecDeque::new()),
         };
+        let mut paths = Vec::new();
         for i in 0..MAX_CACHED_AUDIO {
-            shared.cache_audio((format!("S{i}"), "k".into()), Arc::new(vec![[i as f32, 0.0]]));
+            let p = dir.join(format!("S{i}.json"));
+            std::fs::write(&p, format!("plan-{i}")).unwrap();
+            let seen = Seen::of(&p);
+            assert!(shared.cache_audio(1, format!("S{i}"), "k".into(), seen, &p, Arc::new(vec![[i as f32, 0.0]])));
+            paths.push(p);
         }
         // Touch S0 so S1 becomes the least-recently-used entry.
-        assert!(shared.take_cached_audio(&("S0".into(), "k".into())).is_some());
-        shared.cache_audio(("S_new".into(), "k".into()), Arc::new(vec![[99.0, 0.0]]));
+        assert!(shared.take_cached_audio("S0", "k", &paths[0]).is_some());
+        let p_new = dir.join("S_new.json");
+        std::fs::write(&p_new, "plan-new").unwrap();
+        assert!(shared.cache_audio(1, "S_new".into(), "k".into(), Seen::of(&p_new), &p_new, Arc::new(vec![[99.0, 0.0]])));
         assert_eq!(shared.cached_audio.lock().unwrap().len(), MAX_CACHED_AUDIO);
-        assert!(shared.take_cached_audio(&("S0".into(), "k".into())).is_some());
-        assert!(shared.take_cached_audio(&("S1".into(), "k".into())).is_none());
-        assert!(shared.take_cached_audio(&("S_new".into(), "k".into())).is_some());
+        assert!(shared.take_cached_audio("S0", "k", &paths[0]).is_some());
+        assert!(shared.take_cached_audio("S1", "k", &paths[1]).is_none());
+        assert!(shared.take_cached_audio("S_new", "k", &p_new).is_some());
+
+        // Rewriting a plan file with the same plan_key must invalidate cached PCM.
+        std::fs::write(&paths[0], "plan-0-rewritten-with-new-audio").unwrap();
+        assert!(shared.take_cached_audio("S0", "k", &paths[0]).is_none());
+
+        // An obsolete audio mixer generation cannot overwrite the cache.
+        shared.active_audio_gen.store(2, Ordering::Release);
+        assert!(!shared.cache_audio(1, "S0".into(), "k".into(), Seen::of(&paths[0]), &paths[0], Arc::new(vec![[1.0, 0.0]])));
+        assert!(shared.take_cached_audio("S0", "k", &paths[0]).is_none());
+        assert!(shared.cache_audio(2, "S0".into(), "k".into(), Seen::of(&paths[0]), &paths[0], Arc::new(vec![[2.0, 0.0]])));
+        assert_eq!(shared.take_cached_audio("S0", "k", &paths[0]).unwrap()[0][0], 2.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

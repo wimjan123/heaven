@@ -759,6 +759,7 @@ impl RegieApp {
                 self.autoplay = false;
                 self.in_flight = false;
                 self.queued_draw = None;
+                self.pending_note = None;
                 self.plan = None;
                 self.view = None;
                 self.last_pixels = None;
@@ -822,6 +823,7 @@ impl RegieApp {
     }
 
     pub fn seek(&mut self, frame: u32, still: bool) {
+        self.cancel_pending_note();
         self.stop_flight();
         self.stop_settle();
         self.waiting.clear();
@@ -875,6 +877,7 @@ impl RegieApp {
             self.pause(true);
             return;
         }
+        self.cancel_pending_note();
         let Some(plan) = &self.plan else { return };
         let fps = plan.fps.max(1) as f64;
         let (start, end) = self.limits();
@@ -976,6 +979,7 @@ impl RegieApp {
         self.tab = tab;
         self.ranging_armed = false;
         if tab == SidebarTab::Mocap {
+            self.cancel_pending_note();
             self.open_mocap();
             // The studio is another picture than the scene that was there.
             self.show_studio();
@@ -1212,6 +1216,7 @@ impl RegieApp {
     pub fn on_key_down(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         self.live_mods = ev.mods;
         if ev.key == Key::Escape {
+            self.cancel_pending_note();
             self.stop_flight();
             self.finish_recording();
             self.monitor_drag = None;
@@ -1510,7 +1515,7 @@ impl RegieApp {
     }
 
     pub fn handle_timeline_drag(&mut self, drag: &Drag, tx: &mut Tx) {
-        if self.plan.is_none() || self.mocap.is_busy() || tx.button() != PointerButton::Primary {
+        if self.plan.is_none() || self.mocap.is_busy() || self.pending_note.is_some() || tx.button() != PointerButton::Primary {
             return;
         }
         match drag.phase {
@@ -1620,10 +1625,17 @@ impl RegieApp {
         tx.focus("note-editor", false);
     }
 
+    fn cancel_pending_note(&mut self) {
+        if self.pending_note.take().is_some() && self.status == "Beeld vastleggen…" {
+            self.status = if !self.entries().is_empty() { "Lokaal opgeslagen".into() } else { "Klaar".into() };
+        }
+    }
+
     pub fn select_note(&mut self, note: &Note) {
         if self.plan.is_none() {
             return;
         }
+        self.cancel_pending_note();
         self.leave_mocap();
         self.stop_flight();
         self.stop_settle();

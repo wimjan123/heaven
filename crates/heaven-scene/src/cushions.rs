@@ -392,6 +392,10 @@ fn load_cushions_cache(path: &Path, fps: f64) -> Option<Cushions> {
     let follows: Vec<bool> = cur[..n_follows].iter().map(|&b| b != 0).collect();
     cur = &cur[n_follows..];
     let n_all = read_u32(&mut cur)? as usize;
+    // Minimum serialized size per cushion: 4+16+8+8+4+4+4 = 48 bytes.
+    if n_all > cur.len() / 48 {
+        return None;
+    }
     let mut all = Vec::with_capacity(n_all);
     for _ in 0..n_all {
         let thing = read_u32(&mut cur)? as usize;
@@ -400,6 +404,9 @@ fn load_cushions_cache(path: &Path, fps: f64) -> Option<Cushions> {
         let size = [read_u32(&mut cur)? as usize, read_u32(&mut cur)? as usize];
         let below = read_f32(&mut cur)?;
         let n_hollows = read_u32(&mut cur)? as usize;
+        if n_hollows > cur.len() / 4 {
+            return None;
+        }
         let mut hollows = Vec::with_capacity(n_hollows);
         for _ in 0..n_hollows {
             let len = read_u32(&mut cur)? as usize;
@@ -415,6 +422,9 @@ fn load_cushions_cache(path: &Path, fps: f64) -> Option<Cushions> {
             hollows.push(v.into_boxed_slice());
         }
         let n_frames = read_u32(&mut cur)? as usize;
+        if n_frames > cur.len() / 4 {
+            return None;
+        }
         let mut frames = Vec::with_capacity(n_frames);
         for _ in 0..n_frames {
             let v = read_u32(&mut cur)?;
@@ -882,6 +892,11 @@ mod tests {
         assert_eq!(loaded.all[0].frames, orig.all[0].frames);
         assert_eq!(loaded.all[0].first, orig.all[0].first);
         assert_eq!(loaded.all[0].size, orig.all[0].size);
+        let mut corrupt = Vec::from(*CUSHIONS_CACHE_MAGIC);
+        corrupt.extend_from_slice(&0u32.to_le_bytes()); // n_follows = 0
+        corrupt.extend_from_slice(&u32::MAX.to_le_bytes()); // absurd n_all
+        std::fs::write(&path, &corrupt).unwrap();
+        assert!(load_cushions_cache(&path, 30.0).is_none());
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -169,13 +169,18 @@ impl Session {
         self.renderer.as_ref().is_some_and(Renderer::has_network)
     }
 
-    pub fn stage(&mut self, scene: &str) -> Result<Open<'_>> {
+    /// Mark the cached stage for `scene` stale if its `plan.json` changed on disk.
+    pub fn check_plan(&mut self, scene: &str) {
         let file = self.plan(scene);
         if let Some((opened, was)) = self.stages.get_mut(scene)
             && !was.is_still(&file)
         {
             opened.stale = true;
         }
+    }
+
+    pub fn stage(&mut self, scene: &str) -> Result<Open<'_>> {
+        let file = self.plan(scene);
         let renderer = self.renderer.as_mut().context("a closed engine")?;
         scene.clone_into(&mut self.drawn);
         self.use_tick += 1;

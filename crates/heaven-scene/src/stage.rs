@@ -802,10 +802,11 @@ impl Stage {
     }
 
     /// Ensure the secondary place used at `second` is loaded (when opened with [`Self::open_lazy`]).
-    pub fn prepare_place(&mut self, gpu: &mut Gpu, renderer: &mut Renderer, library: &mut Library, second: f64) -> Result<()> {
+    /// Returns `true` if a previously unloaded secondary place was loaded during this call.
+    pub fn prepare_place(&mut self, gpu: &mut Gpu, renderer: &mut Renderer, library: &mut Library, second: f64) -> Result<bool> {
         let here = self.plan.place_at(second);
         let Some(idx) = self.next.iter().position(|it| it.name == here && it.loaded.is_none()) else {
-            return Ok(());
+            return Ok(false);
         };
         let _s = heaven_asset::trace::span_detail("stage", "stage.prepare_place", || here.to_owned());
         let data = self.root.join("BuildData");
@@ -869,7 +870,7 @@ impl Stage {
             self.brought.push(brought);
         }
         self.next[idx].loaded = Some(loaded);
-        Ok(())
+        Ok(true)
     }
 
     /// Everything as it is at a second of the strip.
