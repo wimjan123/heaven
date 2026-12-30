@@ -91,11 +91,12 @@ fn level(rows: &mut [(f64, Watched, Touch)], fps: f32) {
     let reach = (wide * 2.5).ceil() as usize;
     let low: Vec<Option<f32>> = rows.iter().map(|it| it.1.off.filter(|_| it.2 != Touch::NONE)).collect();
     for (index, (_, body, touch)) in rows.iter_mut().enumerate() {
-        let near = index.saturating_sub(reach)..(index + reach + 1).min(low.len());
+        let near = index.saturating_sub(reach)..index.saturating_add(reach).saturating_add(1).min(low.len());
         let (sum, total) = near
             .filter_map(|it| Some((low[it]?, (-0.5 * (it.abs_diff(index) as f32 / wide).powi(2)).exp())))
             .fold((0.0, 0.0), |all, (low, share)| (all.0 + low * share, all.1 + share));
-        let ground = if total > 1e-6 { sum / total } else { 0.0 };
+        // Far from every foot that stands it goes back to where the ground was said to be, and not at once.
+        let ground = sum / total.max(0.3);
         // Her feet go to the ground on their own legs, and nobody without one there is in it.
         body.off = body.off.map(|off| if *touch == Touch::NONE { (off - ground).max(0.0) } else { off - ground });
     }
