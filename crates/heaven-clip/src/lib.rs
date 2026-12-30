@@ -7,6 +7,7 @@
 
 mod bvh;
 mod capture;
+pub mod continuity;
 mod face;
 mod gltf;
 mod inputs;
@@ -15,6 +16,7 @@ mod leaps;
 mod moves;
 mod reach;
 mod recipe;
+pub mod release;
 pub mod scene;
 pub mod score;
 mod shelf;
