@@ -43,6 +43,10 @@ const STRANDS: u32 = 11;
 /// In the folder of a packed game: what [`Store::stamp`] said of each raw file.
 pub const STAMPS: &str = "stamps.json";
 
+/// In the folder of a packed game: `{"Game/Room/B.heav": "Game/Room/A.heav"}` for each baked file that has the content of another one and
+/// did not come along itself. See [`alike`].
+pub const SAME: &str = "same.json";
+
 /// Centimetres above the ground. No hair reaches lower.
 const HIPS: f32 = 85.0;
 
@@ -60,6 +64,8 @@ pub struct Store {
     /// The stamps of every raw file, in a packed game. Nothing is baked there, and of the raw files only the headers came along.
     sealed: Option<Arc<BTreeMap<String, String>>>,
     carried: Option<Arc<BTreeMap<String, [String; 2]>>>,
+    /// By the paths of baked files, see [`SAME`].
+    same: Option<Arc<BTreeMap<PathBuf, PathBuf>>>,
     /// Where pieces go that somebody puts on. A packed game may not write into its own folder.
     worn: Option<PathBuf>,
 }
@@ -90,6 +96,40 @@ pub fn short(about: impl AsRef<[u8]>) -> u64 {
 
 fn last(name: &str) -> &str {
     plain(name).rsplit('/').next().unwrap_or_default()
+}
+
+/// Baked files that hold the same as an earlier one, with that one. Only what they were baked from is another file, and in a packed game nobody
+/// asks that any more: teeth, eyes and glass that many wear need to be there once. A match is compared byte by byte.
+pub fn alike(files: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>> {
+    use rayon::prelude::*;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let about = |file: &Blobs| -> Result<String> {
+        let mut about: serde_json::Value = file.header()?;
+        about.as_object_mut().context("a header is a struct")?.remove("stamp");
+        Ok(about.to_string())
+    };
+    let arrays = |file: &Blobs| file.names().map(|it| it.0.to_owned()).collect::<Vec<_>>();
+    let key = |path: &PathBuf| -> Result<u64> {
+        let (file, mut hash) = (Blobs::open(path)?, DefaultHasher::new());
+        about(&file)?.hash(&mut hash);
+        for name in arrays(&file) {
+            file.bytes(&name)?.hash(&mut hash);
+        }
+        Ok(hash.finish())
+    };
+    let keys = files.par_iter().map(key).collect::<Result<Vec<_>>>()?;
+    let (mut first, mut out) = (BTreeMap::new(), Vec::new());
+    for (path, key) in files.iter().zip(keys) {
+        let Some(one) = first.insert(key, path) else { continue };
+        first.insert(key, one);
+        let (a, b) = (Blobs::open(one)?, Blobs::open(path)?);
+        // The header says how long every array is and of what, so equal headers have the same ones.
+        let same = about(&a)? == about(&b)? && arrays(&a).iter().all(|name| a.bytes(name).ok() == b.bytes(name).ok());
+        if same {
+            out.push((path.clone(), one.clone()));
+        }
+    }
+    Ok(out)
 }
 
 /// Who wears hair that hangs loose, by the names of their raw files.
@@ -127,6 +167,7 @@ impl Store {
             own: None,
             shared: home.into(),
             worn: sealed.as_ref().map(|_: &Arc<BTreeMap<String, String>>| worn_dir),
+            same: read::<BTreeMap<PathBuf, PathBuf>>(home.join(SAME)).filter(|_| sealed.is_some()),
             sealed,
             carried: read(home.join(CARRIED)),
         }
@@ -164,13 +205,24 @@ impl Store {
 
     /// Where the baked one goes. `kind` tells several from one raw file apart.
     fn baked_path(&self, name: &str, kind: &str) -> PathBuf {
-        let path = self.root(name).join(format!("baked/{VERSION}")).join(file(name));
-        if kind.is_empty() { path } else { path.with_file_name(format!("{}.{kind}.heav", path.file_stem().unwrap_or_default().to_string_lossy())) }
+        let mut path = PathBuf::from(file(name));
+        if !kind.is_empty() {
+            path = path.with_file_name(format!("{}.{kind}.heav", path.file_stem().unwrap_or_default().to_string_lossy()));
+        }
+        let folder = self.root(name).join(format!("baked/{VERSION}"));
+        folder.join(self.same.as_ref().and_then(|it| it.get(&path)).unwrap_or(&path))
     }
 
     /// The triangles that somebody bumps into and walks on, as `points` and `indices` of a mesh. A packed game has them baked.
     pub fn solid(&self, name: &str) -> Result<Blobs> {
-        if self.sealed.is_some() { Blobs::open(&self.solid_path(name)?) } else { self.raw(name) }
+        if self.sealed.is_some() {
+            return Blobs::open(&self.solid_path(name)?);
+        }
+        // Whoever packs the game takes along what is asked for, such as a thing that belongs to no place.
+        if trail::is_on() {
+            self.bake_solid(name)?;
+        }
+        self.raw(name)
     }
 
     fn solid_path(&self, name: &str) -> Result<PathBuf> {
@@ -284,7 +336,7 @@ impl Store {
 
     /// The rig of a face. One that came without muscles gets those of `like`.
     pub fn face(&self, name: &str, like: &str) -> Result<pack::Rig> {
-        if like.is_empty() || self.raw(name)?.has("dna") {
+        if like.is_empty() || self.raw(name)?.had("dna") {
             return self.rig(name);
         }
         let path = self.baked_path(name, &format!("{:016x}.like", short(format!("{} {} 1", self.stamp(name)?, self.stamp(like)?))));
@@ -306,7 +358,7 @@ impl Store {
             return Ok(None);
         }
         // An engine from before pleats had a cage of their own bakes another one from the same file.
-        let pleats = if (0..about.patterns.len()).any(|it| file.has(&format!("p{it}_map_Fullness"))) { " pleats 2" } else { "" };
+        let pleats = if (0..about.patterns.len()).any(|it| file.had(&format!("p{it}_map_Fullness"))) { " pleats 2" } else { "" };
         let skin = self.raw_path(body);
         // Several people have a body with the same last name, and the cage lies on the skin of this one.
         let path = self.baked_path(
@@ -500,6 +552,26 @@ mod tests {
         assert_eq!(store.stamp("/Game/Room/Wall.Wall").unwrap(), "1-2-3");
         assert_eq!(store.mesh("/Game/Room/Wall").unwrap().kind(), "mesh");
         assert!(store.stamp("/Game/Room/Floor").unwrap_err().to_string().contains("not packed"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+    /// Many things have the same teeth or glass, and a packed game carries those once.
+    #[test]
+    fn a_sealed_store_finds_what_is_the_same_as_another() {
+        let home = std::env::temp_dir().join(format!("heaven-same-{}", std::process::id()));
+        let names = ["/Game/A", "/Game/B", "/Game/C", "/Game/D"];
+        let store = Store::new(&home);
+        let paths = names.map(|name| store.baked_path(name, "rig"));
+        for (path, (stamp, wide, texel)) in paths.iter().zip([("1", 4, 7u8), ("2", 4, 7), ("3", 4, 8), ("4", 5, 7)]) {
+            Writer::default().put("texels", "u8", &[texel; 100]).save(path, "texture", &serde_json::json!({ "stamp": stamp, "width": wide })).unwrap();
+        }
+        assert_eq!(alike(&paths).unwrap(), [(paths[1].clone(), paths[0].clone())], "another texel or header is another file");
+        std::fs::remove_file(&paths[1]).unwrap();
+        std::fs::write(home.join(SAME), r#"{"Game/B.rig.heav": "Game/A.rig.heav"}"#).unwrap();
+        assert_eq!(Store::new(&home).baked_path("/Game/B", "rig"), paths[1], "whoever bakes has its own");
+        std::fs::write(home.join(STAMPS), "{}").unwrap();
+        let store = Store::new(&home);
+        assert_eq!([names[1], names[2]].map(|name| store.baked_path(name, "rig")), [paths[0].clone(), paths[2].clone()]);
+        assert_eq!(store.beside(names[1], "rig", |_, _| unreachable!()).unwrap(), paths[0]);
         std::fs::remove_dir_all(home).unwrap();
     }
     /// Work that goes to another computer takes its baked files along, and what changes there is baked there.

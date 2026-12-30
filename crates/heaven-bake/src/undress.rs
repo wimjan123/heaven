@@ -465,7 +465,7 @@ impl Store {
 
     /// Whether a garment says itself which skin lies under it.
     pub fn covers(&self, cloth: &str) -> Result<bool> {
-        Ok(self.raw(cloth)?.has("covers"))
+        Ok(self.raw(cloth)?.had("covers"))
     }
 
     /// A body of [`Store::body_under`] without the skin that these garments hide. It keeps the skin as it was painted there, and

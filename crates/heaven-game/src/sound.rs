@@ -17,7 +17,7 @@ use heaven_scene::plan::Plan;
 
 pub use air::{Air, Echo, Order, Tone};
 pub use speaker::{PAUSE, Speaker};
-pub use wave::{Wave, write};
+pub use wave::{Wave, press, write};
 pub use world::{Heard, World};
 
 use crate::{

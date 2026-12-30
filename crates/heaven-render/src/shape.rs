@@ -184,9 +184,8 @@ impl Cargo {
     }
 
     pub fn fill(&mut self, blobs: &Blobs) -> Result<()> {
-        let texels = blobs.bytes("texels")?;
         for (from, at, bytes) in &self.mips {
-            self.staging.write(*at, &texels[*from..from + bytes]);
+            blobs.pour("texels", *from..from + bytes, |before, part| self.staging.write(at + before, part))?;
         }
         Ok(())
     }
@@ -238,7 +237,7 @@ impl Truck {
         for (slot, array) in at.iter_mut().zip(names) {
             if blobs.has(array) {
                 *slot = Some(size);
-                size = (size + blobs.bytes(array)?.len() as u64).next_multiple_of(256);
+                size = (size + blobs.size(array)? as u64).next_multiple_of(256);
             }
         }
         let buffer = Arc::new(gpu.buffer(&format!("mesh: {name}"), size, Reach::Card)?);

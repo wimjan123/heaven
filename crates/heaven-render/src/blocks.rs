@@ -240,19 +240,19 @@ fn fill(maker: &Maker, file: &Blobs, about: &pack::Blocks, order: Order) -> Resu
                 triangles: there[4],
             };
             staging.write(0, &[head]);
-            staging.write(at[0] as usize, &file.get::<BlockPoint>("points")?[part(rows.points as usize, first.points)]);
-            staging.write(at[1] as usize, &file.get::<Cluster>("clusters")?[part(rows.clusters as usize, first.clusters)]);
-            staging.write(at[2] as usize, &file.get::<Group>("groups")?[part(rows.groups as usize, first.groups)]);
-            staging.write(at[3] as usize, &file.get::<u16>("refs")?[part(rows.refs as usize, first.refs)]);
-            staging.write(at[4] as usize, &file.get::<[u8; 4]>("triangles")?[part(rows.triangles as usize, first.triangles)]);
+            staging.write(at[0] as usize, &file.rows::<BlockPoint>("points", part(rows.points as usize, first.points))?);
+            staging.write(at[1] as usize, &file.rows::<Cluster>("clusters", part(rows.clusters as usize, first.clusters))?);
+            staging.write(at[2] as usize, &file.rows::<Group>("groups", part(rows.groups as usize, first.groups))?);
+            staging.write(at[3] as usize, &file.rows::<u16>("refs", part(rows.refs as usize, first.refs))?);
+            staging.write(at[4] as usize, &file.rows::<[u8; 4]>("triangles", part(rows.triangles as usize, first.triangles))?);
             target
         }
         What::Rays(cut) => {
             let (points, at) = corners(block, cut);
-            let from = &file.get::<BlockPoint>("points")?[part(points as usize, first.points)];
+            let from = &file.rows::<BlockPoint>("points", part(points as usize, first.points))?;
             staging.write(0, &from.iter().map(|it| point(block, it)).collect::<Vec<_>>());
             let (low, count) = span(&block.cuts[cut]);
-            staging.write(at as usize, &file.get::<u16>("rays")?[part(count as usize, first.rays + low)]);
+            staging.write(at as usize, &file.rows::<u16>("rays", part(count as usize, first.rays + low))?);
             maker.buffer("rays of a block", order.size - at, Reach::Card)?
         }
     };
