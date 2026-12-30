@@ -77,7 +77,25 @@ pub(crate) fn derived_cache_enabled() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+thread_local! {
+    static TEST_CACHE_ROOT: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn derived_cache_root() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(root) = TEST_CACHE_ROOT.with(|cell| cell.borrow().clone()) {
+        return root;
+    }
+    heaven_asset::home().join("cache")
+}
+
+pub(crate) fn prune_derived_cache() {
+    let _ = heaven_asset::disk_cache::prune(&derived_cache_root(), heaven_asset::disk_cache::MAX_BYTES);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::PathBuf;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -87,6 +105,22 @@ mod tests {
     use heaven_asset::trail;
 
     use crate::{Gives, Ground, cushions::Cushions, plan::Plan, prints::Prints, solid::Solids};
+
+    pub(crate) struct TestCacheGuard(Option<PathBuf>);
+
+    impl TestCacheGuard {
+        pub(crate) fn new(dir: PathBuf) -> Self {
+            let prev = super::TEST_CACHE_ROOT.with(|cell| cell.borrow_mut().replace(dir));
+            Self(prev)
+        }
+    }
+
+    impl Drop for TestCacheGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            super::TEST_CACHE_ROOT.with(|cell| *cell.borrow_mut() = prev);
+        }
+    }
 
     struct TrailGuard;
     impl Drop for TrailGuard {
@@ -100,6 +134,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("heaven-cache-trail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
+        let _cache = TestCacheGuard::new(folder.join("cache"));
         let prop_rows: Vec<f32> = (0..3).flat_map(|_| [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]).collect();
         std::fs::write(folder.join("Seat.bin"), prop_rows.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>()).unwrap();
         std::fs::write(folder.join("Cushions.json"), r#"{"Seat": {"up": [0, 0, 1], "deepest": 0.08}}"#).unwrap();

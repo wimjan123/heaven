@@ -347,7 +347,7 @@ impl GroundArg<'_> {
 const PRINTS_CACHE_MAGIC: &[u8; 8] = b"HPRINTS4";
 
 fn prints_cache_path(key: u64) -> PathBuf {
-    heaven_asset::home().join(format!("cache/prints/{key:016x}.bin"))
+    crate::derived_cache_root().join(format!("prints/{key:016x}.bin"))
 }
 
 fn prints_cache_key(gives: &[Gives], plan: &Plan, ground: &Ground, brought: &[Brought], lies: Option<&Stands>, cast_sig: u64, grounds_src: &str) -> u64 {
@@ -801,7 +801,7 @@ impl Prints {
         if let Some(path) = cache_file
             && save_prints_cache(path, &sinks, &kinds).is_ok()
         {
-            heaven_asset::disk_cache::prune_default();
+            crate::prune_derived_cache();
         }
         Ok(Self { place: place.into(), kinds, sinks, fps: plan.fps() / EVERY as f64 })
     }

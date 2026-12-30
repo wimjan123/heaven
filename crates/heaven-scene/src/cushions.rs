@@ -301,7 +301,7 @@ const REACH: f32 = 1.3;
 const CUSHIONS_CACHE_MAGIC: &[u8; 8] = b"HCUSH004";
 
 fn cushions_cache_path(key: u64) -> PathBuf {
-    heaven_asset::home().join(format!("cache/cushions/{key:016x}.bin"))
+    crate::derived_cache_root().join(format!("cushions/{key:016x}.bin"))
 }
 
 fn cushions_cache_key(plan: &Plan, raw_json: &[u8], matched: &[(usize, String, Vec3, String)], cast_sig: u64) -> u64 {
@@ -556,7 +556,7 @@ impl Cushions {
         if let Some(file) = &cache_file
             && save_cushions_cache(file, &made).is_ok()
         {
-            heaven_asset::disk_cache::prune_default();
+            crate::prune_derived_cache();
         }
         Ok(made)
     }

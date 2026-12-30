@@ -371,7 +371,7 @@ fn solid_cache_path(source: &Source) -> PathBuf {
     SOLID_CACHE_MAGIC.hash(&mut h);
     source.0.hash(&mut h);
     source.1.hash(&mut h);
-    heaven_asset::home().join(format!("cache/solids/{:016x}.heav", h.finish()))
+    crate::derived_cache_root().join(format!("solids/{:016x}.heav", h.finish()))
 }
 
 fn save_solid_cache(path: &Path, shape: &Shape) -> anyhow::Result<()> {
@@ -429,10 +429,13 @@ fn load_solid_cache(path: &Path) -> Option<Shape> {
 }
 
 impl Slot {
-    fn get(&self, name: &str, fetch: &Fetch) -> &Shape {
+    fn get(&self, name: &str, fetch: &Fetch, origin: Option<&Origin>) -> &Shape {
         self.shape.get_or_init(|| {
             let _s = heaven_asset::trace::span_detail("solid", "solid.slot_get", || name.to_owned());
-            let cache_path = self.source.as_ref().filter(|_| crate::derived_cache_enabled()).map(solid_cache_path);
+            // Revalidate the mesh's resolved path and stamp before touching the disk cache so a
+            // checkout-local override or concurrent update cannot read or poison a shared cache key.
+            let valid_before = self.source.is_some() && origin.and_then(|o| o(name)) == self.source;
+            let cache_path = self.source.as_ref().filter(|_| valid_before && crate::derived_cache_enabled()).map(solid_cache_path);
             if let Some(path) = &cache_path
                 && let Some(cached) = load_solid_cache(path)
             {
@@ -441,19 +444,23 @@ impl Slot {
                 return cached;
             }
             let read = fetch(name);
-            if let (None, Some(source)) = (&read, &self.source) {
-                // It may work the next time, so the next place tries again.
+            let still_same = valid_before && origin.and_then(|o| o(name)) == self.source;
+            if let Some(source) = &self.source
+                && (read.is_none() || !still_same)
+            {
+                // It may work the next time, or its origin/stamp changed (e.g. a local override appeared).
                 slots(|it| it.all.remove(source));
             }
             let shape = {
                 let _sb = heaven_asset::trace::span("solid", "solid.shape_new");
                 Shape::new(read.unwrap_or_default())
             };
-            if let Some(path) = &cache_path
+            if still_same
+                && let Some(path) = &cache_path
                 && shape.triangles().len() >= SOLID_CACHE_MIN_TRIS
                 && save_solid_cache(path, &shape).is_ok()
             {
-                heaven_asset::disk_cache::prune_default();
+                crate::prune_derived_cache();
             }
             shape
         })
@@ -697,7 +704,7 @@ impl Solids {
 
     fn shape(&self, piece: usize) -> &Shape {
         let mesh = &self.meshes[self.pieces[piece].mesh as usize];
-        mesh.slot.get(&mesh.name, &self.fetch)
+        mesh.slot.get(&mesh.name, &self.fetch, self.origin.as_ref())
     }
 
     /// Reads everything this near on all cores, before somebody bumps into it.
@@ -728,9 +735,10 @@ impl Solids {
         }
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         let fetch = self.fetch.clone();
+        let origin = self.origin.clone();
         std::thread::spawn(move || {
             near.into_iter().for_each(|(_, name, slot)| {
-                slot.get(&name, &fetch);
+                slot.get(&name, &fetch, origin.as_ref());
             })
         });
     }
@@ -1329,5 +1337,57 @@ mod tests {
         write(&[Node { low: Vec3::ZERO, high: Vec3::ONE, first: 0, count: 1 }], &[tri]);
         assert!(load_solid_cache(&path).is_some());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn solid_cache_does_not_persist_when_origin_changes_before_or_during_fetch() {
+        let folder = std::env::temp_dir().join(format!("heaven-solid-origin-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let _cache = crate::tests::TestCacheGuard::new(folder.join("cache"));
+
+        let mut big_tris = Vec::with_capacity(1152);
+        for y in 0..24 {
+            for x in 0..24 {
+                let (x0, y0) = (x as f32 * 0.08 - 0.96, y as f32 * 0.08 - 0.96);
+                let (x1, y1) = (x0 + 0.08, y0 + 0.08);
+                big_tris.push([vec3(x0, y0, 0.0), vec3(x1, y0, 0.0), vec3(x1, y1, 0.0)]);
+                big_tris.push([vec3(x0, y0, 0.0), vec3(x1, y1, 0.0), vec3(x0, y1, 0.0)]);
+            }
+        }
+
+        // Case 1: Origin switches to a local override AFTER registration and BEFORE first fetch.
+        let shared_src = (folder.join("shared/mesh1.heav"), "v1".to_owned());
+        let local_src = (folder.join("local/mesh1.heav"), "v1".to_owned());
+        let current = Arc::new(Mutex::new(shared_src.clone()));
+        let cur_cb = Arc::clone(&current);
+        let tris1 = big_tris.clone();
+        let mut s1 = Solids::common(Arc::new(move |_| Some(tris1.clone())), Arc::new(move |_| Some(cur_cb.lock().unwrap().clone())));
+        s1.stand("m1", Affine3A::IDENTITY, (Vec3::splat(-1.0), Vec3::splat(1.0)), false);
+        s1.ready();
+        *current.lock().unwrap() = local_src;
+        assert!(s1.ray(vec3(0.0, 0.0, 2.0), vec3(0.0, 0.0, -2.0), &|_| false).is_some());
+        assert!(!solid_cache_path(&shared_src).exists(), "local override geometry must never be persisted under shared cache key");
+
+        // Case 2: Origin switches DURING fetch.
+        let shared_src2 = (folder.join("shared/mesh2.heav"), "v1".to_owned());
+        let local_src2 = (folder.join("local/mesh2.heav"), "v1".to_owned());
+        let current2 = Arc::new(Mutex::new(shared_src2.clone()));
+        let cur_cb2 = Arc::clone(&current2);
+        let cur_fetch = Arc::clone(&current2);
+        let tris2 = big_tris;
+        let mut s2 = Solids::common(
+            Arc::new(move |_| {
+                *cur_fetch.lock().unwrap() = local_src2.clone();
+                Some(tris2.clone())
+            }),
+            Arc::new(move |_| Some(cur_cb2.lock().unwrap().clone())),
+        );
+        s2.stand("m2", Affine3A::IDENTITY, (Vec3::splat(-1.0), Vec3::splat(1.0)), false);
+        s2.ready();
+        assert!(s2.ray(vec3(0.0, 0.0, 2.0), vec3(0.0, 0.0, -2.0), &|_| false).is_some());
+        assert!(!solid_cache_path(&shared_src2).exists(), "in-flight override must prevent persisting under old shared cache key");
+
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }
