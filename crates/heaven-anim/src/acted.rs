@@ -7,13 +7,15 @@ use glam::{Quat, Vec3};
 
 use crate::{
     Human, LEFT, Pose, Posed, RIGHT, Shell, Take, Touch, Watched, repair,
-    shell::{Aside, Rests, TURNS, on_chest, turn_thumb, turns},
+    shell::{Aside, Rests, TURNS, on_chest, turn_finger, turns},
 };
 
 /// Seconds over which an arm goes aside for a body, and back again.
 const EASES: f32 = 0.09;
 /// How often what is left is taken away again.
 const ROUNDS: usize = 12;
+/// How much of the way that an arm went aside is left for the next round.
+const STAYS: f32 = 0.7;
 /// And how often once the hands have turned back to where they touched.
 const AFTER: usize = 3;
 
@@ -138,7 +140,9 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
             pushes[RIGHT][frame] = right.lerp(both, *together);
         }
         for side in [LEFT, RIGHT] {
-            let wrists: Vec<Vec3> = goes[side].iter().zip(&pushes[side]).map(|(goes, push)| goes.wrist + *push).collect();
+            // Easing takes an arm further than it has to, so it comes back a little each time, but for the last ones.
+            let stays = if round < ROUNDS - 2 { STAYS } else { 1.0 };
+            let wrists: Vec<Vec3> = goes[side].iter().zip(&pushes[side]).map(|(goes, push)| goes.wrist * stays + *push).collect();
             goes[side].iter_mut().zip(ease(&wrists, EASES * fps, |it| it, |it| it)).for_each(|(goes, wrist)| goes.wrist = wrist);
         }
     }
@@ -147,15 +151,15 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
             pose.place(&human.skeleton, &mut posed);
             goes.apply(human, pose, &mut posed, side);
         }
-        for _ in 0..3 {
-            let thumbs = poses.iter_mut().zip(about).map(|(pose, (rests, _))| {
+        for finger in (0..5).flat_map(|it| [it; 3]) {
+            let turns = poses.iter_mut().zip(about).map(|(pose, (rests, _))| {
                 pose.place(&human.skeleton, &mut posed);
-                shell.thumb(human, &posed, side, &rests[side])
+                shell.finger(human, &posed, side, finger, &rests[side])
             });
-            let thumbs = ease(&thumbs.collect::<Vec<Vec3>>(), EASES * fps * 0.5, |it| it, |it| it);
-            for (pose, turn) in poses.iter_mut().zip(thumbs) {
+            let turns = ease(&turns.collect::<Vec<Vec3>>(), EASES * fps * 0.5, |it| it, |it| it);
+            for (pose, turn) in poses.iter_mut().zip(turns) {
                 pose.place(&human.skeleton, &mut posed);
-                turn_thumb(human, pose, &mut posed, side, turn);
+                turn_finger(human, pose, &mut posed, side, finger, turn);
             }
         }
     }

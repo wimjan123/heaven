@@ -10,7 +10,7 @@ pub use fingers::{Fingers, HAND_POINTS};
 use crate::{
     AHEAD, Human, LEFT, Limb, Pose, Posed, RIGHT, Shell, heading,
     repair::shoes,
-    shell::{PALM, Rests, SHARES, Spot, TIP, along, ends},
+    shell::{PALM, Rests, SHARES, Spot, TIP, along, ends, knuckles},
 };
 
 /// What MediaPipe Pose and those like it find.
@@ -276,7 +276,7 @@ impl Watched {
         if let Some(turn) = frame(self.across(SHOULDER), self.up()).filter(|_| wide.min(high) > 0.05) {
             // X to the left, Y up and Z ahead.
             let local = turn.conjugate() * (at - self.middle(HIP));
-            let round = Vec2::new(local.x / (wide * 0.42), local.z / (wide * 0.33));
+            let round = Vec2::new(local.x / (wide * 0.42), local.z / (wide * if local.z > 0.0 { 0.38 } else { 0.33 }));
             let far = round.length();
             if far > 1e-3 {
                 let off = Vec2::new(local.x, local.z).length() * (1.0 - 1.0 / far) - skin;
@@ -305,10 +305,7 @@ impl Watched {
 
     /// Lays each palm where it was on whoever performs, and two hands that touch each other together.
     fn hands_on(&self, human: &Human, pose: &mut Pose, posed: &mut Posed, shell: &Shell) {
-        let palm = |posed: &Posed, side: usize| {
-            let root = |finger: usize| human.fingers[side][finger].iter().rev().nth(2).map(|it| posed.bone(*it).at);
-            root(1).zip(root(4)).map_or(posed.bone(human.arm[side].end).at, |(index, pinky)| (index + pinky) / 2.0)
-        };
+        let palm = |posed: &Posed, side: usize| knuckles(human, posed, side);
         let move_to = |pose: &mut Pose, posed: &mut Posed, side: usize, by: Vec3| {
             let hand = *posed.bone(human.arm[side].end);
             human.arm[side].reach(&human.skeleton, pose, posed, hand.at + by, hand.turn);
