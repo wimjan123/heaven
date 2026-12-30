@@ -30,9 +30,10 @@ pub fn act(human: &Human, rows: &[(Watched, Touch)], fps: f32, lift: f32, shell:
         return Take::new(Arc::clone(&human.skeleton), fps, vec![human.skeleton.rest()]);
     }
     let mut posed = Posed::default();
+    let near = shell.is_empty();
     let mut lay = |body: &Watched, shell: &Shell| {
         let mut pose = human.skeleton.rest();
-        body.lay_on(human, &mut pose, None, shell);
+        body.lay_as(human, &mut pose, None, shell, near);
         body.tread(human, &mut pose, &mut posed, 0.0, &|_| 0.0);
         pose
     };
@@ -96,6 +97,13 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
             [LEFT, RIGHT].map(|side| on_chest(human, &posed, side))
         })
         .collect();
+    let fars = [LEFT, RIGHT].map(|side| {
+        let far = poses.iter().map(|pose| {
+            let [shoulder, _, wrist] = human.arm[side].joints(&human.place(pose));
+            shoulder.distance(wrist)
+        });
+        far.collect::<Vec<f32>>()
+    });
     for round in 0..ROUNDS + AFTER {
         // Only once the arms are out of her, because a hand that turns while its wrist still goes aside sends that ever further away.
         for side in [LEFT, RIGHT].into_iter().filter(|_| round == ROUNDS) {
@@ -124,11 +132,11 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
             }
         }
         let mut pushes = [LEFT, RIGHT].map(|side| {
-            let push = goes[side].iter().zip(poses.iter()).zip(about).map(|((goes, pose), (rests, _))| {
+            let push = goes[side].iter().zip(poses.iter()).zip(about.iter().zip(&fars[side])).map(|((goes, pose), ((rests, _), far))| {
                 let mut pose = pose.clone();
                 pose.place(&human.skeleton, &mut posed);
                 goes.apply(human, &mut pose, &mut posed, side);
-                shell.push(human, &posed, side, &rests[side])
+                shell.swings(human, &posed, side, &rests[side], *far, shell.push(human, &posed, side, &rests[side]))
             });
             push.collect::<Vec<Vec3>>()
         });
@@ -336,6 +344,27 @@ mod tests {
         });
         assert!(poses[1].1 < poses[0].1 + 0.01, "it lifts the hand from {} to {}", poses[0].1, poses[1].1);
         assert!(poses[1].0.z > thumb(&pose).0.z + 0.01, "and comes out itself: {} from {}", poses[1].0, thumb(&pose).0);
+    }
+
+    #[test]
+    fn an_arm_that_hangs_beside_a_coat_goes_aside_as_bent_as_it_was() {
+        let human = mannequin::human();
+        let shell = crate::shell::tests::dressed(&human);
+        // Down beside somebody thin, a hand's breadth off him and a little bent.
+        let mut pose = human.skeleton.rest();
+        let mut posed = human.place(&pose);
+        let limb = human.arm[LEFT];
+        let [shoulder, elbow, wrist] = limb.joints(&posed);
+        let long = shoulder.distance(elbow) + elbow.distance(wrist);
+        let turn = posed.bone(limb.end).turn;
+        limb.reach(&human.skeleton, &mut pose, &mut posed, shoulder + Vec3::new(-0.04, 0.0, -0.95).normalize() * long * 0.96, turn);
+        let inside = crate::shell::tests::deepest(&shell, &human, &posed, LEFT);
+        assert!(inside > 0.02, "it hangs in her coat: {inside}");
+        let take = act(&human, &vec![(crate::watched::perfect(&human, &pose), Touch::NONE); 20], 30.0, 0.0, &shell, &Boots::default());
+        let after = human.place(&take.poses[10]);
+        let far = |posed: &Posed| limb.joints(posed)[0].distance(limb.joints(posed)[2]) / long;
+        assert!((far(&after) - far(&posed)).abs() < 0.03, "{} of its length, and {} before", far(&after), far(&posed));
+        assert!(crate::shell::tests::deepest(&shell, &human, &after, LEFT) < 0.01);
     }
 
     #[test]
