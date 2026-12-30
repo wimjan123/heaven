@@ -110,7 +110,38 @@ pub struct Rest {
 /// A rest that is further on than this is no rest, so what is left of the way stays wide enough to see something.
 const RESTS: f32 = 0.7;
 
+/// Parts of names that say how lips, teeth and tongue lie against each other, or what is no expression. They count as the phone has them: lips
+/// that need half of the way to stay shut over a jaw would come apart when that half is taken off.
+const LIES: [&str; 14] = [
+    "teeth",
+    "tongue",
+    "neck",
+    "together",
+    "mouthclose",
+    "lipsclose",
+    "sticky",
+    "inward",
+    "mouthpress",
+    "jawclench",
+    "chinraiseu",
+    "chincompress",
+    "lidpress",
+    "pupil",
+];
+
+/// Whether a face at rest says something about this number.
+fn rests(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    !LIES.iter().any(|it| name.contains(it))
+}
+
 impl Rest {
+    /// What the phone made of the face at rest, as far as that counts.
+    pub fn counts(&self) -> impl Iterator<Item = (&str, f32)> {
+        let all = self.face.iter().flat_map(|it| it.names.iter().zip(it.values.iter()));
+        all.filter(|it| rests(it.0)).map(|(name, value)| (name.as_str(), *value))
+    }
+
     /// The numbers of a face against this rest, and how the head is turned against it.
     pub fn off(&self, face: &Face) -> (Arc<[f32]>, [f32; 3]) {
         let head = std::array::from_fn(|it| face.head[it] - self.head[it]);
@@ -121,6 +152,9 @@ impl Rest {
             // An eye goes both ways from its rest: less to the left is more to the right.
             if let Some(back) = opposite(name).and_then(find) {
                 return ((now - face.values[back]) - (still - rest.values[back])).clamp(0.0, 1.0);
+            }
+            if !rests(name) {
+                return now;
             }
             let still = still.min(RESTS);
             ((now - still) / (1.0 - still)).clamp(0.0, 1.0)
@@ -300,6 +334,14 @@ pub(crate) mod tests {
         for (is, wanted) in now.iter().zip([0.0, 0.3, 1.0, 0.4]) {
             assert!((is - wanted).abs() < 1e-6, "{now:?}");
         }
+        // Lips that the phone holds shut stay shut.
+        let lips = |jaw: f32, shut: f32| Face {
+            names: Arc::from(["CTRL_expressions_jawOpen", "CTRL_expressions_mouthLipsTogetherUL"].map(String::from)),
+            values: Arc::from([jaw, shut]),
+            ..face([0.0; 4], 0.0)
+        };
+        let (now, _) = Rest { face: Some(lips(0.2, 0.6)), ..Rest::default() }.off(&lips(0.4, 0.6));
+        assert!((now[0] - 0.25).abs() < 1e-6 && now[1] == 0.6);
         // Without a rest of the face everything stays as the phone has it.
         assert_eq!(*Rest { head: [0.0; 3], face: None }.off(&face([0.2, 0.0, 0.5, 0.0], 0.0)).0, [0.2, 0.0, 0.5, 0.0]);
         assert_eq!(opposite("EyeLookInRight").as_deref(), Some("EyeLookOutRight"));

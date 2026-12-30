@@ -429,7 +429,7 @@ impl Mocap {
                 frames: track.rows.len() as u32,
                 metahuman: samples.last().is_some_and(|it| it.face.is_metahuman()),
                 neutral: rest.head,
-                rest: rest.face.iter().flat_map(|it| it.names.iter().cloned().zip(it.values.iter().copied())).filter(|it| it.1 > 0.005).collect(),
+                rest: rest.counts().filter(|it| it.1 > 0.005).map(|(name, value)| (name.to_owned(), value)).collect(),
                 lost: track.lost.clone(),
             };
             match track.write(&take.path(&about.file)) {

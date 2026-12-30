@@ -40,6 +40,8 @@ Recordings show a real person. They stay in that folder: not in Git, not in a cl
 
 ## What it does not do
 
+* No tongue in the mode *MetaHuman Animator*: the app has fields for it, and leaves them empty while it is live. *Live Link (ARKit)* sends how far the tongue is out, with less detail for everything else.
+* Keep the window of Regie in sight while you record. A desktop does not wake a window that is hidden, and then the end of a scene comes late.
 * The body is not live on the character. You see the skeleton over the film, and an agent makes motion of the film later.
 * The live face is what the phone makes of it at once. Solving its video with depth afterwards gives a better one.
 
