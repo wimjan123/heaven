@@ -200,7 +200,7 @@ fn texture_size(blobs: &Blobs, most: u32) -> u64 {
 
 /// The same for a mesh. Blocks fetch themselves later.
 fn mesh_size(blobs: &Blobs) -> u64 {
-    if blobs.kind() == "blocks" { 0 } else { blobs.names().filter_map(|(name, _)| blobs.bytes(name).ok()).map(|it| it.len() as u64).sum() }
+    if blobs.kind() == "blocks" { 0 } else { blobs.names().filter_map(|(name, _)| blobs.size(name).ok()).map(|it| it as u64).sum() }
 }
 
 /// What is packed together next, in the same order: up to the one that fills [`GROUP`] together with what `waits` for the card
