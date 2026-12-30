@@ -48,7 +48,7 @@ fn bone(name: String, parent: i32, rest: &raw::Place) -> pack::Bone {
 
 impl Cast {
     /// The outside of somebody at rest in what she has on now, by the names of those files, and in what is `hard` and hangs from one bone, such
-    /// as a hat or goggles: the file, its bone and how it lies on that one. A piece that is not here leaves her thinner there.
+    /// as a hat or glasses: the file, its bone and how it lies on that one. A piece that is not here leaves her thinner there.
     pub fn shell(&self, human: &Human, worn: &[(String, bool)], hard: &[(String, String, Affine3A)]) -> Shell {
         let mut points = Vec::new();
         for (asset, head) in worn {
@@ -95,7 +95,7 @@ fn rows<'a>(blobs: &'a Blobs, name: &str) -> Result<&'a [u16]> {
 }
 
 impl Cast {
-    /// The soles of what hangs hard from her feet, such as the shell of a ski boot: the file, its bone and how it lies on that one.
+    /// The soles of what hangs hard from her feet, such as the shell of a hard boot: the file, its bone and how it lies on that one.
     pub fn boots(&self, human: &Human, hard: &[(String, String, Affine3A)]) -> Boots {
         let mut out = Boots::default();
         for (asset, name, lies) in hard {

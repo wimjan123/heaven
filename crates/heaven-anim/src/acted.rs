@@ -17,7 +17,7 @@ const ROUNDS: usize = 12;
 /// And how often once the hands have turned back to where they touched.
 const AFTER: usize = 3;
 
-/// What somebody has on her feet that is hard, such as the shell of a ski boot: the points of its sole at rest, left and right, each with the
+/// What somebody has on her feet that is hard, such as the shell of a hard boot: the points of its sole at rest, left and right, each with the
 /// bone that it hangs from.
 pub type Boots = [Vec<(u16, Vec3)>; 2];
 
