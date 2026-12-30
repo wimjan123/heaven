@@ -389,6 +389,9 @@ pub struct PlanSummary {
     pub bridges: Vec<BridgeSummary>,
     #[serde(default)]
     pub cuts: Vec<CutSummary>,
+    /// Everybody in the scene. The file has more about each, so whoever opens the scene fills this in.
+    #[serde(skip)]
+    pub people: Vec<String>,
 }
 
 impl PlanSummary {
@@ -670,6 +673,7 @@ mod tests {
                 BeatSummary { id: "door".into(), start: 32, end: 116, kind: "Cue".into() },
             ],
             bridges: vec![BridgeSummary { from: 1, to: 0, start: 118, end: 130 }],
+            people: Vec::new(),
             cuts: vec![CutSummary { frame: 0, directed: true, fov: 75.0, eyes: false }, CutSummary { frame: 45, directed: true, fov: 50.0, eyes: false }],
         }
     }

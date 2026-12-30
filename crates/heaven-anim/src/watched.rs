@@ -1,0 +1,342 @@
+//! Somebody in front of a camera, put on somebody else while it happens. A camera only finds points, so what counts is which way each bone
+//! goes: proportions stay those of the body that it is put on. What the camera does not see stays as it was staged.
+
+use glam::{Mat3, Quat, Vec3};
+
+use crate::{AHEAD, Human, LEFT, Limb, Pose, Posed, RIGHT, heading};
+
+/// What MediaPipe Pose and those like it find.
+pub const POINTS: usize = 33;
+const SHOULDER: usize = 11;
+const ELBOW: usize = 13;
+const WRIST: usize = 15;
+const PINKY: usize = 17;
+const INDEX: usize = 19;
+const HIP: usize = 23;
+const KNEE: usize = 25;
+const ANKLE: usize = 27;
+const HEEL: usize = 29;
+const TOE: usize = 31;
+/// How sure a camera has to be of a point.
+const SURE: f32 = 0.5;
+/// Radians that a hand and a foot turn at most against the bone that carries them. The points of both are the least steady ones.
+const HAND: f32 = 1.2;
+const FOOT: f32 = 0.9;
+
+/// The points of a body, on axes in which whoever looks into the camera looks along [`AHEAD`]. Metres, from anywhere.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Watched {
+    pub points: [Vec3; POINTS],
+    /// From 0 to 1.
+    pub sure: [f32; POINTS],
+}
+
+/// A turn that brings X along the first way and Y as near as it can to the second one.
+fn frame(first: Vec3, second: Vec3) -> Option<Quat> {
+    let x = first.try_normalize()?;
+    let y = (second - x * second.dot(x)).try_normalize()?;
+    Some(Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y))))
+}
+
+/// The turn that brings two ways of the body at rest to where they are now.
+fn from_rest(now: [Vec3; 2], rest: [Vec3; 2]) -> Option<Quat> {
+    Some(frame(now[0], now[1])? * frame(rest[0], rest[1])?.conjugate())
+}
+
+/// No further from the first turn than so many radians.
+fn within(from: Quat, to: Quat, most: f32) -> Quat {
+    let angle = from.angle_between(to);
+    if angle > most { from.slerp(to, most / angle) } else { to }
+}
+
+impl Watched {
+    /// Out of what the camera has: metres to its right, down and away from it.
+    pub fn seen(world: &[[f32; 3]], sure: impl Fn(usize) -> f32) -> Option<Self> {
+        let points: &[[f32; 3]; POINTS] = world.try_into().ok()?;
+        let points = points.map(|[right, down, away]| Vec3::new(right, away, -down));
+        points.iter().all(|it| it.is_finite()).then(|| Self { points, sure: std::array::from_fn(sure) })
+    }
+
+    fn sees(&self, point: usize) -> bool {
+        self.sure[point] >= SURE && self.sure[point + 1] >= SURE
+    }
+
+    fn middle(&self, point: usize) -> Vec3 {
+        (self.points[point] + self.points[point + 1]) / 2.0
+    }
+
+    /// From her right to her left.
+    fn across(&self, point: usize) -> Vec3 {
+        self.points[point] - self.points[point + 1]
+    }
+
+    fn up(&self) -> Vec3 {
+        if self.sees(HIP) { self.middle(SHOULDER) - self.middle(HIP) } else { Vec3::Z }
+    }
+
+    /// Whether there is anybody to follow.
+    pub fn is_there(&self) -> bool {
+        self.sees(SHOULDER)
+    }
+
+    fn has_legs(&self) -> bool {
+        [HIP, KNEE, ANKLE].iter().all(|it| self.sees(*it))
+    }
+
+    /// How the trunk is turned against somebody who stands upright and looks into the camera.
+    pub fn stance(&self) -> Option<Quat> {
+        self.is_there().then(|| frame(self.up(), self.across(SHOULDER)))?.zip(frame(Vec3::Z, Vec3::X)).map(|(now, rest)| now * rest.conjugate())
+    }
+
+    /// The same from a camera that stands otherwise.
+    pub fn turned(&self, by: Quat) -> Self {
+        Self { points: self.points.map(|it| by * it), sure: self.sure }
+    }
+
+    /// Part of the way to another one.
+    pub fn blend(&self, to: &Self, share: f32) -> Self {
+        Self {
+            points: std::array::from_fn(|it| self.points[it].lerp(to.points[it], share)),
+            sure: std::array::from_fn(|it| self.sure[it] + (to.sure[it] - self.sure[it]) * share),
+        }
+    }
+
+    /// Brings a staged pose into this one. `head` is how the head is turned against somebody who looks straight ahead, when anybody knows.
+    pub fn lay(&self, human: &Human, pose: &mut Pose, head: Option<Quat>) {
+        if !self.is_there() {
+            return;
+        }
+        let mut posed = human.place(pose);
+        let still = &human.still;
+        let legs = self.has_legs();
+        // Somebody who stands before the camera stands here as well, facing the way she did. When only the upper part is in the picture she
+        // goes on sitting or lying as she was, and moves from there.
+        let stands = if legs { Quat::from_rotation_z(heading(human.turned(&posed, human.pelvis) * AHEAD)) } else { human.turned(&posed, human.chest()) };
+        let shoulders = human.arm.map(|it| still.bone(it.root).at);
+        let hips = human.leg.map(|it| still.bone(it.root).at);
+        let rest_up = (shoulders[LEFT] + shoulders[RIGHT] - hips[LEFT] - hips[RIGHT]) / 2.0;
+        let Some(chest) = from_rest([self.up(), self.across(SHOULDER)], [rest_up, shoulders[LEFT] - shoulders[RIGHT]]) else { return };
+        let chest = stands * chest;
+        let ground = lowest(human, &posed);
+        let mut pelvis = human.turned(&posed, human.pelvis);
+        if legs && let Some(turn) = from_rest([self.across(HIP), self.up()], [hips[LEFT] - hips[RIGHT], rest_up]) {
+            pelvis = stands * turn;
+            set(human, pose, &mut posed, human.pelvis, pelvis);
+        }
+        for (index, bone) in human.spine.iter().enumerate() {
+            set(human, pose, &mut posed, *bone, pelvis.slerp(chest, (index + 1) as f32 / human.spine.len() as f32));
+        }
+        let looks = head.map_or(chest, |it| stands * it);
+        for (index, bone) in human.neck.iter().enumerate() {
+            set(human, pose, &mut posed, *bone, chest.slerp(looks, (index + 1) as f32 / human.neck.len() as f32));
+        }
+        for side in [LEFT, RIGHT] {
+            let at = |point: usize| stands * self.points[point + side];
+            if self.sees_side(&[SHOULDER, ELBOW, WRIST], side) {
+                set(human, pose, &mut posed, human.clavicle[side], chest);
+                let lower = follow(human, pose, &mut posed, &human.arm[side], [at(SHOULDER), at(ELBOW), at(WRIST)], chest, AHEAD);
+                let [index, pinky] = [1, 4].map(|finger| human.fingers[side][finger].iter().rev().nth(2).map(|it| still.bone(*it).at));
+                let wrist = still.bone(human.arm[side].end).at;
+                let hand = index.zip(pinky).filter(|_| self.sees_side(&[INDEX, PINKY], side)).and_then(|(index, pinky)| {
+                    let now = [(at(INDEX) + at(PINKY)) / 2.0 - at(WRIST), at(INDEX) - at(PINKY)];
+                    from_rest(now, [(index + pinky) / 2.0 - wrist, index - pinky])
+                });
+                set(human, pose, &mut posed, human.arm[side].end, hand.map_or(lower, |it| within(lower, it, HAND)));
+            }
+            if legs {
+                let lower = follow(human, pose, &mut posed, &human.leg[side], [at(HIP), at(KNEE), at(ANKLE)], pelvis, -AHEAD);
+                let [heel, ball] = human.sole(still, side);
+                let foot = self.sees_side(&[HEEL, TOE], side).then(|| from_rest([at(TOE) - at(HEEL), at(KNEE) - at(ANKLE)], [ball - heel, Vec3::Z])).flatten();
+                set(human, pose, &mut posed, human.leg[side].end, foot.map_or(lower, |it| within(lower, it, FOOT)));
+            }
+        }
+        if legs {
+            // The camera does not know how high she is, but one foot is on the ground.
+            human.shift(pose, Vec3::Z * (ground - lowest(human, &posed)));
+        }
+    }
+
+    fn sees_side(&self, points: &[usize], side: usize) -> bool {
+        points.iter().all(|it| self.sure[it + side] >= SURE)
+    }
+}
+
+/// How low the lower foot is.
+fn lowest(human: &Human, posed: &Posed) -> f32 {
+    [LEFT, RIGHT].iter().flat_map(|side| human.sole(posed, *side)).map(|it| it.z).fold(f32::INFINITY, f32::min)
+}
+
+/// Turns a bone so far from its rest, and everything on it along.
+fn set(human: &Human, pose: &mut Pose, posed: &mut Posed, bone: u16, turn: Quat) {
+    human.stand(pose, posed, bone, turn * human.still.bone(bone).turn);
+    pose.place(&human.skeleton, posed);
+}
+
+/// Lets both bones of an arm or a leg go the way that these three points go, and gives how far the second one is turned from its rest.
+/// `carries` is the turn of what it hangs on, and `folds` the way in which the lower bone goes at rest when it bends.
+fn follow(human: &Human, pose: &mut Pose, posed: &mut Posed, limb: &Limb, at: [Vec3; 3], carries: Quat, folds: Vec3) -> Quat {
+    let [a, b, c] = limb.joints(&human.still);
+    let rest = [(b - a).normalize_or(Vec3::NEG_Z), (c - b).normalize_or(Vec3::NEG_Z)];
+    let hinge = rest[0].cross(folds);
+    let ways = [(at[1] - at[0]).normalize_or(carries * rest[0]), (at[2] - at[1]).normalize_or(carries * rest[1])];
+    // A straight arm does not say how it is turned about itself, so then it hangs as it would from its shoulder.
+    let hangs = Quat::from_rotation_arc((carries * rest[0]).normalize(), ways[0]) * carries * hinge;
+    let own = ways[0].cross(ways[1]).normalize_or(hangs);
+    let share = ((ways[0].angle_between(ways[1]) - 0.15) / 0.3).clamp(0.0, 1.0);
+    // A knee that bends backwards is a mistake of the camera.
+    let share = if limb.hinge && own.dot(hangs) < 0.0 { 0.0 } else { share * share * (3.0 - 2.0 * share) };
+    // Around the bone and not straight across, because an arm that bends the other way would turn over at once.
+    let hangs = hangs.normalize_or(own);
+    let axis = Quat::from_axis_angle(ways[0], hangs.cross(own).dot(ways[0]).atan2(hangs.dot(own)) * share) * hangs;
+    let mut out = carries;
+    for (bone, (way, rest)) in [limb.root, limb.middle].into_iter().zip(ways.into_iter().zip(rest)) {
+        out = from_rest([way, axis], [rest, hinge]).unwrap_or(out);
+        set(human, pose, posed, bone, out);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mannequin;
+
+    /// What a perfect camera would see of a pose.
+    fn watch(human: &Human, pose: &Pose) -> Watched {
+        let posed = human.place(pose);
+        let mut points = [Vec3::ZERO; POINTS];
+        for side in [LEFT, RIGHT] {
+            for (first, limb) in [(SHOULDER, human.arm[side]), (HIP, human.leg[side])] {
+                for (index, at) in limb.joints(&posed).into_iter().enumerate() {
+                    points[first + 2 * index + side] = at;
+                }
+            }
+            for (point, finger) in [(INDEX, 1), (PINKY, 4)] {
+                points[point + side] = posed.bone(*human.fingers[side][finger].iter().rev().nth(2).unwrap()).at;
+            }
+            let [heel, ball] = human.sole(&posed, side);
+            (points[HEEL + side], points[TOE + side]) = (heel, ball);
+        }
+        // To the axes of a camera and back again.
+        let world = points.map(|it| [it.x, -it.z, it.y]);
+        Watched::seen(&world, |_| 1.0).unwrap()
+    }
+
+    fn moved(human: &Human, turns: &[(u16, Quat)]) -> Pose {
+        let mut pose = human.skeleton.rest();
+        for (bone, turn) in turns {
+            let mut posed = human.place(&pose);
+            let now = human.turned(&posed, *bone);
+            set(human, &mut pose, &mut posed, *bone, *turn * now);
+        }
+        pose
+    }
+
+    /// The largest angle in degrees between the same bones of two poses, by the way that they go.
+    fn apart(human: &Human, a: &Pose, b: &Pose, turn: Quat) -> f32 {
+        let (a, b) = (human.place(a), human.place(b));
+        let limbs = human.arm.iter().chain(&human.leg);
+        let ways = limbs.flat_map(|it| [(it.root, it.middle), (it.middle, it.end)]).chain([(human.pelvis, human.chest())]);
+        ways.map(|(from, to)| {
+            let way = |it: &Posed| it.bone(to).at - it.bone(from).at;
+            (turn * way(&a)).angle_between(way(&b)).to_degrees()
+        })
+        .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn she_does_what_the_camera_sees_whichever_way_she_faces() {
+        for human in [mannequin::human(), mannequin::human_turned(|it| Quat::from_rotation_y(it as f32 * 0.7))] {
+            let (x, y, z) = (Quat::from_rotation_x, Quat::from_rotation_y, Quat::from_rotation_z);
+            let does = [
+                vec![],
+                // An arm up and one bent, then a step with a bent knee, and then turned aside and leaning.
+                vec![(human.arm[LEFT].root, y(-1.6)), (human.arm[RIGHT].root, x(-0.9)), (human.arm[RIGHT].middle, x(-1.3))],
+                vec![(human.leg[LEFT].root, x(-0.9)), (human.leg[LEFT].middle, x(1.1)), (human.arm[LEFT].middle, x(-0.8))],
+                vec![(human.pelvis, z(0.7) * x(0.2)), (human.spine[2], z(0.3)), (human.leg[RIGHT].root, y(0.4))],
+            ];
+            for (index, turns) in does.iter().enumerate() {
+                let wanted = moved(&human, turns);
+                for yaw in [0.0, 2.1] {
+                    let mut pose = human.skeleton.rest();
+                    let root = pose.bone(human.root);
+                    (root.turn, root.at) = (Quat::from_rotation_z(yaw) * root.turn, Vec3::new(3.0, -2.0, 0.6));
+                    watch(&human, &wanted).lay(&human, &mut pose, None);
+                    let off = apart(&human, &wanted, &pose, Quat::from_rotation_z(yaw));
+                    assert!(off < 3.0, "pose {index} at {yaw}: {off} degrees");
+                    let low = lowest(&human, &human.place(&pose));
+                    assert!((low - 0.6).abs() < 0.01, "pose {index}: a foot at {low} and the ground at 0.6");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_arm_that_bends_never_turns_over_at_once() {
+        let human = mannequin::human();
+        let root = human.arm[LEFT].root;
+        // Forwards, aside and nearly straight backwards, from stretched until the hand is at the shoulder.
+        for aside in [0.0, 1.2, 3.0] {
+            let mut last: Option<Quat> = None;
+            for degrees in 0..=170 {
+                let mut watched = watch(&human, &human.skeleton.rest());
+                let [shoulder, elbow, wrist] = [SHOULDER, ELBOW, WRIST].map(|it| watched.points[it + LEFT]);
+                let upper = (elbow - shoulder).normalize();
+                let folds = Quat::from_axis_angle(upper, aside) * upper.cross(AHEAD).normalize();
+                let lower = Quat::from_axis_angle(folds, (degrees as f32).to_radians()) * upper;
+                watched.points[WRIST + LEFT] = elbow + lower * elbow.distance(wrist);
+                let mut pose = human.skeleton.rest();
+                watched.lay(&human, &mut pose, None);
+                let posed = human.place(&pose);
+                let went = posed.bone(human.arm[LEFT].end).at - posed.bone(human.arm[LEFT].middle).at;
+                assert!(went.angle_between(lower) < 0.03, "{degrees} degrees to {aside}: the lower arm goes elsewhere");
+                let turn = human.turned(&posed, root);
+                let step = last.replace(turn).map_or(0.0, |it| it.angle_between(turn).to_degrees());
+                assert!(step < 20.0, "{degrees} degrees to {aside}: turned {step} degrees at once");
+                assert!(degrees < 90 || step < 2.0, "{degrees} degrees to {aside}: an arm that folds further stays as it is turned, not {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_not_in_the_picture_stays_as_it_was_staged() {
+        let human = mannequin::human();
+        let sits = moved(&human, &[(human.leg[LEFT].root, Quat::from_rotation_x(-1.5)), (human.leg[RIGHT].root, Quat::from_rotation_x(-1.5))]);
+        let mut watched = watch(&human, &moved(&human, &[(human.arm[LEFT].root, Quat::from_rotation_y(-1.6))]));
+        for point in KNEE..POINTS {
+            watched.sure[point] = 0.1;
+        }
+        let mut pose = sits.clone();
+        watched.lay(&human, &mut pose, None);
+        let (before, after) = (human.place(&sits), human.place(&pose));
+        for limb in human.leg {
+            assert!(limb.joints(&before).iter().zip(limb.joints(&after)).all(|(a, b)| a.distance(b) < 1e-4));
+        }
+        assert!(after.bone(human.arm[LEFT].end).at.z > after.bone(human.head()).at.z, "her hand is up");
+        // Nobody in the picture changes nothing at all.
+        watched.sure = [0.0; POINTS];
+        let mut pose = sits.clone();
+        watched.lay(&human, &mut pose, Some(Quat::from_rotation_z(1.0)));
+        assert_eq!(pose, sits);
+    }
+
+    #[test]
+    fn a_camera_that_stands_askew_is_put_straight() {
+        let human = mannequin::human();
+        let wanted = moved(&human, &[(human.arm[LEFT].root, Quat::from_rotation_y(-1.2))]);
+        let askew = Quat::from_rotation_z(0.6) * Quat::from_rotation_x(0.3);
+        let rest = watch(&human, &human.skeleton.rest()).turned(askew).stance().unwrap();
+        let mut pose = human.skeleton.rest();
+        watch(&human, &wanted).turned(askew).turned(rest.conjugate()).lay(&human, &mut pose, None);
+        assert!(apart(&human, &wanted, &pose, Quat::IDENTITY) < 4.0);
+    }
+
+    #[test]
+    fn the_head_looks_where_the_phone_says() {
+        let human = mannequin::human();
+        let mut pose = human.skeleton.rest();
+        let head = Quat::from_rotation_z(0.5);
+        watch(&human, &moved(&human, &[(human.pelvis, Quat::from_rotation_z(0.3))])).lay(&human, &mut pose, Some(head));
+        assert!(human.turned(&human.place(&pose), human.head()).angle_between(head) < 0.01, "and not twice the turn of her trunk");
+    }
+}

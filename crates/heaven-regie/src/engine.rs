@@ -11,13 +11,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use glam::{Quat, Vec3};
+use glam::{EulerRot, Quat, Vec3};
+use heaven_clip::Controls;
 use heaven_game::sound;
 use heaven_gpu::Gpu;
 use heaven_play::{Host, Session, Shot};
 use heaven_render::{Camera, Frame, Readbacks};
 use heaven_scene::{
-    Atlas,
+    Atlas, Performed, Watched,
     plan::{Moment, Plan, View},
 };
 use rune::Waker;
@@ -30,6 +31,39 @@ const READBACK_SLOTS: usize = 2;
 /// Somebody who comes no further than this many metres within a shot stays about where she is.
 const STAYS: f32 = 3.0;
 
+/// The face of somebody who performs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveFace {
+    /// Controls of a MetaHuman or shapes of ARKit, each with its value.
+    pub names: Arc<[String]>,
+    pub values: Arc<[f32]>,
+    /// Radians to her left, up, and over, from straight ahead.
+    pub head: [f32; 3],
+}
+
+/// Somebody who performs, on one of the cast.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Live {
+    pub who: String,
+    pub face: Option<LiveFace>,
+    pub body: Option<Arc<Watched>>,
+}
+
+impl Live {
+    fn performed(&self, controls: &Controls) -> Performed {
+        let curves = self.face.as_ref().map(|face| {
+            let mut curves = std::collections::BTreeMap::new();
+            for (name, value) in face.names.iter().zip(face.values.iter()) {
+                controls.add(name, *value, 0, 1, &mut curves);
+            }
+            curves.into_iter().map(|(name, row)| (name, row[0])).collect()
+        });
+        // The same way around as the reader of recordings has it.
+        let head = self.face.as_ref().map(|it| Quat::from_euler(EulerRot::ZXY, it.head[0], -it.head[1], it.head[2]));
+        Performed { who: self.who.clone(), curves, head, body: self.body.as_deref().copied() }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawRequest {
     pub generation: u64,
@@ -39,6 +73,8 @@ pub struct DrawRequest {
     pub quality: Preview,
     /// A point in the picture, in shares of it from the top left, that somebody wants to know the distance to.
     pub measure: Option<[f32; 2]>,
+    /// Somebody who performs instead of the staging.
+    pub live: Option<Live>,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +203,8 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
     let mut active_scene: Option<String> = None;
     let mut active_gen: u64 = 0;
     let mut frame_buf = Frame::default();
+    // What each shape of a phone does to a face. Without the table only the controls of a MetaHuman count.
+    let controls = Controls::read(&host.root.join("BuildData/Motion/arkit.json")).unwrap_or_default();
     let mut last: Option<Drawn> = None;
     let mut summary: Option<PlanSummary> = None;
     let surface_seq = AtomicU64::new(1);
@@ -271,7 +309,7 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
             let Some(sess) = session.as_mut() else { continue };
             let Some(atlas_ref) = atlas.as_ref() else { continue };
             let shot_start = summary.as_ref().map_or(0, |it| it.shot_start(req.frame));
-            match draw_one(sess, atlas_ref, scene, &req, shot_start, &mut frame_buf, &mut last) {
+            match draw_one(sess, atlas_ref, scene, &req, shot_start, &controls, &mut frame_buf, &mut last) {
                 Ok((shot, pixels, distance)) => {
                     let seq = surface_seq.fetch_add(1, Ordering::Relaxed);
                     let _ = surface.push_bytes(
@@ -317,6 +355,7 @@ fn open_scene_on_session(
     let mut summary = PlanSummary::read_file(&plan_path)?;
     ensure!(summary.key == open.stage.plan.key(), "Het scèneplan is veranderd. Open de scène opnieuw.");
     summary.cuts = detect_camera_cuts(&open.stage.plan);
+    summary.people = open.stage.plan.cast().map(|it| it.name.clone()).collect();
     let duration = f64::from(open.stage.plan.frames()) / open.stage.plan.fps();
     let (audio, audio_error) = match sound::film(&open.stage.plan, 0.0..duration) {
         Ok(samples) => (Some(Arc::new(samples)), None),
@@ -398,12 +437,14 @@ fn detect_camera_cuts(plan: &Plan) -> Vec<CutSummary> {
     cuts
 }
 
+#[expect(clippy::too_many_arguments, reason = "one call, and each is something else of the worker")]
 fn draw_one(
     session: &mut Session,
     atlas: &Atlas,
     scene: &str,
     req: &DrawRequest,
     shot_start: u32,
+    controls: &Controls,
     frame: &mut Frame,
     last: &mut Option<Drawn>,
 ) -> Result<(ShotInfo, Arc<[u8]>, Option<f32>)> {
@@ -438,6 +479,7 @@ fn draw_one(
     } else {
         None
     };
+    open.stage.performed = req.live.as_ref().map(|it| it.performed(controls));
     open.stage.frame(at, frame);
     frame.words.clear();
     let original = stands.unwrap_or(frame.camera);

@@ -488,6 +488,13 @@ impl Body {
         Some((eyes - Vec3::Z * 0.072 + ahead * 0.03, ahead))
     }
 
+    /// The numbers of the face come in for these controls from now on.
+    pub(crate) fn follows(&mut self, controls: &[String]) {
+        if let Some(face) = &mut self.face {
+            face.controls = face.rig.bind(controls.iter().map(String::as_str));
+        }
+    }
+
     /// Her lips in this moment, with the words that she speaks. `rest` is how they are when her face does nothing.
     pub(crate) fn lips(&mut self, moment: &plan::Person) -> Option<Mouth> {
         let (face, (bones, rest)) = (self.face.as_mut()?, self.lips?);

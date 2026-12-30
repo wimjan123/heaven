@@ -82,6 +82,11 @@ impl Inputs {
         self.seen.lock().expect("nobody stops half way").clone()
     }
 
+    /// Where recordings of real people are. They stay there.
+    pub fn recordings(&self) -> &Path {
+        &self.recordings
+    }
+
     /// The only folder for what is made of a recording of a real person.
     pub fn results(&self) -> PathBuf {
         self.recordings.join("Results")

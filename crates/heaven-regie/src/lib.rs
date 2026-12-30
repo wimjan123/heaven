@@ -4,6 +4,7 @@
 pub mod app;
 pub mod audio;
 pub mod engine;
+pub mod mocap;
 pub mod model;
 pub mod view;
 
@@ -107,6 +108,7 @@ pub fn run(host: &Host, mut config: Config) -> Result<()> {
             if s.dirty {
                 s.persist();
             }
+            s.mocap.quit(s.frame);
             s.audio.clear();
             s.backend.shutdown();
         });
@@ -155,6 +157,7 @@ mod tests {
                         BeatSummary { id: "door".into(), start: 32, end: 116, kind: "Cue".into() },
                     ],
                     bridges: vec![BridgeSummary { from: 1, to: 0, start: 118, end: 130 }],
+                    people: vec!["A".into(), "B".into()],
                     cuts: vec![
                         CutSummary { frame: 0, directed: true, fov: 75.0, eyes: false },
                         CutSummary { frame: 40, directed: true, fov: 50.0, eyes: false },
@@ -602,6 +605,102 @@ mod tests {
         drop(lock);
         assert!(FolderLock::acquire(&dir).is_ok());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_performed_face_is_on_the_character_only_while_somebody_records_motion() {
+        let (dir, mut rt) = open_app("mocap");
+        let home = dir.join("recordings");
+        let face = |jaw: f32| mocap::livelink::Face {
+            stamp: f64::from(jaw),
+            names: Arc::from(["CTRL_expressions_jawOpen".to_owned()]),
+            values: Arc::from([jaw]),
+            head: [0.2 + jaw, 0.0, 0.0],
+        };
+        rt.state.mocap = mocap::Mocap::new(home.clone());
+        rt.state.mocap.open_here();
+        rt.key(KeyEvent { key: Key::Text("v".into()), mods: Mods::default() });
+        rt.frame(0.016);
+        assert_eq!((rt.state.tab, rt.state.performer.as_deref()), (app::SidebarTab::Mocap, Some("A")));
+
+        // With nothing new there is nothing to draw, for a while.
+        let tells = |rt: &mut Runtime<RegieApp>, now: f64| {
+            let (mut changed, now) = (false, rt.state.clock_now + now);
+            rt.update(|s, tx| changed = s.poll(now, tx));
+            changed
+        };
+        assert!(!tells(&mut rt, 0.01) && tells(&mut rt, 0.3));
+
+        // The first face looks straight ahead, and the next one is turned against that.
+        rt.state.mocap.sees(face(0.0));
+        rt.frame(0.016);
+        rt.state.mocap.sees(face(0.5));
+        let live = rt.state.live_at(0).unwrap();
+        let own = live.face.unwrap();
+        assert_eq!((live.who.as_str(), own.values[0], own.head, live.body), ("A", 0.5, [0.5, 0.0, 0.0], None));
+        rt.state.live = false;
+        assert!(rt.state.live_at(0).is_none());
+        rt.state.live = true;
+
+        // While it counts down nobody can go elsewhere by accident, and Escape ends it without a folder.
+        rt.key(KeyEvent { key: Key::Text("r".into()), mods: Mods::default() });
+        rt.frame(0.016);
+        assert!(rt.state.mocap.is_busy());
+        rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+        rt.frame(0.016);
+        assert_eq!(rt.state.frame, 0);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.016);
+        assert!(!rt.state.mocap.is_busy() && mocap::store::takes(&home, "Take").is_empty());
+
+        // A recording plays on the one it was made for, on the frames that it was made on.
+        let about = mocap::store::Take {
+            game: "Sample".into(),
+            scene: "Take".into(),
+            who: Some("B".into()),
+            fps: 30,
+            begin: 40,
+            end: 70,
+            seconds: 1.0,
+            face: Some(mocap::store::FaceFile { file: "face.csv".into(), fps: 60, frames: 61, metahuman: true, ..Default::default() }),
+            ..Default::default()
+        };
+        let take = mocap::store::Take::begin(&home, about).unwrap();
+        let rows = (0..=60).map(|it| (Arc::from([it as f32 / 60.0]), [0.0; 3])).collect();
+        mocap::store::Track { names: face(0.0).names, rows, lost: Vec::new() }.write(&take.path("face.csv")).unwrap();
+        take.save().unwrap();
+        rt.state.set_tab(app::SidebarTab::Mocap);
+        rt.state.select_take(Some(take.id.clone()));
+        // It scrolls to what one can do with it by itself.
+        for _ in 0..60 {
+            rt.frame(0.016);
+        }
+        let tap = |rt: &mut Runtime<RegieApp>, key: &str| {
+            rt.click(key);
+            rt.frame(0.016);
+        };
+        tap(&mut rt, "take-play");
+        assert!(rt.state.playing && rt.state.replay.is_some());
+        let half = rt.state.live_at(55).unwrap();
+        assert!(half.who == "B" && (half.face.as_ref().unwrap().values[0] - 0.5).abs() < 1e-3, "{half:?}");
+        rt.frame(2.0);
+        rt.frame(0.016);
+        assert!(!rt.state.playing && rt.state.replay.is_none());
+        assert_eq!(rt.state.frame, 70);
+
+        // What an agent has to know is on the clipboard, and what somebody writes about it is kept.
+        rt.state.take_editor.text = "Only the smile.".into();
+        rt.frame(0.016);
+        tap(&mut rt, "take-copy");
+        let copied = rt.state.last_clipboard.clone().unwrap();
+        assert!(copied.contains("Only the smile.") && copied.contains(&*take.folder.to_string_lossy()));
+        assert_eq!(mocap::store::takes(&home, "Take")[0].note, "Only the smile.");
+
+        // Somewhere else she has her own face again.
+        rt.state.set_tab(app::SidebarTab::Camera);
+        assert!(rt.state.live_at(0).is_none());
+        rt.state.mocap.quit(0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

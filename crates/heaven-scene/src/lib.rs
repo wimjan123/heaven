@@ -21,6 +21,7 @@ mod location;
 pub mod mood;
 mod own;
 mod owned;
+pub mod performed;
 mod pieces;
 pub mod place;
 pub mod plan;
@@ -44,7 +45,7 @@ pub use gait::Gait;
 pub use ground::Ground;
 /// Somebody whom a vehicle carries.
 pub use heaven_anim::{
-    Place as Stands,
+    Place as Stands, Watched,
     grasp::Shape as FingerShape,
     mount::{Fist, Holds, Mount},
 };
@@ -61,6 +62,7 @@ pub use heaven_clip::People;
 pub use library::{Grown, Library, Person, Worn, own};
 pub use mood::{Mood, Moods};
 pub use owned::Uses;
+pub use performed::Performed;
 pub use prints::Gives;
 pub use shelter::Shelter;
 pub use stage::{Around, Carry, Stage};
