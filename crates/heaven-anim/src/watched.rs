@@ -10,7 +10,7 @@ pub use fingers::{Fingers, HAND_POINTS};
 use crate::{
     AHEAD, Human, LEFT, Limb, Pose, Posed, RIGHT, Shell, heading,
     repair::shoes,
-    shell::{PALM, Rests, SHARES, Spot, TIP, along, ends},
+    shell::{PALM, Rests, SHARES, Spot, TIP, along, ends, knuckles},
 };
 
 /// What MediaPipe Pose and those like it find.
@@ -124,6 +124,12 @@ impl Watched {
         (self.points[ANKLE + side] + self.points[HEEL + side] + self.points[TOE + side]) / 3.0 - self.middle(HIP)
     }
 
+    /// How high the hips are above the ground, in lengths of the legs, when somebody knows.
+    pub(crate) fn high(&self) -> Option<f32> {
+        let low = self.points[HEEL..=TOE + 1].iter().map(|it| it.z).fold(f32::INFINITY, f32::min);
+        self.has_legs().then_some(self.off? + (self.middle(HIP).z - low) / self.leg().max(0.1))
+    }
+
     pub fn has_legs(&self) -> bool {
         [HIP, KNEE, ANKLE].iter().all(|it| self.sees(*it))
     }
@@ -168,6 +174,12 @@ impl Watched {
 
     /// The same on somebody of whom it is known how large she is, so that a hand on a hip, a belly or a cheek lies on hers.
     pub fn lay_on(&self, human: &Human, pose: &mut Pose, head: Option<Quat>, shell: &Shell) {
+        self.lay_as(human, pose, head, shell, shell.is_empty());
+    }
+
+    /// `near` keeps hands near the trunk and the face where they are for somebody of about the same size. Otherwise her arms go as his do,
+    /// wherever that brings her hands, but for what `shell` says.
+    pub(crate) fn lay_as(&self, human: &Human, pose: &mut Pose, head: Option<Quat>, shell: &Shell, near: bool) {
         if !self.is_there() {
             return;
         }
@@ -211,7 +223,7 @@ impl Watched {
                 // The hand itself says better how it is turned, for as long as the camera sees it.
                 let whole = fingers.and_then(|it| Some((within(lower, it.hand(human, side)?, WHOLE), it.sure.clamp(0.0, 1.0))));
                 set(human, pose, &mut posed, human.arm[side].end, whole.map_or(hand, |(whole, sure)| hand.slerp(whole, sure)));
-                if shell.is_empty() {
+                if near {
                     self.touch(human, pose, &mut posed, side, stands);
                 }
                 if let Some(fingers) = fingers {
@@ -276,7 +288,7 @@ impl Watched {
         if let Some(turn) = frame(self.across(SHOULDER), self.up()).filter(|_| wide.min(high) > 0.05) {
             // X to the left, Y up and Z ahead.
             let local = turn.conjugate() * (at - self.middle(HIP));
-            let round = Vec2::new(local.x / (wide * 0.42), local.z / (wide * 0.33));
+            let round = Vec2::new(local.x / (wide * 0.42), local.z / (wide * if local.z > 0.0 { 0.38 } else { 0.33 }));
             let far = round.length();
             if far > 1e-3 {
                 let off = Vec2::new(local.x, local.z).length() * (1.0 - 1.0 / far) - skin;
@@ -305,19 +317,16 @@ impl Watched {
 
     /// Lays each palm where it was on whoever performs, and two hands that touch each other together.
     fn hands_on(&self, human: &Human, pose: &mut Pose, posed: &mut Posed, shell: &Shell) {
-        let palm = |posed: &Posed, side: usize| {
-            let root = |finger: usize| human.fingers[side][finger].iter().rev().nth(2).map(|it| posed.bone(*it).at);
-            root(1).zip(root(4)).map_or(posed.bone(human.arm[side].end).at, |(index, pinky)| (index + pinky) / 2.0)
-        };
+        let palm = |posed: &Posed, side: usize| knuckles(human, posed, side);
         let move_to = |pose: &mut Pose, posed: &mut Posed, side: usize, by: Vec3| {
             let hand = *posed.bone(human.arm[side].end);
             human.arm[side].reach(&human.skeleton, pose, posed, hand.at + by, hand.turn);
         };
         for (side, rests) in self.rests().into_iter().enumerate() {
-            let hand = shell.find(human, posed, &rests.palm, PALM);
-            let reach = rests.tips.and_then(|(spot, sure)| Some((shell.find(human, posed, &spot, TIP)?, spot, sure)));
-            let Some((at, much)) = hand else { continue };
             let from = palm(posed, side);
+            let hand = shell.find(human, posed, &rests.palm, PALM, from);
+            let reach = rests.tips.and_then(|(spot, sure)| Some((shell.find(human, posed, &spot, TIP, ends(human, posed, side))?, spot, sure)));
+            let Some((at, much)) = hand else { continue };
             let Some(((to, lies), spot, sure)) = reach else {
                 move_to(pose, posed, side, (at - from) * much);
                 continue;

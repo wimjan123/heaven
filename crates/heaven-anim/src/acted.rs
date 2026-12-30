@@ -7,15 +7,20 @@ use glam::{Quat, Vec3};
 
 use crate::{
     Human, LEFT, Pose, Posed, RIGHT, Shell, Take, Touch, Watched, repair,
-    shell::{Aside, Rests, TURNS, on_chest, turn_thumb, turns},
+    shell::{Aside, Rests, TURNS, on_chest, turn_finger, turns},
 };
 
 /// Seconds over which an arm goes aside for a body, and back again.
 const EASES: f32 = 0.09;
 /// How often what is left is taken away again.
 const ROUNDS: usize = 12;
+/// How much of the way that an arm went aside is left for the next round.
+const STAYS: f32 = 0.7;
 /// And how often once the hands have turned back to where they touched.
 const AFTER: usize = 3;
+
+/// Seconds over which her hips may get higher or lower than his.
+const RIDES: f32 = 0.25;
 
 /// What somebody has on her feet that is hard, such as the shell of a hard boot: the points of its sole at rest, left and right, each with the
 /// bone that it hangs from.
@@ -28,9 +33,10 @@ pub fn act(human: &Human, rows: &[(Watched, Touch)], fps: f32, lift: f32, shell:
         return Take::new(Arc::clone(&human.skeleton), fps, vec![human.skeleton.rest()]);
     }
     let mut posed = Posed::default();
+    let near = shell.is_empty();
     let mut lay = |body: &Watched, shell: &Shell| {
         let mut pose = human.skeleton.rest();
-        body.lay_on(human, &mut pose, None, shell);
+        body.lay_as(human, &mut pose, None, shell, near);
         body.tread(human, &mut pose, &mut posed, 0.0, &|_| 0.0);
         pose
     };
@@ -38,6 +44,8 @@ pub fn act(human: &Human, rows: &[(Watched, Touch)], fps: f32, lift: f32, shell:
     // Where each hand is on her instead of on whoever performs, which comes and goes gently as well.
     let on_her: Vec<Pose> = if shell.is_empty() { Vec::new() } else { rows.iter().map(|it| lay(&it.0, shell)).collect() };
     let mut out = Take::new(Arc::clone(&human.skeleton), fps, poses);
+    ride(human, rows, &mut out);
+    calm(human, &mut out.poses);
     for side in [LEFT, RIGHT] {
         let hand = |pose: &Pose| {
             let posed = human.place(pose);
@@ -80,6 +88,34 @@ pub fn act(human: &Human, rows: &[(Watched, Touch)], fps: f32, lift: f32, shell:
     out
 }
 
+/// Her hips go up and down as his do. So far they go by the lowest point below them, and that is another one on her shoes than on his feet
+/// whenever a foot rolls, which would show in all of her. Only what they differ by for a while stays, such as in a squat.
+fn ride(human: &Human, rows: &[(Watched, Touch)], take: &mut Take) {
+    let long = human.leg_length();
+    let differs = rows.iter().zip(&take.poses).map(|((body, _), pose)| Vec3::Z * (human.hips(&human.place(pose)).z - body.high().unwrap_or(0.0) * long));
+    let differs: Vec<Vec3> = differs.collect();
+    if rows.iter().any(|it| it.0.high().is_none()) {
+        return;
+    }
+    for ((pose, now), soon) in take.poses.iter_mut().zip(&differs).zip(repair::blur(&differs, RIDES * take.fps)) {
+        human.shift(pose, soon - *now);
+    }
+}
+
+/// Takes the tremble of single pictures out of her hands and fingers, whose points are the smallest that a camera sees.
+fn calm(human: &Human, poses: &mut [Pose]) {
+    for side in [LEFT, RIGHT] {
+        for bone in human.fingers[side].iter().flatten().copied().chain([human.arm[side].end]) {
+            let turns: Vec<Quat> = poses.iter().map(|it| it.bones()[usize::from(bone)].turn).collect();
+            for (at, pose) in poses.iter_mut().enumerate() {
+                let near = [turns[at.saturating_sub(1)], turns[(at + 1).min(turns.len() - 1)]];
+                let sum = near.into_iter().fold(turns[at] * 2.0, |sum, it| sum + if it.dot(turns[at]) < 0.0 { -it } else { it });
+                pose.bone(bone).turn = sum.normalize();
+            }
+        }
+    }
+}
+
 /// Brings the arms out of her without a jolt.
 fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([Rests; 2], f32)]) {
     if shell.is_empty() || poses.is_empty() {
@@ -94,6 +130,13 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
             [LEFT, RIGHT].map(|side| on_chest(human, &posed, side))
         })
         .collect();
+    let fars = [LEFT, RIGHT].map(|side| {
+        let far = poses.iter().map(|pose| {
+            let [shoulder, _, wrist] = human.arm[side].joints(&human.place(pose));
+            shoulder.distance(wrist)
+        });
+        far.collect::<Vec<f32>>()
+    });
     for round in 0..ROUNDS + AFTER {
         // Only once the arms are out of her, because a hand that turns while its wrist still goes aside sends that ever further away.
         for side in [LEFT, RIGHT].into_iter().filter(|_| round == ROUNDS) {
@@ -122,11 +165,11 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
             }
         }
         let mut pushes = [LEFT, RIGHT].map(|side| {
-            let push = goes[side].iter().zip(poses.iter()).zip(about).map(|((goes, pose), (rests, _))| {
+            let push = goes[side].iter().zip(poses.iter()).zip(about.iter().zip(&fars[side])).map(|((goes, pose), ((rests, _), far))| {
                 let mut pose = pose.clone();
                 pose.place(&human.skeleton, &mut posed);
                 goes.apply(human, &mut pose, &mut posed, side);
-                shell.push(human, &posed, side, &rests[side])
+                shell.swings(human, &posed, side, &rests[side], *far, shell.push(human, &posed, side, &rests[side]))
             });
             push.collect::<Vec<Vec3>>()
         });
@@ -138,7 +181,9 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
             pushes[RIGHT][frame] = right.lerp(both, *together);
         }
         for side in [LEFT, RIGHT] {
-            let wrists: Vec<Vec3> = goes[side].iter().zip(&pushes[side]).map(|(goes, push)| goes.wrist + *push).collect();
+            // Easing takes an arm further than it has to, so it comes back a little each time, but for the last ones.
+            let stays = if round < ROUNDS - 2 { STAYS } else { 1.0 };
+            let wrists: Vec<Vec3> = goes[side].iter().zip(&pushes[side]).map(|(goes, push)| goes.wrist * stays + *push).collect();
             goes[side].iter_mut().zip(ease(&wrists, EASES * fps, |it| it, |it| it)).for_each(|(goes, wrist)| goes.wrist = wrist);
         }
     }
@@ -147,15 +192,15 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
             pose.place(&human.skeleton, &mut posed);
             goes.apply(human, pose, &mut posed, side);
         }
-        for _ in 0..3 {
-            let thumbs = poses.iter_mut().zip(about).map(|(pose, (rests, _))| {
+        for finger in (0..5).flat_map(|it| [it; 3]) {
+            let turns = poses.iter_mut().zip(about).map(|(pose, (rests, _))| {
                 pose.place(&human.skeleton, &mut posed);
-                shell.thumb(human, &posed, side, &rests[side])
+                shell.finger(human, &posed, side, finger, &rests[side])
             });
-            let thumbs = ease(&thumbs.collect::<Vec<Vec3>>(), EASES * fps * 0.5, |it| it, |it| it);
-            for (pose, turn) in poses.iter_mut().zip(thumbs) {
+            let turns = ease(&turns.collect::<Vec<Vec3>>(), EASES * fps * 0.5, |it| it, |it| it);
+            for (pose, turn) in poses.iter_mut().zip(turns) {
                 pose.place(&human.skeleton, &mut posed);
-                turn_thumb(human, pose, &mut posed, side, turn);
+                turn_finger(human, pose, &mut posed, side, finger, turn);
             }
         }
     }
@@ -335,6 +380,27 @@ mod tests {
     }
 
     #[test]
+    fn an_arm_that_hangs_beside_a_coat_goes_aside_as_bent_as_it_was() {
+        let human = mannequin::human();
+        let shell = crate::shell::tests::dressed(&human);
+        // Down beside somebody thin, a hand's breadth off him and a little bent.
+        let mut pose = human.skeleton.rest();
+        let mut posed = human.place(&pose);
+        let limb = human.arm[LEFT];
+        let [shoulder, elbow, wrist] = limb.joints(&posed);
+        let long = shoulder.distance(elbow) + elbow.distance(wrist);
+        let turn = posed.bone(limb.end).turn;
+        limb.reach(&human.skeleton, &mut pose, &mut posed, shoulder + Vec3::new(-0.04, 0.0, -0.95).normalize() * long * 0.96, turn);
+        let inside = crate::shell::tests::deepest(&shell, &human, &posed, LEFT);
+        assert!(inside > 0.02, "it hangs in her coat: {inside}");
+        let take = act(&human, &vec![(crate::watched::perfect(&human, &pose), Touch::NONE); 20], 30.0, 0.0, &shell, &Boots::default());
+        let after = human.place(&take.poses[10]);
+        let far = |posed: &Posed| limb.joints(posed)[0].distance(limb.joints(posed)[2]) / long;
+        assert!((far(&after) - far(&posed)).abs() < 0.03, "{} of its length, and {} before", far(&after), far(&posed));
+        assert!(crate::shell::tests::deepest(&shell, &human, &after, LEFT) < 0.01);
+    }
+
+    #[test]
     fn hands_on_a_head_stay_on_it() {
         let human = mannequin::human();
         let shell = crate::shell::tests::dressed(&human);
@@ -355,6 +421,30 @@ mod tests {
             let tips = crate::shell::ends(&human, &after, side) - crate::shell::ends(&human, &posed, side);
             assert!(went.length() < 0.06 && tips.length() < 0.06, "the wrist goes {went} and the fingers {tips}");
         }
+    }
+
+    #[test]
+    fn she_does_not_bob_when_a_foot_rolls_in_a_long_boot() {
+        let human = mannequin::human();
+        // He stands on his left foot and rolls the right one up and down on its tip, with his hips where they are.
+        let rows: Vec<_> = (0..60)
+            .map(|frame| {
+                let mut pose = human.skeleton.rest();
+                let posed = human.place(&pose);
+                let foot = human.leg[RIGHT].end;
+                human.stand(&mut pose, &posed, foot, Quat::from_rotation_x(0.35 * (frame as f32 * 0.5).sin()) * posed.bone(foot).turn);
+                let mut body = crate::watched::perfect(&human, &pose);
+                let hips = human.hips(&posed).z;
+                let points = &body.points;
+                let low = points[29..33].iter().map(|it| it.z).fold(f32::INFINITY, f32::min) - (points[23].z + points[24].z) / 2.0;
+                body.off = Some((hips + low) / body.leg());
+                (body, Touch::HEEL[LEFT].with(Touch::BALL[LEFT]))
+            })
+            .collect();
+        let take = act(&human, &rows, 30.0, 0.03, &Shell::default(), &Boots::default());
+        let high: Vec<f32> = take.poses.iter().map(|it| human.hips(&human.place(it)).z).collect();
+        let step = high.windows(2).map(|it| (it[1] - it[0]).abs()).fold(0.0, f32::max);
+        assert!(step < 0.002, "her hips go {step} m in a picture");
     }
 
     #[test]

@@ -21,6 +21,20 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from points import AT, BONES, COUNT, HANDS, POSE, SOLES, TIES  # noqa: E402
 
+# Half of how thick each part of a body is, in metres, for what it hides from a camera. Fingers go with the hand.
+THICK = [(("left-shoulder", "left-hip"), 0.09), (("right-shoulder", "right-hip"), 0.09), (("neck", "left-hip"), 0.09), (("neck", "right-hip"), 0.09),
+         (("left-ear", "right-ear"), 0.09)]
+for _side in ("left", "right"):
+    THICK += [((f"{_side}-shoulder", f"{_side}-elbow"), 0.045), ((f"{_side}-elbow", f"{_side}-wrist"), 0.035), ((f"{_side}-wrist", f"{_side}-middle-2"), 0.04),
+              ((f"{_side}-hip", f"{_side}-knee"), 0.07), ((f"{_side}-knee", f"{_side}-ankle"), 0.05)]
+# What can be behind something else, and how much is left of a point that is. The model says where it is all the same, and is as sure of it.
+LIMBS = {side: {"arm": [AT[f"{side}-elbow"], AT[f"{side}-wrist"], *hand[1:]], "leg": [AT[f"{side}-{it}"] for it in ("knee", "ankle", "heel", "big-toe", "small-toe")]}
+         for side, hand in zip(("left", "right"), HANDS)}
+BEHIND = 0.1
+# A guess jumps from one place to another. What gets faster by less than this, in metres a second in each second, is not a leap, and so much is
+# left of one that is.
+HASTY = 30.0
+LEAPS = 0.01
 # The focal length of the camera in a laptop against how wide its picture is.
 LENS = 0.78
 FINE = sorted({index for hand in HANDS for index in hand[1:]})
@@ -75,6 +89,61 @@ def loose(square, far):
     return far * far * (torch.sqrt(1 + square / (far * far)) - 1) * 2
 
 
+def hidden(points):
+    """How much of each point is behind another part of the same body, from 0 to 1, for a camera at zero. A limb never hides itself."""
+    out = np.zeros(points.shape[:2])
+    along = np.linspace(0, 1, 9)[:, None]
+    for side, limbs in LIMBS.items():
+        for limb, which in limbs.items():
+            goes = points[:, which]
+            far = np.linalg.norm(goes, axis=-1, keepdims=True)
+            way = goes / np.maximum(far, 1e-6)
+            for (a, b), thick in THICK:
+                own = a.startswith(side) and (("hip" in a or "knee" in a) if limb == "leg" else not b.endswith("hip") and "ear" not in a and "hip" not in a and "knee" not in a)
+                if own or limb == "leg" and "ear" in a:
+                    continue
+                part = points[:, None, AT[a]] * (1 - along) + points[:, None, AT[b]] * along
+                # As far as just before the point, so that a hand that lies on something is not behind it.
+                reach = np.clip(np.einsum("npk,nqk->npq", way, part), 0, np.maximum(far - 0.06, 0))
+                off = np.linalg.norm(part[:, None] - way[:, :, None] * reach[..., None], axis=-1).min(-1)
+                out[:, which] = np.maximum(out[:, which], np.clip((thick + 0.015 - off) / 0.03, 0, 1))
+    return out
+
+
+def spread(values, at, near):
+    """The most of what is at so many pictures before and after each one, but not at the other side of a gap."""
+    out = values.copy()
+    for by in range(1, min(near, len(at) - 1) + 1):
+        close = (at[by:] - at[:-by] < 0.25 + by / 60)[:, None]
+        out[by:] = np.maximum(out[by:], np.where(close, values[:-by], 0))
+        out[:-by] = np.maximum(out[:-by], np.where(close, values[by:], 0))
+    return out
+
+
+def hastes(image, points, there, times, focal):
+    """How suddenly each point gets faster or slower around each moment, in metres a second in each second. On the same moments for every
+    camera, because what trembles from one picture to the next looks faster to one that takes more of them."""
+    out = np.zeros(points.shape[:2])
+    if len(times) > 2:
+        gap = times[1] - times[0]
+        # In metres, by how far away that point is.
+        found = np.linalg.norm(image[2:] - 2 * image[1:-1] + image[:-2], axis=-1) / gap**2 * np.maximum(points[1:-1, :, 2], 0.2) / focal
+        out[1:-1] = np.where((there[2:] & there[1:-1] & there[:-2])[:, None], found, 0)
+        out = spread(out, times, max(1, round(0.13 / gap)))
+    return out
+
+
+def calmer(views):
+    """How much of each camera remains where a point leaps about in its films and in that of another one it does not. A quick hand is quick in
+    all of them."""
+    out = []
+    for index, view in enumerate(views):
+        others = [np.where(it.there[:, None] & (it.sure > 0.1), it.haste, np.inf) for at, it in enumerate(views) if at != index]
+        calm = np.maximum(np.min(others, 0) * 1.5, HASTY) if others else np.inf
+        out.append(np.clip((calm / np.maximum(view.haste, 1e-6)) ** 3, LEAPS, 1))
+    return out
+
+
 class View:
     """What one camera saw, at the times of the first one."""
 
@@ -92,7 +161,6 @@ class View:
         self.size = file["size"].astype(float)
         file.setdefault("sure", np.ones(file["image"].shape[:2]))
         self.file, self.at, self.times, self.late = file, at, times, 0.0
-        self.move(0.0)
         self.focal = float(np.median(file["focal"]))
         self.known = bool(file["known"]) if "known" in file else False
         if not self.known:
@@ -101,13 +169,19 @@ class View:
             usual = LENS * self.size.max()
             self.file["stands"] = self.file["stands"] * [1, 1, usual / self.focal]
             self.focal = usual
-            self.move(0.0)
+        points = self.file["shape"] + self.file["stands"][:, None]
+        behind = hidden(points)
+        # Around the moments at which something goes away and comes back the model guesses as well.
+        self.file["sure"] = self.file["sure"] * (1 - (1 - BEHIND) * spread(behind, self.at, 1))
+        self.move(0.0)
 
     def move(self, by):
         """Looks again at what this camera saw, this many seconds later by its own clock than so far."""
         self.late += by
-        self.image, self.shape, self.stands, self.sure = (resample(self.at, self.file[name].astype(float), self.times + self.late)[0] for name in ("image", "shape", "stands", "sure"))
-        self.there = resample(self.at, self.file["sure"].astype(float), self.times + self.late)[1]
+        for name in ("image", "shape", "stands", "sure"):
+            value, self.there = resample(self.at, self.file[name].astype(float), self.times + self.late)
+            setattr(self, name, value)
+        self.haste = hastes(self.image, self.shape + self.stands[:, None], self.there, self.times, self.focal)
 
 
 def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
@@ -126,6 +200,12 @@ def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
         turn = u @ np.diag([1, 1, np.sign(np.linalg.det(u @ v))]) @ v
         turns.append(turn)
         steps.append(np.median(view.stands[both] - first.stands[both] @ turn.T, axis=0))
+    # A hand begins as the camera has it that counts the most for it. One that begins as a guess, with the palm the other way, never turns over.
+    counts = np.stack([view.sure * view.there[:, None] * calm for view, calm in zip(views, calmer(views))])
+    held = np.stack([view.shape @ turn for view, turn in zip(views, turns)])
+    for hand in HANDS:
+        best = held[counts[:, :, hand].mean(-1).argmax(0), np.arange(count)][:, hand]
+        points[:, hand] = points[:, hand[:1]] + best - best[:, :1]
     body = tensor(points).requires_grad_()
     spin = tensor([vector_of(turn) for turn in turns[1:]]).reshape(-1, 3).requires_grad_()
     step = tensor(steps[1:]).reshape(-1, 3).requires_grad_()
@@ -142,7 +222,7 @@ def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
 
     def look():
         image[:] = [tensor(view.image) for view in views]
-        sure[:] = [tensor(view.sure * view.there[:, None]) for view in views]
+        sure[:] = [tensor(view.sure * view.there[:, None] * calm) for view, calm in zip(views, calmer(views))]
         rate[:] = [torch.gradient(it, dim=0)[0] * fps for it in image]
         spans[:] = [it[:, edges[:, 0]] - it[:, edges[:, 1]] for it in (tensor(view.shape) for view in views)]
 
@@ -151,12 +231,38 @@ def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
     fine = torch.zeros(COUNT, dtype=torch.bool, device=device)
     fine[FINE] = True
     # How far off each kind of thing may be: pixels in a picture of 1080 rows, and metres.
-    pixels = torch.where(fine, 5.0, 7.0)
+    pixels = torch.where(fine, 8.0, 7.0)
     shapes = torch.where(fine[edges].any(-1), 0.012, 0.05)
+    # The model never sees a finger that no hand could make, and two cameras that do not quite agree on such small things do. So how a hand is
+    # shaped counts for more than where each part of it is in the picture.
+    like_hands = torch.where(fine[edges].any(-1), 4.0, 1.0)
     jolts = torch.where(fine, 14.0, 9.0) / fps**2
     soles = torch.tensor(SOLES, device=device).reshape(-1)
     deep = tensor([1.0, 1.0, 2.5])
     parts = {}
+    hands = torch.tensor(HANDS, device=device)
+    palms = tensor([1.0, -1.0])[:, None]
+
+    def bent():
+        """How far fingers bend in ways that no finger does. Two cameras that do not agree otherwise turn a part of one over between them."""
+        hand = body[:, hands]
+        unit = lambda it: it / it.norm(dim=-1, keepdim=True).clamp_min(1e-4)  # noqa: E731
+        ahead = unit((hand[:, :, 5] + hand[:, :, 17]) / 2 - hand[:, :, 0])
+        out = unit(torch.linalg.cross(ahead, hand[:, :, 5] - hand[:, :, 17])) * palms
+        side = torch.linalg.cross(out, ahead)
+        # The four fingers from their roots: three parts each.
+        roots = hand[:, :, 5:].reshape(*hand.shape[:2], 4, 4, 3)
+        first, second, third = unit(roots[..., 1:, :] - roots[..., :-1, :]).unbind(-2)
+        dot = lambda a, b: (a * b).sum(-1)  # noqa: E731
+        ahead, out, side = ahead[:, :, None], out[:, :, None], side[:, :, None]
+        over = lambda it: it.clamp_min(0).square()  # noqa: E731
+        # The root goes no further back than so, nor aside, and into the palm until it stands straight on it.
+        wrong = over(-0.35 - dot(first, out)) + over(-0.2 - dot(first, ahead)) + over(dot(first, side).abs() - 0.45)
+        # What comes after it only bends to the palm, and never flat back onto the part before.
+        for before, after in ((first, second), (second, third)):
+            turns = dot(torch.linalg.cross(before, after), unit(torch.linalg.cross(ahead, out)).expand_as(before))
+            wrong = wrong + over(-0.2 - turns) + over(-0.4 - dot(before, after))
+        return (wrong / 0.1**2).sum() / count
 
     def misfit(stands, up, ground):
         rotations = torch.cat([torch.eye(3, device=device)[None], turn_of(spin)])
@@ -172,7 +278,7 @@ def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
             # One picture is right about what is beside something, and much less so about what is behind it.
             ways = (local[:, edges[:, 0]] - local[:, edges[:, 1]] - spans[index]) / shapes[:, None] / deep
             weight = torch.minimum(sure[index][:, edges[:, 0]], sure[index][:, edges[:, 1]])
-            like = (loose(ways.square().sum(-1), 2.0) * weight).sum() / count
+            like = (loose(ways.square().sum(-1), 2.0) * weight * like_hands).sum() / count
             parts[f"pixels {index}"], parts[f"shape {index}"] = fits, like
             total = total + fits + 0.15 * like
             # A lens that nobody measured is about what the model took it for.
@@ -183,7 +289,8 @@ def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
         parts["size"] = ((size - lengths[:bones].log()) / 0.3).square().sum() * 0.5
         jolt = (body[2:] - 2 * body[1:-1] + body[:-2]) / jolts[:, None]
         parts["jolt"] = loose(jolt.square().sum(-1), 3.0).sum() / count
-        total = total + parts["length"] + parts["size"] + parts["jolt"] + (late * 1000 / 100).square().sum()
+        parts["bent"] = bent()
+        total = total + parts["length"] + parts["size"] + parts["jolt"] + parts["bent"] + (late * 1000 / 100).square().sum()
         if stands is not None:
             feet = body[:, soles]
             slides = (feet[1:] - feet[:-1]) * fps / 0.03
@@ -294,6 +401,14 @@ def floor(points, fps):
         ground = float(np.median(flat @ up))
     high = feet @ up - ground
     stands = np.clip((0.35 - speed) / 0.2, 0, 1) * np.clip((0.07 - np.abs(high)) / 0.03, 0, 1)
+    # A heel begins to come up long before it is far off the ground, and the ankle shows it first. Whoever keeps it down any longer pulls the
+    # whole body down with it at every step.
+    for side, name in enumerate(("left", "right")):
+        ankle = points[:, AT[f"{name}-ankle"]] @ up
+        heel = side * 3
+        flat = stands[:, heel:heel + 3].min(-1) > 0.9
+        if flat.sum() > 5:
+            stands[:, heel] *= np.clip((0.022 - (ankle - np.median(ankle[flat]))) / 0.01, 0, 1)
     # A touch of one picture is none.
     wide = max(3, round(fps * 0.1)) | 1
     kernel = np.ones(wide) / wide

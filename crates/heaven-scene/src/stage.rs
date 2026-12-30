@@ -1410,7 +1410,7 @@ impl Stage {
                 }
             }
             // The floor and the side from which one looks are those with which she began, so that one sees her walk, turn and jump.
-            let from = self.performed.as_ref().and_then(|it| it.from).filter(|it| self.plan.place_at(*it) == self.was);
+            let from = self.performed.as_ref().filter(|it| it.who == studio.who).and_then(|it| it.from).filter(|it| self.plan.place_at(*it) == self.was);
             let began = from.map(|it| std::mem::take(&mut self.staged_at(it).people[index].body)).filter(|it| !it.is_empty());
             let began = began.unwrap_or_else(|| self.staged.clone());
             let person = &mut self.moment.people[index];
