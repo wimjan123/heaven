@@ -56,6 +56,7 @@ impl Seen {
         let first = file.frames[0].hips.truncate();
         let mut rows =
             file.frames.iter().enumerate().map(|(index, row)| row.watched(first).with_context(|| format!("picture {index}"))).collect::<Result<Vec<_>>>()?;
+        level(&mut rows, file.fps);
         // Nobody's legs grow while he walks.
         let mut legs: Vec<f32> = rows.iter().map(|it| it.1.leg()).collect();
         let half = legs.len() / 2;
@@ -80,6 +81,26 @@ impl Seen {
     }
 }
 
+/// Seconds over which the ground under somebody is a little higher or lower than it was said to be.
+const DRIFTS: f32 = 0.3;
+
+/// Somebody of whom a foot stands is on the ground, however little is missing. That goes for a while and not for one picture, because the
+/// points of a sole tremble and the hips do not: she would bob with every one of them.
+fn level(rows: &mut [(f64, Watched, Touch)], fps: f32) {
+    let wide = DRIFTS * fps;
+    let reach = (wide * 2.5).ceil() as usize;
+    let low: Vec<Option<f32>> = rows.iter().map(|it| it.1.off.filter(|_| it.2 != Touch::NONE)).collect();
+    for (index, (_, body, touch)) in rows.iter_mut().enumerate() {
+        let near = index.saturating_sub(reach)..(index + reach + 1).min(low.len());
+        let (sum, total) = near
+            .filter_map(|it| Some((low[it]?, (-0.5 * (it.abs_diff(index) as f32 / wide).powi(2)).exp())))
+            .fold((0.0, 0.0), |all, (low, share)| (all.0 + low * share, all.1 + share));
+        let ground = if total > 1e-6 { sum / total } else { 0.0 };
+        // Her feet go to the ground on their own legs, and nobody without one there is in it.
+        body.off = body.off.map(|off| if *touch == Touch::NONE { (off - ground).max(0.0) } else { off - ground });
+    }
+}
+
 impl Row {
     /// Still in metres.
     fn watched(&self, first: Vec2) -> Result<(f64, Watched, Touch)> {
@@ -91,7 +112,7 @@ impl Row {
         out.at = Some((self.hips.truncate() - first).extend(0.0));
         // The points count from the hips and have Y down.
         let low = self.world[SOLES].iter().map(|it| self.hips.z - it[1]).fold(f32::INFINITY, f32::min);
-        out.off = Some(low.max(0.0));
+        out.off = Some(low);
         // Flat is a foot of which both ends stand.
         out.stands = self.stands.map(|it| it[0].min(it[1]));
         let mut touch = Touch::NONE;
@@ -101,10 +122,6 @@ impl Row {
                     touch = touch.with(what);
                 }
             }
-        }
-        // Somebody of whom a foot stands is on the ground, however little is missing.
-        if touch != Touch::NONE {
-            out.off = Some(0.0);
         }
         Ok((self.at, out, touch))
     }

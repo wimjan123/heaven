@@ -228,6 +228,12 @@ class Boxes:
         except BaseException as why:  # noqa: BLE001, it is raised again by whoever waits for the boxes
             self.tell(self.ready, why)
 
+    def stop(self):
+        """Nobody wants any more of them."""
+        with self.news:
+            self.ends.set()
+            self.news.notify_all()
+
     def tell(self, ready, wrong=None):
         with self.news:
             self.ready, self.wrong = ready, wrong
@@ -244,7 +250,12 @@ class Boxes:
                 else:
                     spare()
                     reads = reads or pictures(self.path, self.size, first)
-                    boxes = between([finder.largest(picture) if at % EVERY == 0 else None for at, picture in zip(range(last - first), reads)])
+                    boxes = []
+                    for at, picture in zip(range(last - first), reads):
+                        if self.ends.is_set():
+                            return
+                        boxes.append(finder.largest(picture) if at % EVERY == 0 else None)
+                    boxes = between(boxes)
                     if len(boxes) != last - first:
                         raise RuntimeError(f"{self.path.name}: {last - first} pictures were expected from {first} on, and {len(boxes)} came")
                     save(to, boxes=np.array(boxes, np.float32))
@@ -258,9 +269,11 @@ class Boxes:
         """All boxes, of which those before this picture and just after it are there."""
         wanted = min(last - self.begin + REACH, len(self.found))
         with self.news:
-            self.news.wait_for(lambda: self.wrong or self.ready >= wanted)
+            self.news.wait_for(lambda: self.wrong or self.ready >= wanted or self.ends.is_set())
         if self.wrong:
             raise self.wrong
+        if self.ready < wanted:
+            raise RuntimeError("somebody stopped looking for boxes")
         return self.found
 
 
@@ -361,7 +374,7 @@ def run(out, specs, finder, load):
         return [watch(model, out, *it) for it in zip(names([told[0] for told in films]), films, boxes)]
     finally:
         for it in boxes:
-            it.ends.set()
+            it.stop()
         looks.join()
 
 

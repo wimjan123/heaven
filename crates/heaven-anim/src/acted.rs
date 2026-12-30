@@ -19,6 +19,9 @@ const STAYS: f32 = 0.7;
 /// And how often once the hands have turned back to where they touched.
 const AFTER: usize = 3;
 
+/// Seconds over which her hips may get higher or lower than his.
+const RIDES: f32 = 0.25;
+
 /// What somebody has on her feet that is hard, such as the shell of a hard boot: the points of its sole at rest, left and right, each with the
 /// bone that it hangs from.
 pub type Boots = [Vec<(u16, Vec3)>; 2];
@@ -41,6 +44,8 @@ pub fn act(human: &Human, rows: &[(Watched, Touch)], fps: f32, lift: f32, shell:
     // Where each hand is on her instead of on whoever performs, which comes and goes gently as well.
     let on_her: Vec<Pose> = if shell.is_empty() { Vec::new() } else { rows.iter().map(|it| lay(&it.0, shell)).collect() };
     let mut out = Take::new(Arc::clone(&human.skeleton), fps, poses);
+    ride(human, rows, &mut out);
+    calm(human, &mut out.poses);
     for side in [LEFT, RIGHT] {
         let hand = |pose: &Pose| {
             let posed = human.place(pose);
@@ -81,6 +86,34 @@ pub fn act(human: &Human, rows: &[(Watched, Touch)], fps: f32, lift: f32, shell:
         }
     }
     out
+}
+
+/// Her hips go up and down as his do. So far they go by the lowest point below them, and that is another one on her shoes than on his feet
+/// whenever a foot rolls, which would show in all of her. Only what they differ by for a while stays, such as in a squat.
+fn ride(human: &Human, rows: &[(Watched, Touch)], take: &mut Take) {
+    let long = human.leg_length();
+    let differs = rows.iter().zip(&take.poses).map(|((body, _), pose)| Vec3::Z * (human.hips(&human.place(pose)).z - body.high().unwrap_or(0.0) * long));
+    let differs: Vec<Vec3> = differs.collect();
+    if rows.iter().any(|it| it.0.high().is_none()) {
+        return;
+    }
+    for ((pose, now), soon) in take.poses.iter_mut().zip(&differs).zip(repair::blur(&differs, RIDES * take.fps)) {
+        human.shift(pose, soon - *now);
+    }
+}
+
+/// Takes the tremble of single pictures out of her hands and fingers, whose points are the smallest that a camera sees.
+fn calm(human: &Human, poses: &mut [Pose]) {
+    for side in [LEFT, RIGHT] {
+        for bone in human.fingers[side].iter().flatten().copied().chain([human.arm[side].end]) {
+            let turns: Vec<Quat> = poses.iter().map(|it| it.bones()[usize::from(bone)].turn).collect();
+            for (at, pose) in poses.iter_mut().enumerate() {
+                let near = [turns[at.saturating_sub(1)], turns[(at + 1).min(turns.len() - 1)]];
+                let sum = near.into_iter().fold(turns[at] * 2.0, |sum, it| sum + if it.dot(turns[at]) < 0.0 { -it } else { it });
+                pose.bone(bone).turn = sum.normalize();
+            }
+        }
+    }
 }
 
 /// Brings the arms out of her without a jolt.
@@ -388,6 +421,30 @@ mod tests {
             let tips = crate::shell::ends(&human, &after, side) - crate::shell::ends(&human, &posed, side);
             assert!(went.length() < 0.06 && tips.length() < 0.06, "the wrist goes {went} and the fingers {tips}");
         }
+    }
+
+    #[test]
+    fn she_does_not_bob_when_a_foot_rolls_in_a_long_boot() {
+        let human = mannequin::human();
+        // He stands on his left foot and rolls the right one up and down on its tip, with his hips where they are.
+        let rows: Vec<_> = (0..60)
+            .map(|frame| {
+                let mut pose = human.skeleton.rest();
+                let posed = human.place(&pose);
+                let foot = human.leg[RIGHT].end;
+                human.stand(&mut pose, &posed, foot, Quat::from_rotation_x(0.35 * (frame as f32 * 0.5).sin()) * posed.bone(foot).turn);
+                let mut body = crate::watched::perfect(&human, &pose);
+                let hips = human.hips(&posed).z;
+                let points = &body.points;
+                let low = points[29..33].iter().map(|it| it.z).fold(f32::INFINITY, f32::min) - (points[23].z + points[24].z) / 2.0;
+                body.off = Some((hips + low) / body.leg());
+                (body, Touch::HEEL[LEFT].with(Touch::BALL[LEFT]))
+            })
+            .collect();
+        let take = act(&human, &rows, 30.0, 0.03, &Shell::default(), &Boots::default());
+        let high: Vec<f32> = take.poses.iter().map(|it| human.hips(&human.place(it)).z).collect();
+        let step = high.windows(2).map(|it| (it[1] - it[0]).abs()).fold(0.0, f32::max);
+        assert!(step < 0.002, "her hips go {step} m in a picture");
     }
 
     #[test]

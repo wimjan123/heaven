@@ -124,6 +124,12 @@ impl Watched {
         (self.points[ANKLE + side] + self.points[HEEL + side] + self.points[TOE + side]) / 3.0 - self.middle(HIP)
     }
 
+    /// How high the hips are above the ground, in lengths of the legs, when somebody knows.
+    pub(crate) fn high(&self) -> Option<f32> {
+        let low = self.points[HEEL..=TOE + 1].iter().map(|it| it.z).fold(f32::INFINITY, f32::min);
+        Some(self.off? + (self.middle(HIP).z - low) / self.leg().max(0.1)).filter(|_| self.has_legs())
+    }
+
     pub fn has_legs(&self) -> bool {
         [HIP, KNEE, ANKLE].iter().all(|it| self.sees(*it))
     }

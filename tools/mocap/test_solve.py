@@ -205,6 +205,21 @@ class Solves(unittest.TestCase):
             print(f"the wrong way around in {(same < 0).sum()} of {len(times)} pictures")
             self.assertEqual((same < 0).sum(), 0)
 
+    def test_a_camera_that_takes_more_pictures_counts_as_much(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            film(folder / "front.npz", 0.0, 30, 7, [0, 0, 0.9], [0, 3, 0.9], 1450, 1560, 1)
+            film(folder / "side.npz", 0.0, 60, 7, [2.6, 0.9, 1.1], [0.1, 3.2, 0.9], 1700, 1560, 2)
+            views = [solver.View(folder / name, 0, np.arange(120, 200) / 30) for name in ("front.npz", "side.npz")]
+            for much in solver.calmer(views):
+                self.assertGreater(much.mean(), 0.95)
+
+    def test_what_leaps_at_one_end_or_before_a_gap_says_nothing_of_the_other(self):
+        at = np.r_[np.arange(10), np.arange(60, 70)] / 30
+        values = np.zeros((20, 1))
+        values[[9, 19]] = 1.0
+        self.assertEqual(np.flatnonzero(solver.spread(values, at, 2)[:, 0]).tolist(), [7, 8, 9, 17, 18, 19])
+
     def test_what_is_behind_a_body_is_hidden(self):
         # From straight ahead, with one hand before the belly and one behind the back.
         times = np.zeros(3)
