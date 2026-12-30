@@ -13,7 +13,7 @@ use heaven_regie::{
     app::{RegieApp, SidebarTab},
     audio::AudioPlayer,
     engine::{DrawRequest, RenderBackend, RenderEvent},
-    model::{BeatSummary, BridgeSummary, CameraPose, CutSummary, make_note},
+    model::{BeatSummary, BridgeSummary, CameraPose, CutSummary, make_note, save_annotated_png},
     view,
 };
 use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
@@ -128,17 +128,18 @@ fn build_state() -> RegieApp {
         prepare_scene: Vec::new(),
         rune_args: Vec::new(),
     };
-    let mut app = RegieApp::new(dir.clone(), dir, config, surface, Box::new(backend), AudioPlayer::silent()).unwrap();
+    let mut app = RegieApp::new(dir.clone(), dir.clone(), config, surface, Box::new(backend), AudioPlayer::silent()).unwrap();
     app.plan = Some(plan.clone());
     app.timeline_length = plan.frames as f32;
     app.view = Some(shot.clone());
-    app.last_pixels = Some(pixels);
+    app.last_pixels = Some(pixels.clone());
     app.loading_message.clear();
     app.status = "Lokaal opgeslagen".into();
     app.show_time(600);
     let mut note = make_note(&plan, 600, 900, shot, Adjustment::default(), Some([0.22, 0.24, 0.34, 0.32]));
     note.text = "Licht iets warmer en camera iets lager.".into();
     let id = note.id.clone();
+    save_annotated_png(&dir.join(format!("{id}.png")), note.shot.size, &pixels, note.area).unwrap();
     app.book.insert("Opening".into(), vec![note]);
     app.set_active_note(Some(id));
     app
