@@ -688,6 +688,8 @@ impl Mocap {
         if let Some(phone) = self.phone.take() {
             phone.quit(Duration::from_secs(2));
         }
+        // What came in meanwhile still counts.
+        self.listen(&mut Vec::new());
         self.settle();
         // The phone keeps what it did not send yet, and somebody can fetch it another time. A copy that runs stops first.
         let until = Instant::now() + Duration::from_secs(3);

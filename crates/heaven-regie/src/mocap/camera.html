@@ -44,13 +44,14 @@ async function insist(path, body, type) {
 }
 
 // ---- the clock of Regie, to know when each picture was ----
-let ahead = 0;
+let ahead = 0, set = 0;
 async function sets() {
   let best = Infinity;
   for (let i = 0; i < 8; i++) {
     const from = performance.now(), { now } = await ask('clock'), took = performance.now() - from;
     if (took < best) { best = took; ahead = now - (from + took / 2) / 1000; }
   }
+  set = Date.now();
 }
 const clock = (at = performance.now()) => at / 1000 + ahead;
 
@@ -196,9 +197,13 @@ async function listen() {
   let version = 0, away = 0;
   while (active) try {
     const told = await ask(`state?version=${version}`);
-    if (away) { away = 0; paint(); }
-    // Another start of Regie has another clock.
-    if (told.regie !== regie) { regie = told.regie; found = []; await sets(); }
+    // Another start of Regie has another clock, and that of this page stands still while a laptop sleeps.
+    if (away || told.regie !== regie || Date.now() - set > 30000 && !films && !told.run) {
+      if (told.regie !== regie) found = [];
+      await sets();
+      regie = told.regie;
+      if (away) { away = 0; paint(); }
+    }
     version = told.version;
     if (!told.mine && !told.taken) { await ask('hello', ''); continue; }
     if (!told.mine) { if (films) end(); return stops('Een andere camera is nu in gebruik.', 'Kies Camera aan om deze te gebruiken.'); }
