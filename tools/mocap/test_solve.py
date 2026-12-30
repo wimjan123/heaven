@@ -91,7 +91,7 @@ def wander(random, count, fps, seconds, shape):
     return smooth[:count]
 
 
-def film(path, begin, fps, seconds, at, looks, focal, taken, seed):
+def film(path, begin, fps, seconds, at, looks, focal, taken, seed, blind=None):
     """What the model for single pictures says about a film: right in the picture, and wrong in depth, slowly and with a tremble."""
     random = np.random.default_rng(seed)
     times = begin + np.arange(int(seconds * fps)) / fps
@@ -114,7 +114,15 @@ def film(path, begin, fps, seconds, at, looks, focal, taken, seed):
     # Half a second without anybody.
     for it in (image, shape, stands):
         it[int(3 * fps):int(3.5 * fps)] = np.nan
-    np.savez(path, at=times - begin, image=image, shape=shape, stands=stands, focal=np.full(len(times), taken), size=size)
+    sure = np.ones(image.shape[:2])
+    if blind:
+        # A hand that it cannot see is somewhere else every few pictures, and it is as sure of it as of all the rest.
+        hand, first, last = blind
+        there = np.flatnonzero((times >= first) & (times < last))
+        leaps = np.repeat(random.normal(size=(len(there), 1, 3)) * [0.15, 0.15, 0.1], 1, 1)[np.arange(len(there)) // 4]
+        image[there[:, None], hand] += leaps[..., :2] * focal / true[there[:, None], hand][..., 2:]
+        shape[there[:, None], hand] += leaps
+    np.savez(path, sure=sure, at=times - begin, image=image, shape=shape, stands=stands, focal=np.full(len(times), taken), size=size)
 
 
 class Solves(unittest.TestCase):
@@ -154,6 +162,33 @@ class Solves(unittest.TestCase):
             self.assertGreater(row["world"][11][0], row["world"][12][0])
             self.assertLess(row["world"][0][1], row["world"][11][1])
             self.assertAlmostEqual(row["hips"][2], 0.88, delta=0.06)
+
+    def test_a_hand_that_one_camera_cannot_see_is_where_the_other_one_has_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            film(folder / "front.npz", 0.0, 30, 7, [0, 0, 0.9], [0, 3, 0.9], 1450, 1560, 1)
+            film(folder / "side.npz", 0.0, 30, 7, [2.6, 0.9, 1.1], [0.1, 3.2, 0.9], 1700, 1560, 2, blind=(HANDS[0], 5.0, 6.0))
+            times = np.arange(120, 205) / 30
+            wanted = dance(times)
+            points, *_ = solver.solve([solver.View(folder / name, 0, times) for name in ("front.npz", "side.npz")], 30)
+            turn, step = solver.lay_over(points.reshape(-1, 3), wanted.reshape(-1, 3), np.ones(points.size // 3))
+            off = np.linalg.norm(points @ turn.T + step - wanted, axis=-1) * 1000
+            blind = (times >= 5) & (times < 6)
+            print(f"a hand that one of two cameras sees {off[blind][:, HANDS[0]].mean():.0f} mm, at most {off[blind][:, HANDS[0][0]].max():.0f}, and the other one {off[blind][:, HANDS[1]].mean():.0f}")
+            self.assertLess(off[blind][:, HANDS[0]].mean(), 45)
+
+    def test_what_is_behind_a_body_is_hidden(self):
+        # From straight ahead, with one hand before the belly and one behind the back.
+        times = np.zeros(3)
+        body = dance(times)
+        hips = (body[:, AT["left-hip"]] + body[:, AT["right-hip"]]) / 2
+        for hand, away in ((HANDS[0], -0.25), (HANDS[1], 0.25)):
+            body[:, hand] += (hips + [0, away, 0.2] - body[:, hand[0]])[:, None]
+        behind = solver.hidden(np.stack([body[..., 0], 1.2 - body[..., 2], body[..., 1]], -1))
+        self.assertLess(behind[:, HANDS[0][0]].max(), 0.1)
+        self.assertGreater(behind[:, HANDS[1][0]].min(), 0.9)
+        feet = np.array(SOLES).reshape(-1)
+        self.assertLess(behind[:, feet].max(), 0.1)
 
     def test_a_clock_that_is_a_little_off_and_a_gap(self):
         values, there = solver.resample(np.array([0.0, 0.1, 0.2, 0.9]), np.array([[0.0], [1.0], [2.0], [9.0]]), np.array([0.05, 0.15, 0.5, 1.5]))

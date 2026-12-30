@@ -21,6 +21,20 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from points import AT, BONES, COUNT, HANDS, POSE, SOLES, TIES  # noqa: E402
 
+# Half of how thick each part of a body is, in metres, for what it hides from a camera. Fingers go with the hand.
+THICK = [(("left-shoulder", "left-hip"), 0.09), (("right-shoulder", "right-hip"), 0.09), (("neck", "left-hip"), 0.09), (("neck", "right-hip"), 0.09),
+         (("left-ear", "right-ear"), 0.09)]
+for _side in ("left", "right"):
+    THICK += [((f"{_side}-shoulder", f"{_side}-elbow"), 0.045), ((f"{_side}-elbow", f"{_side}-wrist"), 0.035), ((f"{_side}-wrist", f"{_side}-middle-2"), 0.04),
+              ((f"{_side}-hip", f"{_side}-knee"), 0.07), ((f"{_side}-knee", f"{_side}-ankle"), 0.05)]
+# What can be behind something else, and how much is left of a point that is. The model says where it is all the same, and is as sure of it.
+LIMBS = {side: {"arm": [AT[f"{side}-elbow"], AT[f"{side}-wrist"], *hand[1:]], "leg": [AT[f"{side}-{it}"] for it in ("knee", "ankle", "heel", "big-toe", "small-toe")]}
+         for side, hand in zip(("left", "right"), HANDS)}
+BEHIND = 0.1
+# A guess jumps from one place to another. What gets faster by less than this, in metres a second in each second, is not a leap, and so much is
+# left of one that is.
+HASTY = 30.0
+LEAPS = 0.01
 # The focal length of the camera in a laptop against how wide its picture is.
 LENS = 0.78
 FINE = sorted({index for hand in HANDS for index in hand[1:]})
@@ -75,6 +89,52 @@ def loose(square, far):
     return far * far * (torch.sqrt(1 + square / (far * far)) - 1) * 2
 
 
+def hidden(points):
+    """How much of each point is behind another part of the same body, from 0 to 1, for a camera at zero. A limb never hides itself."""
+    out = np.zeros(points.shape[:2])
+    along = np.linspace(0, 1, 9)[:, None]
+    for side, limbs in LIMBS.items():
+        for limb, which in limbs.items():
+            goes = points[:, which]
+            far = np.linalg.norm(goes, axis=-1, keepdims=True)
+            way = goes / np.maximum(far, 1e-6)
+            for (a, b), thick in THICK:
+                own = a.startswith(side) and (("hip" in a or "knee" in a) if limb == "leg" else not b.endswith("hip") and "ear" not in a and "hip" not in a and "knee" not in a)
+                if own or limb == "leg" and "ear" in a:
+                    continue
+                part = points[:, None, AT[a]] * (1 - along) + points[:, None, AT[b]] * along
+                # As far as just before the point, so that a hand that lies on something is not behind it.
+                reach = np.clip(np.einsum("npk,nqk->npq", way, part), 0, np.maximum(far - 0.06, 0))
+                off = np.linalg.norm(part[:, None] - way[:, :, None] * reach[..., None], axis=-1).min(-1)
+                out[:, which] = np.maximum(out[:, which], np.clip((thick + 0.015 - off) / 0.03, 0, 1))
+    return out
+
+
+def hastes(image, points, at, focal):
+    """How suddenly each point gets faster or slower around each picture, in metres a second in each second."""
+    out = np.zeros(points.shape[:2])
+    if len(at) > 2:
+        gaps = np.maximum(np.diff(at), 1e-3)[:, None]
+        speeds = np.diff(image, axis=0) / gaps[..., None]
+        both = gaps[1:] + gaps[:-1]
+        # In metres, by how far away that point is.
+        found = np.linalg.norm(speeds[1:] - speeds[:-1], axis=-1) / (both / 2) * points[1:-1, :, 2] / focal
+        out[1:-1] = np.where(both < 0.25, found, 0)
+        out = np.max([np.roll(out, by, 0) for by in range(-4, 5)], 0)
+    return out
+
+
+def calmer(views):
+    """How much of each camera remains where a point leaps about in its films and in that of another one it does not. A quick hand is quick in
+    all of them."""
+    out = []
+    for index, view in enumerate(views):
+        others = [np.where(it.there[:, None] & (it.sure > 0.1), it.haste, np.inf) for at, it in enumerate(views) if at != index]
+        calm = np.maximum(np.min(others, 0) * 1.5, HASTY) if others else np.inf
+        out.append(np.clip((calm / np.maximum(view.haste, 1e-6)) ** 3, LEAPS, 1))
+    return out
+
+
 class View:
     """What one camera saw, at the times of the first one."""
 
@@ -92,7 +152,6 @@ class View:
         self.size = file["size"].astype(float)
         file.setdefault("sure", np.ones(file["image"].shape[:2]))
         self.file, self.at, self.times, self.late = file, at, times, 0.0
-        self.move(0.0)
         self.focal = float(np.median(file["focal"]))
         self.known = bool(file["known"]) if "known" in file else False
         if not self.known:
@@ -101,12 +160,19 @@ class View:
             usual = LENS * self.size.max()
             self.file["stands"] = self.file["stands"] * [1, 1, usual / self.focal]
             self.focal = usual
-            self.move(0.0)
+        points = self.file["shape"] + self.file["stands"][:, None]
+        behind = hidden(points)
+        # Around the moments at which something goes away and comes back the model guesses as well.
+        behind = np.max([np.roll(behind, by, 0) for by in (-1, 0, 1)], 0)
+        self.file["sure"] = self.file["sure"] * (1 - (1 - BEHIND) * behind)
+        self.file["haste"] = hastes(self.file["image"], points, self.at, self.focal)
+        self.move(0.0)
 
     def move(self, by):
         """Looks again at what this camera saw, this many seconds later by its own clock than so far."""
         self.late += by
-        self.image, self.shape, self.stands, self.sure = (resample(self.at, self.file[name].astype(float), self.times + self.late)[0] for name in ("image", "shape", "stands", "sure"))
+        for name in ("image", "shape", "stands", "sure", "haste"):
+            setattr(self, name, resample(self.at, self.file[name].astype(float), self.times + self.late)[0])
         self.there = resample(self.at, self.file["sure"].astype(float), self.times + self.late)[1]
 
 
@@ -142,7 +208,7 @@ def solve(views, fps, rounds=(500, 700), device="cpu", say=lambda text: None):
 
     def look():
         image[:] = [tensor(view.image) for view in views]
-        sure[:] = [tensor(view.sure * view.there[:, None]) for view in views]
+        sure[:] = [tensor(view.sure * view.there[:, None] * calm) for view, calm in zip(views, calmer(views))]
         rate[:] = [torch.gradient(it, dim=0)[0] * fps for it in image]
         spans[:] = [it[:, edges[:, 0]] - it[:, edges[:, 1]] for it in (tensor(view.shape) for view in views)]
 
