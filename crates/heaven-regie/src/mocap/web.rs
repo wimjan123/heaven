@@ -265,12 +265,25 @@ fn offer(port: u16, holds: &Mutex<Option<Child>>) -> Result<String> {
         if child.try_wait()?.is_some() {
             let mut why = String::new();
             child.stderr.take().map(|mut it| it.read_to_string(&mut why)).transpose()?;
+            // Regie that was cut off leaves its offer behind, and that one leads to the same place.
+            let told = Command::new("tailscale").args(["serve", "status", "--json"]).output()?;
+            if serde_json::from_slice(&told.stdout).is_ok_and(|it: Value| offers(&it, port)) {
+                return Ok(name);
+            }
             bail!("Tailscale deelt de pagina niet: {}", why.trim());
         }
         thread::sleep(Duration::from_millis(50));
     }
     *holds.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
     Ok(name)
+}
+
+/// Whether something in here already leads from this port to the same one on this computer, and not to the whole world.
+fn offers(told: &Value, port: u16) -> bool {
+    let end = format!(":{port}");
+    let open = |key: &str| told[key].as_object().into_iter().flatten().filter(|it| it.0.ends_with(&end)).map(|it| it.1).collect::<Vec<_>>();
+    let leads = open("Web").iter().any(|it| it["Handlers"]["/"]["Proxy"] == format!("http://127.0.0.1:{port}"));
+    leads && !open("AllowFunnel").iter().any(|it| **it == true) || told["Foreground"].as_object().into_iter().flatten().any(|it| offers(it.1, port))
 }
 
 fn finder_folder() -> PathBuf {
@@ -496,4 +509,21 @@ fn decode(jpeg: &[u8]) -> Result<([u32; 2], Vec<u8>)> {
     let (width, height) = from.dimensions().context("een beeld zonder maat")?;
     ensure!(pixels.len() == width * height * 4, "een beeld met een andere maat");
     Ok(([width as u32, height as u32], pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_offer_that_was_left_behind_is_found() {
+        let web = |port: u16, to: &str| json!({ "Web": { format!("host.example.ts.net:{port}"): { "Handlers": { "/": { "Proxy": to } } } } });
+        let ours = web(7413, "http://127.0.0.1:7413");
+        assert!(offers(&ours, 7413) && offers(&json!({ "Foreground": { "one": ours } }), 7413));
+        assert!(!offers(&ours, 413) && !offers(&json!({}), 7413) && !offers(&web(7413, "http://127.0.0.1:80"), 7413));
+        // One that everybody can reach is not ours.
+        let mut funnel = ours.clone();
+        funnel["AllowFunnel"] = json!({ "host.example.ts.net:7413": true });
+        assert!(!offers(&funnel, 7413));
+    }
 }

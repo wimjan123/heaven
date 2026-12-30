@@ -840,7 +840,7 @@ fn mocap_panel(s: &RegieApp) -> El {
                 .w_full()
                 .items_center()
                 .gap(12.0)
-                .child(canvas(draw_face(turned, 104.0, 104.0)).key("mocap-face").w(104.0).h(104.0))
+                .child(canvas(draw_face(turned, 88.0, 88.0)).key("mocap-face").w(88.0).h(88.0))
                 .child(col().grow(1.0).gap(6.0).child(text("Kijk recht vooruit en klik:").font(dim_style()).color(TEXT_DIM).wrap()).child(neutral)),
         );
     } else {

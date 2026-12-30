@@ -160,6 +160,8 @@ pub struct RegieApp {
     pub take_editor: TextEdit,
     pub phone_editor: TextEdit,
     pub replay: Option<Replay>,
+    /// Another recording was picked, and what one can do with it may lie below the edge of the panel.
+    picked: bool,
     /// When the face came in that the last picture was asked with.
     drawn_face: f64,
     /// Whether the scene plays along with this recording, and the frame that it ends at.
@@ -272,6 +274,7 @@ impl RegieApp {
             take_editor: TextEdit::default(),
             phone_editor: TextEdit::default(),
             replay: None,
+            picked: false,
             drawn_face: 0.0,
             recorded: (false, 0),
         };
@@ -1539,6 +1542,7 @@ impl RegieApp {
     }
 
     pub fn select_take(&mut self, id: Option<String>) {
+        self.picked = id.is_some();
         self.active_take = id;
         let text = self.take().map(|it| it.note.clone()).unwrap_or_default();
         (self.take_editor.anchor, self.take_editor.focus) = (text.len(), text.len());
@@ -1546,7 +1550,7 @@ impl RegieApp {
     }
 
     /// The face that somebody of the cast has in this frame, when it is not her own.
-    fn face_at(&self, frame: u32) -> Option<LiveFace> {
+    pub(crate) fn face_at(&self, frame: u32) -> Option<LiveFace> {
         if self.tab != SidebarTab::Mocap {
             return None;
         }
@@ -1588,6 +1592,9 @@ impl RegieApp {
                 Ok(()) => "Lokaal opgeslagen".into(),
                 Err(why) => format!("Opslaan mislukt: {why:#}"),
             };
+        }
+        if std::mem::take(&mut self.picked) {
+            tx.scroll_into_view_in("mocap-scroll", "take-details");
         }
         if self.tab == SidebarTab::Mocap {
             // A picture with the newest face, as soon as the one before is there.

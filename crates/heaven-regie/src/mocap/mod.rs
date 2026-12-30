@@ -273,6 +273,17 @@ impl Mocap {
         }
     }
 
+    /// Asks nobody in the network, for tests of the window.
+    #[cfg(test)]
+    pub(crate) fn open_here(&mut self) {
+        self.begin(Some(0), false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sees(&self, face: Face) {
+        self.shared.sees(face, Source::Asked);
+    }
+
     pub fn is_open(&self) -> bool {
         self.phone.is_some()
     }

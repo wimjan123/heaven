@@ -10,6 +10,7 @@ Standalone Rust and Slang engine shared across multiple games. Keep this reposit
 | Integrating from another game repository | [docs/using-as-engine.md](docs/using-as-engine.md) |
 | Every field of a scene in which people handle things | [docs/scenes.md](docs/scenes.md) |
 | Looking at and measuring hands, props and ground, and the gate for them | [docs/handling.md](docs/handling.md) |
+| Recording a face and a body in Regie | [docs/mocap.md](docs/mocap.md) |
 | Structural guardrails enforced by `tools/check.py` | [tests/test_architecture.py](tests/test_architecture.py) |
 
 ## Rules for changes
