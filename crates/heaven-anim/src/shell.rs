@@ -18,6 +18,8 @@ const ARM: f32 = 0.036;
 const WRIST: f32 = 0.028;
 pub(crate) const PALM: f32 = 0.016;
 pub(crate) const TIP: f32 = 0.008;
+/// Radians that a hand turns at most to stay on her with its fingers when its wrist goes aside.
+const KEEPS: f32 = 0.7;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Ring {
@@ -103,6 +105,9 @@ pub struct Spot {
     pub head: Option<(Vec3, f32)>,
 }
 
+/// Where a lower arm is looked at, from the elbow to the wrist.
+pub(crate) const SHARES: [f32; 4] = [0.0, 0.35, 0.7, 1.0];
+
 /// How a hand and its arm are against somebody.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rests {
@@ -110,8 +115,8 @@ pub struct Rests {
     pub palm: Spot,
     /// Where the tips of its fingers are, and how sure that is.
     pub tips: Option<(Spot, f32)>,
-    /// Which way the wrist is from each thigh, as [`along`] has it, and how far off.
-    pub thighs: [Option<(Vec3, f32)>; 2],
+    /// Which way each of [`SHARES`] of the lower arm is from each thigh, as [`along`] has it, and how far off.
+    pub thighs: [[Option<(Vec3, f32)>; 2]; SHARES.len()],
 }
 
 /// The axes of a thigh: X along it and Y to her left.
@@ -129,8 +134,16 @@ struct Leans {
 }
 
 impl Rests {
-    fn leans(&self, spot: &Spot) -> Leans {
-        Leans { body: spot.leans(), thighs: self.thighs.map(|it| it.map_or(Vec3::ZERO, |(way, off)| way * belongs(off))) }
+    /// For the palm, and for the fingers, which come out the way of the hand where they go on past her.
+    fn hand(&self) -> [Leans; 2] {
+        let palm = self.palm.leans();
+        let ends = self.tips.map_or(palm, |(tips, sure)| palm.lerp(tips.leans(), sure));
+        [palm, ends].map(|it| self.leans(it, SHARES.len() - 1))
+    }
+
+    /// For one of [`SHARES`]. The hand goes with the last one.
+    fn leans(&self, body: Vec3, share: usize) -> Leans {
+        Leans { body, thighs: self.thighs[share].map(|it| it.map_or(Vec3::ZERO, |(way, off)| way * belongs(off))) }
     }
 }
 
@@ -289,6 +302,10 @@ impl Shell {
     pub fn clear(&self, human: &Human, pose: &mut Pose, posed: &mut Posed, rests: &[Rests; 2]) {
         for side in [LEFT, RIGHT] {
             self.aside(human, pose, posed, side, &rests[side]).apply(human, pose, posed, side);
+            for _ in 0..3 {
+                let turn = self.thumb(human, posed, side, &rests[side]);
+                turn_thumb(human, pose, posed, side, turn);
+            }
         }
     }
 
@@ -333,27 +350,48 @@ impl Shell {
     /// arm is on whoever performs, which says the way.
     pub(crate) fn push(&self, human: &Human, posed: &Posed, side: usize, rests: &Rests) -> Vec3 {
         let [_, elbow, wrist] = human.arm[side].joints(posed);
-        let way = rests.leans(&rests.palm);
-        // Fingers that go on past her body come out the way of the hand.
-        let ends = rests.tips.map_or(way, |(tips, sure)| {
-            let ends = rests.leans(&tips);
-            Leans { body: way.body.lerp(ends.body, sure), ..way }
-        });
-        let tips = grasp::tips(human, posed, side).map(|at| (at, TIP, 1.0, ends));
+        let [way, ends] = rests.hand();
+        // A thumb gets out of her on its own, see `thumb`, so that it does not lift a hand that lies on her.
+        let tips = grasp::tips(human, posed, side).into_iter().skip(1).map(|at| (at, TIP, 1.0, ends));
         let knuckles = human.fingers[side].iter().filter_map(|it| it.iter().rev().nth(2)).map(|bone| (posed.bone(*bone).at, PALM, 1.0));
         // The nearer to the elbow, the further the wrist has to go to bring a point out. An arm that is too short to go around her comes out where
         // the elbow is, and its hand less far around.
-        let arm = [(0.7, ARM), (1.0, WRIST)].map(|(share, thick)| (elbow.lerp(wrist, share), thick, share));
-        let bend = [(0.0, ELBOW, 0.5), (0.35, ARM, 0.65)].map(|(at, thick, share)| (elbow.lerp(wrist, at), thick, share, Leans { body: Vec3::ZERO, ..way }));
+        let arm = [(ELBOW, 0.5), (ARM, 0.65), (ARM, 0.7), (WRIST, 1.0)].into_iter().enumerate().map(|(index, (thick, share))| {
+            let body = if index < 2 { Vec3::ZERO } else { way.body };
+            (elbow.lerp(wrist, SHARES[index]), thick, share, rests.leans(body, index))
+        });
         let deepest = arm
-            .into_iter()
-            .chain(knuckles)
-            .map(|(at, thick, share)| (at, thick, share, way))
+            .chain(knuckles.map(|(at, thick, share)| (at, thick, share, way)))
             .chain(tips)
-            .chain(bend)
             .filter_map(|(at, thick, share, way)| self.deep(human, posed, at, thick, way).map(|(deep, out)| (deep, out / share)))
             .max_by(|a, b| a.0.total_cmp(&b.0));
         deepest.filter(|it| it.0 > 1e-3).map_or(Vec3::ZERO, |(deep, out)| human.turned(posed, human.chest()).conjugate() * out * deep)
+    }
+
+    /// How far a thumb has to turn at its root to come out of her, as an axis with an angle on the axes of the hand.
+    pub(crate) fn thumb(&self, human: &Human, posed: &Posed, side: usize, rests: &Rests) -> Vec3 {
+        let Some([root, _, last]) = human.fingers[side][0].last_chunk().copied() else { return Vec3::ZERO };
+        let (from, [_, ends]) = (posed.bone(root).at, rests.hand());
+        let points = [posed.bone(last).at, grasp::tips(human, posed, side)[0]];
+        let deepest =
+            points.into_iter().filter_map(|at| self.deep(human, posed, at, TIP, ends).map(|it| (at - from, it))).max_by(|a, b| a.1.0.total_cmp(&b.1.0));
+        deepest.filter(|it| it.1.0 > 1e-3).map_or(Vec3::ZERO, |(arm, (deep, out))| {
+            let across = arm.cross(out);
+            let turn = across.normalize_or_zero() * (deep / across.length().max(0.02)).min(0.5);
+            human.turned(posed, human.arm[side].end).conjugate() * turn
+        })
+    }
+
+    /// How a hand turns whose wrist had to go aside, so that the fingers that touched her still do. `tips` is where those were, on the axes of
+    /// her chest, and so is what comes out.
+    pub(crate) fn keeps(&self, human: &Human, posed: &Posed, side: usize, rests: &Rests, tips: Vec3) -> Vec3 {
+        let Some((spot, sure)) = rests.tips else { return Vec3::ZERO };
+        let back = human.turned(posed, human.chest()).conjugate();
+        let wrist = posed.bone(human.arm[side].end).at;
+        let (now, wanted) = (back * (ends(human, posed, side) - wrist), tips - back * (wrist - posed.bone(human.chest()).at));
+        let Some((now, wanted)) = now.try_normalize().zip(wanted.try_normalize()) else { return Vec3::ZERO };
+        let turn = Quat::from_rotation_arc(now, wanted).to_scaled_axis();
+        turn.clamp_length_max(KEEPS) * sure * (-spot.off() / 0.04).exp()
     }
 
     /// How an arm of this one moment goes out of her.
@@ -362,15 +400,19 @@ impl Shell {
         if self.is_empty() {
             return out;
         }
+        let tips = on_chest(human, posed, side);
         for _ in 0..4 {
             let (mut pose, mut posed) = (pose.clone(), posed.clone());
-            Aside { elbow: 0.0, ..out }.apply(human, &mut pose, &mut posed, side);
+            Aside { wrist: out.wrist, ..Aside::default() }.apply(human, &mut pose, &mut posed, side);
+            let hand = self.keeps(human, &posed, side, rests, tips);
+            Aside { hand, ..Aside::default() }.apply(human, &mut pose, &mut posed, side);
             // All of the good ways together and not the best one, so that it never leaps from one to another.
             let costs = self.costs(human, &posed, side);
             let least = costs.iter().copied().fold(f32::INFINITY, f32::min);
             let weights = costs.map(|it| (least - it).exp());
             out.elbow = weights.iter().enumerate().map(|(index, it)| turns(index) * it).sum::<f32>() / weights.iter().sum::<f32>();
-            Aside { wrist: Vec3::ZERO, ..out }.apply(human, &mut pose, &mut posed, side);
+            out.hand = hand;
+            Aside { elbow: out.elbow, ..Aside::default() }.apply(human, &mut pose, &mut posed, side);
             let push = self.push(human, &posed, side, rests);
             if push == Vec3::ZERO {
                 break;
@@ -378,6 +420,25 @@ impl Shell {
             out.wrist += push;
         }
         out
+    }
+}
+
+/// The middle of the tips of the three longest fingers.
+pub(crate) fn ends(human: &Human, posed: &Posed, side: usize) -> Vec3 {
+    grasp::tips(human, posed, side)[1..4].iter().sum::<Vec3>() / 3.0
+}
+
+/// The same on the axes of her chest.
+pub(crate) fn on_chest(human: &Human, posed: &Posed, side: usize) -> Vec3 {
+    human.turned(posed, human.chest()).conjugate() * (ends(human, posed, side) - posed.bone(human.chest()).at)
+}
+
+/// Turns a thumb at its root as [`Shell::thumb`] says.
+pub(crate) fn turn_thumb(human: &Human, pose: &mut Pose, posed: &mut Posed, side: usize, turn: Vec3) {
+    if let Some([root, ..]) = human.fingers[side][0].last_chunk::<3>().copied().filter(|_| turn.length() > 1e-4) {
+        let turn = Quat::from_scaled_axis(human.turned(posed, human.arm[side].end) * turn);
+        human.stand(pose, posed, root, turn * posed.bone(root).turn);
+        pose.place(&human.skeleton, posed);
     }
 }
 

@@ -7,7 +7,7 @@ use glam::{Quat, Vec3};
 
 use crate::{
     Human, LEFT, Pose, Posed, RIGHT, Shell, Take, Touch, Watched, repair,
-    shell::{Aside, Rests, TURNS, turns},
+    shell::{Aside, Rests, TURNS, on_chest, turn_thumb, turns},
 };
 
 /// Seconds over which an arm goes aside for a body, and back again.
@@ -82,7 +82,24 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
     }
     let mut posed = Posed::default();
     let mut goes = [LEFT, RIGHT].map(|_| vec![Aside::default(); poses.len()]);
+    let tips: Vec<[Vec3; 2]> = poses
+        .iter_mut()
+        .map(|pose| {
+            pose.place(&human.skeleton, &mut posed);
+            [LEFT, RIGHT].map(|side| on_chest(human, &posed, side))
+        })
+        .collect();
     for _ in 0..ROUNDS {
+        for side in [LEFT, RIGHT] {
+            let hands = goes[side].iter().zip(poses.iter()).zip(about.iter().zip(&tips)).map(|((goes, pose), ((rests, _), tips))| {
+                let mut pose = pose.clone();
+                pose.place(&human.skeleton, &mut posed);
+                Aside { wrist: goes.wrist, ..Aside::default() }.apply(human, &mut pose, &mut posed, side);
+                shell.keeps(human, &posed, side, &rests[side], tips[side])
+            });
+            let hands = ease(&hands.collect::<Vec<Vec3>>(), EASES * fps, |it| it, |it| it);
+            goes[side].iter_mut().zip(hands).for_each(|(goes, hand)| goes.hand = hand);
+        }
         for side in [LEFT, RIGHT] {
             let costs: Vec<_> = goes[side]
                 .iter()
@@ -123,6 +140,17 @@ fn aside(poses: &mut [Pose], human: &Human, shell: &Shell, fps: f32, about: &[([
         for (goes, pose) in goes[side].iter().zip(poses.iter_mut()) {
             pose.place(&human.skeleton, &mut posed);
             goes.apply(human, pose, &mut posed, side);
+        }
+        for _ in 0..3 {
+            let thumbs = poses.iter_mut().zip(about).map(|(pose, (rests, _))| {
+                pose.place(&human.skeleton, &mut posed);
+                shell.thumb(human, &posed, side, &rests[side])
+            });
+            let thumbs = ease(&thumbs.collect::<Vec<Vec3>>(), EASES * fps * 0.5, |it| it, |it| it);
+            for (pose, turn) in poses.iter_mut().zip(thumbs) {
+                pose.place(&human.skeleton, &mut posed);
+                turn_thumb(human, pose, &mut posed, side, turn);
+            }
         }
     }
 }
@@ -268,6 +296,36 @@ mod tests {
             let off = wrist - hip.lerp(knee, share.clamp(0.0, 1.0));
             assert!(off.x * outside > 0.0 && off.length() > 0.1, "{outside} aside: {off}");
         }
+    }
+
+    #[test]
+    fn a_thumb_does_not_lift_a_hand_that_lies_on_a_head() {
+        let human = mannequin::human();
+        let shell = crate::shell::tests::dressed(&human);
+        let mut pose = human.skeleton.rest();
+        let mut posed = human.place(&pose);
+        let (limb, top) = (human.arm[LEFT], human.still.bone(human.head()).at + Vec3::Z * 0.2);
+        // Flat above her head, with the thumb down into it.
+        let flat = Quat::from_rotation_arc((posed.bone(limb.end).at - posed.bone(limb.middle).at).normalize(), Vec3::NEG_X) * posed.bone(limb.end).turn;
+        limb.reach(&human.skeleton, &mut pose, &mut posed, top + Vec3::new(0.09, 0.0, 0.03), flat);
+        let root = human.fingers[LEFT][0][0];
+        let arm = crate::grasp::tips(&human, &posed, LEFT)[0] - posed.bone(root).at;
+        let down = Quat::from_rotation_arc(arm.normalize(), Vec3::new(-0.5, 0.0, -0.9).normalize());
+        let before = pose.clone();
+        human.stand(&mut pose, &posed, root, down * posed.bone(root).turn);
+        let thumb = |pose: &Pose| {
+            let posed = human.place(pose);
+            let at = crate::grasp::tips(&human, &posed, LEFT)[0];
+            (at, posed.bone(limb.end).at.z)
+        };
+        let poses = [&before, &pose].map(|pose| {
+            let mut poses = vec![pose.clone(); 20];
+            let rests = crate::watched::perfect(&human, pose).rests();
+            aside(&mut poses, &human, &shell, 30.0, &vec![(rests, 0.0); 20]);
+            thumb(&poses[10])
+        });
+        assert!(poses[1].1 < poses[0].1 + 0.01, "it lifts the hand from {} to {}", poses[0].1, poses[1].1);
+        assert!(poses[1].0.z > thumb(&pose).0.z + 0.01, "and comes out itself: {} from {}", poses[1].0, thumb(&pose).0);
     }
 
     #[test]

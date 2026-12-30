@@ -8,9 +8,9 @@ mod fingers;
 pub use fingers::{Fingers, HAND_POINTS};
 
 use crate::{
-    AHEAD, Human, LEFT, Limb, Pose, Posed, RIGHT, Shell, grasp, heading,
+    AHEAD, Human, LEFT, Limb, Pose, Posed, RIGHT, Shell, heading,
     repair::shoes,
-    shell::{PALM, Rests, Spot, TIP, along},
+    shell::{PALM, Rests, SHARES, Spot, TIP, along, ends},
 };
 
 /// What MediaPipe Pose and those like it find.
@@ -252,14 +252,17 @@ impl Watched {
             if !self.sees_side(&[WRIST, INDEX, PINKY], side) || !self.sees(SHOULDER) || !self.sees(HIP) {
                 return Rests::default();
             }
-            let wrist = self.points[WRIST + side];
-            let thighs = [LEFT, RIGHT].map(|leg| {
-                let [from, to] = [HIP, KNEE].map(|it| self.points[it + leg]);
-                let turn = along(from, to, self.across(HIP)).filter(|_| self.sees(KNEE))?;
-                let local = turn.conjugate() * (wrist - from);
-                let past = local.x - local.x.clamp(0.0, from.distance(to));
-                let way = local.with_x(0.0);
-                Some((way.try_normalize()?, (way.length().hypot(past) - THIGH - SKIN).max(0.0)))
+            let [elbow, wrist] = [ELBOW, WRIST].map(|it| self.points[it + side]);
+            // Every part of an arm has a way of its own, because it can go past the side of a knee with the hand below it.
+            let thighs = SHARES.map(|share| {
+                [LEFT, RIGHT].map(|leg| {
+                    let [from, to] = [HIP, KNEE].map(|it| self.points[it + leg]);
+                    let turn = along(from, to, self.across(HIP)).filter(|_| self.sees(KNEE))?;
+                    let local = turn.conjugate() * (elbow.lerp(wrist, share) - from);
+                    let past = local.x - local.x.clamp(0.0, from.distance(to));
+                    let way = local.with_x(0.0);
+                    Some((way.try_normalize()?, (way.length().hypot(past) - THIGH - SKIN).max(0.0)))
+                })
             });
             Rests { palm: self.spot(self.palm(side), SKIN), tips: self.tips(side).map(|(at, sure)| (self.spot(at, SKIN / 2.0), sure)), thighs }
         })
@@ -310,18 +313,17 @@ impl Watched {
             let hand = *posed.bone(human.arm[side].end);
             human.arm[side].reach(&human.skeleton, pose, posed, hand.at + by, hand.turn);
         };
-        let tips = |posed: &Posed, side: usize| grasp::tips(human, posed, side)[1..4].iter().sum::<Vec3>() / 3.0;
         for (side, rests) in self.rests().into_iter().enumerate() {
             let hand = shell.find(human, posed, &rests.palm, PALM);
-            let ends = rests.tips.and_then(|(spot, sure)| Some((shell.find(human, posed, &spot, TIP)?, spot, sure)));
+            let reach = rests.tips.and_then(|(spot, sure)| Some((shell.find(human, posed, &spot, TIP)?, spot, sure)));
             let Some((at, much)) = hand else { continue };
             let from = palm(posed, side);
-            let Some(((to, lies), spot, sure)) = ends else {
+            let Some(((to, lies), spot, sure)) = reach else {
                 move_to(pose, posed, side, (at - from) * much);
                 continue;
             };
             // Fingers that lay on whoever performs lie on her, whose head or belly is rounder or flatter there.
-            let (was, now) = (tips(posed, side) - from, to - at);
+            let (was, now) = (ends(human, posed, side) - from, to - at);
             let open = ((was.length() - 0.04) / 0.04).clamp(0.0, 1.0);
             if let Some((was, now)) = was.try_normalize().zip(now.try_normalize()) {
                 let turn = within(Quat::IDENTITY, Quat::from_rotation_arc(was, now), LIES);
@@ -332,7 +334,7 @@ impl Watched {
             // What touches counts: the palm of a hand that lies flat, and the fingers of one that only reaches her with those.
             let near = |spot: &Spot| (-spot.off() / 0.03).exp();
             let (one, other) = (near(&rests.palm) * (1.0 - sure / 2.0) + 1e-3, near(&spot) * sure / 2.0);
-            let by = ((at - palm(posed, side)) * much * one + (to - tips(posed, side)) * lies * other) / (one + other);
+            let by = ((at - palm(posed, side)) * much * one + (to - ends(human, posed, side)) * lies * other) / (one + other);
             move_to(pose, posed, side, by);
         }
         let near = self.together();

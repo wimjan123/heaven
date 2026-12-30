@@ -27,6 +27,7 @@ def main():
     asks.add_argument("take", type=Path)
     asks.add_argument("--also", action="append", default=[], help="another film of the same moment")
     asks.add_argument("--at", action="append", type=float, default=[], help="the second of the first film at which each of those begins")
+    asks.add_argument("--out", type=Path, help="another folder than the one in Results, to try something without touching what is there")
     told = asks.parse_args()
     os.umask(0o077)
     folder = told.take.expanduser().resolve()
@@ -35,7 +36,7 @@ def main():
         sys.exit("this recording has no film of a body")
     if folder.parents[1].name != "Regie":
         sys.exit("a recording is in <recordings>/Regie/<scene>/<date>, and what is made of it goes in <recordings>/Results")
-    out = folder.parents[2] / "Results" / folder.name
+    out = told.out.expanduser().resolve() if told.out else folder.parents[2] / "Results" / folder.name
     first = folder / about["camera"]["file"]
     zero = -about["camera"]["begins"]
     if told.at and len(told.at) != len(told.also):
@@ -61,7 +62,7 @@ def main():
     laid = [f"--offset={offset}" for offset in offsets]
     solved = out / "solved.json"
     subprocess.run([*python, str(HERE / "solve.py"), *seen, *laid, f"--zero={zero}", "--range", "0", str(about["seconds"]), "--out", str(solved)], check=True)
-    print(f"{solved} is there. Regie plays it with Bekijk")
+    print(f"{solved} is there" + ("" if told.out else ". Regie plays it with Bekijk"))
 
 
 if __name__ == "__main__":

@@ -1278,19 +1278,20 @@ impl Stage {
         let lift = body.map_or(0.0, Body::sole);
         let worn: Vec<_> =
             body.iter().flat_map(|it| &it.person.worn).filter(|it| it.visible && it.hangs.is_none()).map(|it| (it.asset.clone(), it.head)).collect();
-        if (live.body.is_some() || live.acted.is_some()) && self.shell.as_ref().is_none_or(|it| it.0 != index || it.1 != worn) {
-            let shell = self.people.shell(human, &worn);
-            self.shell = Some((index, worn.clone(), shell));
+        let hard = body.iter().flat_map(|it| &it.person.worn).filter(|it| it.visible);
+        let hard: Vec<_> = hard.filter_map(|it| it.hangs.as_ref().map(|(bone, lies)| (it.asset.clone(), bone.clone(), *lies))).collect();
+        let on: Vec<_> = worn.iter().cloned().chain(hard.iter().map(|it| (it.0.clone(), false))).collect();
+        if (live.body.is_some() || live.acted.is_some()) && self.shell.as_ref().is_none_or(|it| it.0 != index || it.1 != on) {
+            let shell = self.people.shell(human, &worn, &hard);
+            self.shell = Some((index, on.clone(), shell));
         }
         let none = Shell::default();
         let shell = self.shell.as_ref().filter(|it| it.0 == index).map_or(&none, |it| &it.2);
         if let Some(acted) = &live.acted {
-            if self.take.as_ref().is_none_or(|it| it.0 != index || !Arc::ptr_eq(&it.1, &acted.seen) || it.2 != worn) {
+            if self.take.as_ref().is_none_or(|it| it.0 != index || !Arc::ptr_eq(&it.1, &acted.seen) || it.2 != on) {
                 let rows: Vec<_> = acted.seen.rows.iter().map(|it| (it.1, it.2)).collect();
-                let hard = body.iter().flat_map(|it| &it.person.worn).filter(|it| it.visible);
-                let hard: Vec<_> = hard.filter_map(|it| it.hangs.as_ref().map(|(bone, lies)| (it.asset.clone(), bone.clone(), *lies))).collect();
                 let boots = self.people.boots(human, &hard);
-                self.take = Some((index, acted.seen.clone(), worn, heaven_anim::act(human, &rows, acted.seen.fps, lift, shell, &boots)));
+                self.take = Some((index, acted.seen.clone(), on, heaven_anim::act(human, &rows, acted.seen.fps, lift, shell, &boots)));
             }
             let Some((.., take)) = &self.take else { return };
             take.fill((acted.second - acted.seen.rows[0].0).max(0.0) as f32, &mut pose);
