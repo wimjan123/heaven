@@ -1,7 +1,7 @@
 //! Somebody in front of a camera, put on somebody else while it happens. A camera only finds points, so what counts is which way each bone
 //! goes: proportions stay those of the body that it is put on. What the camera does not see stays as it was staged.
 
-use glam::{Mat3, Quat, Vec3};
+use glam::{Mat3, Quat, Vec2, Vec3};
 
 mod fingers;
 
@@ -196,6 +196,7 @@ impl Watched {
                 // The hand itself says better how it is turned, for as long as the camera sees it.
                 let whole = fingers.and_then(|it| Some((within(lower, it.hand(human, side)?, WHOLE), it.sure.clamp(0.0, 1.0))));
                 set(human, pose, &mut posed, human.arm[side].end, whole.map_or(hand, |(whole, sure)| hand.slerp(whole, sure)));
+                self.touch(human, pose, &mut posed, side, stands);
                 if let Some(fingers) = fingers {
                     fingers.lay(human, pose, &mut posed, side);
                 }
@@ -211,6 +212,39 @@ impl Watched {
         let off = self.off.unwrap_or(0.0) * human.leg_length();
         let went = Quat::from_rotation_z(heading(stands * AHEAD)) * self.at.unwrap_or_default() * human.leg_length();
         human.shift(pose, Vec3::new(went.x, went.y, if legs { ground + off - lowest(human, &posed) } else { 0.0 }));
+    }
+
+    /// Near the trunk and the face it counts where a hand is and not which way the arm goes: folded hands stay folded on somebody with longer
+    /// arms, and a hand on a hip lies on hers.
+    fn touch(&self, human: &Human, pose: &mut Pose, posed: &mut Posed, side: usize, stands: Quat) {
+        let at = |point: usize| stands * self.points[point];
+        let middle = |point: usize| (at(point) + at(point + 1)) / 2.0;
+        if !self.sees(HIP) {
+            return;
+        }
+        let axes = |left: Vec3, right: Vec3, low: Vec3| frame(left - right, (left + right) / 2.0 - low);
+        let theirs = axes(at(SHOULDER), at(SHOULDER + 1), middle(HIP));
+        let [left, right] = human.arm.map(|it| posed.bone(it.root).at);
+        let hers = axes(left, right, human.hips(posed));
+        let Some((theirs, hers)) = theirs.zip(hers) else { return };
+        // X goes across, Y up and Z out of her back or her chest.
+        let local = theirs.conjugate() * (at(WRIST + side) - middle(SHOULDER));
+        let (wide, own_wide) = (at(SHOULDER).distance(at(SHOULDER + 1)), left.distance(right));
+        let (high, own_high) = (middle(SHOULDER).distance(middle(HIP)), ((left + right) / 2.0).distance(human.hips(posed)));
+        if wide.min(high) < 0.05 {
+            return;
+        }
+        let far = Vec2::new(local.x, local.z).length() / wide;
+        let much = 1.0 - ((far - 0.75) / 0.6).clamp(0.0, 1.0);
+        let much = much * much * (3.0 - 2.0 * much);
+        if much == 0.0 {
+            return;
+        }
+        let scale = Vec3::new(own_wide / wide, own_high / high, own_high / high);
+        let goal = (left + right) / 2.0 + hers * (local * scale);
+        let limb = human.arm[side];
+        let hand = *posed.bone(limb.end);
+        limb.reach(&human.skeleton, pose, posed, hand.at.lerp(goal, much), hand.turn);
     }
 
     /// Puts her on the ground in her shoes, whose soles are `lift` under her own. `ground` is how high it is below a point. A foot that
@@ -393,6 +427,36 @@ mod tests {
             assert!(went.distance(Quat::from_rotation_z(yaw) * AHEAD * 0.5 * human.leg_length()) < 0.01, "at {yaw}: {went}");
         }
         assert!((watch(&human, &human.skeleton.rest()).leg() - human.leg_length()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn folded_hands_stay_folded_on_somebody_with_longer_arms() {
+        let human = mannequin::human();
+        // Hands before the belly, a little apart.
+        let mut folded = human.skeleton.rest();
+        let mut posed = human.place(&folded);
+        let belly = human.still.bone(human.spine[1]).at + AHEAD * 0.25;
+        for (side, x) in [(LEFT, 0.06), (RIGHT, -0.06)] {
+            let turn = posed.bone(human.arm[side].end).turn;
+            human.arm[side].reach(&human.skeleton, &mut folded, &mut posed, belly + Vec3::X * x, turn);
+        }
+        let mut watched = watch(&human, &folded);
+        // The same by somebody with lower arms that are a quarter shorter, who holds his elbows nearer for it.
+        for side in [LEFT, RIGHT] {
+            let [elbow, wrist] = [ELBOW, WRIST].map(|it| watched.points[it + side]);
+            let shorter = (elbow - wrist) * 0.25;
+            watched.points[ELBOW + side] -= shorter;
+        }
+        for yaw in [0.0, 2.1] {
+            let mut pose = human.skeleton.rest();
+            let root = pose.bone(human.root);
+            root.turn = Quat::from_rotation_z(yaw) * root.turn;
+            watched.lay(&human, &mut pose, None);
+            let posed = human.place(&pose);
+            let [left, right] = human.arm.map(|it| posed.bone(it.end).at);
+            let apart = Quat::from_rotation_z(-yaw) * (left - right);
+            assert!(apart.distance(Vec3::X * 0.12) < 0.02, "at {yaw}: {apart}");
+        }
     }
 
     #[test]

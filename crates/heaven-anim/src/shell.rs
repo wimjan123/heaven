@@ -73,28 +73,51 @@ impl Shell {
         self.rings.is_empty()
     }
 
-    /// How deep a point with this much around it is in her, where it is the deepest.
-    fn deep(&self, human: &Human, posed: &Posed, at: Vec3, thick: f32) -> Option<Deep> {
-        let mut nearest: Option<(f32, Deep)> = None;
-        for ring in &self.rings {
+    /// The ring that a point is beside, with the turn of that one and the point against its middle.
+    fn beside(&self, human: &Human, posed: &Posed, at: Vec3) -> Option<(&Ring, Quat, Vec3)> {
+        // The rings of her head and of her hips do not know of each other, so the nearest one says it.
+        let all = self.rings.iter().map(|ring| {
             let turn = human.turned(posed, ring.bone);
             let middle = posed.bone(ring.bone).at + turn * (ring.at - human.still.bone(ring.bone).at);
-            let local = turn.conjugate() * (at - middle);
-            // The rings of her head and of her hips do not know of each other, so the nearest one says it.
-            if local.z.abs() > STEP || nearest.is_some_and(|it| it.0 <= local.z.abs()) {
-                continue;
-            }
+            (ring, turn, turn.conjugate() * (at - middle))
+        });
+        all.filter(|it| it.2.z.abs() <= STEP).min_by(|a, b| a.2.z.abs().total_cmp(&b.2.z.abs()))
+    }
+
+    /// How deep a point with this much around it is in her, where it is the deepest. `leans` is where the hand of that arm is: before her or
+    /// behind her, on her own axes, and nothing for a hand at her side.
+    fn deep(&self, human: &Human, posed: &Posed, at: Vec3, thick: f32, leans: Vec2) -> Option<Deep> {
+        let ring = self.beside(human, posed, at).map(|(ring, turn, local)| {
             let flat = local.truncate();
-            let out = flat.normalize_or(Vec2::NEG_Y);
-            nearest = Some((local.z.abs(), (ring.far(out) + thick - flat.length(), turn * out.extend(0.0))));
-        }
+            let way = (flat.normalize_or(Vec2::NEG_Y) * 0.35 + leans).normalize_or(Vec2::NEG_Y);
+            // Along that way until it is out.
+            let mut goes = 0.0;
+            for _ in 0..12 {
+                let there = flat + way * goes;
+                let missing = ring.far(there.normalize_or(way)) + thick - there.length();
+                if missing <= 0.0 {
+                    break;
+                }
+                goes += missing.max(0.002);
+            }
+            (goes, turn * way.extend(0.0))
+        });
         let thighs = [LEFT, RIGHT].into_iter().filter(|side| self.thighs[*side] > 0.0).map(|side| {
             let [from, to, _] = human.leg[side].joints(posed);
             let share = ((at - from).dot(to - from) / from.distance_squared(to)).clamp(0.2, 1.0);
             let off = at - from.lerp(to, share);
             (self.thighs[side] + thick - off.length(), off.normalize_or(Vec3::NEG_Y))
         });
-        nearest.map(|it| it.1).into_iter().chain(thighs).filter(|it| it.0 > 0.0).max_by(|a, b| a.0.total_cmp(&b.0))
+        ring.into_iter().chain(thighs).filter(|it| it.0 > 0.0).max_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// An arm that lies across her goes out to the front with its hand, or to the back, and not around her side.
+    fn leans(&self, human: &Human, posed: &Posed, side: usize) -> Vec2 {
+        let hand = human.fingers[side][2].first().map_or(posed.bone(human.arm[side].end).at, |it| posed.bone(*it).at);
+        let Some((ring, _, local)) = self.beside(human, posed, hand) else { return Vec2::ZERO };
+        let wide = ring.far(Vec2::new(local.x, 0.0).normalize_or(Vec2::X)).max(0.01);
+        let across = 1.0 - ((local.x.abs() / wide - 0.75) / 0.4).clamp(0.0, 1.0);
+        Vec2::Y * if local.y > 0.03 { across } else { -across }
     }
 
     /// Brings both arms out of her. A hand that lay on somebody's belly lies on hers.
@@ -104,9 +127,10 @@ impl Shell {
         }
         for side in [LEFT, RIGHT] {
             let limb = human.arm[side];
+            let leans = self.leans(human, posed, side);
             for _ in 0..6 {
                 let [shoulder, elbow, wrist] = limb.joints(posed);
-                if let Some((deep, out)) = self.deep(human, posed, elbow, ELBOW).filter(|it| it.0 > 1e-3) {
+                if let Some((deep, out)) = self.deep(human, posed, elbow, ELBOW, Vec2::ZERO).filter(|it| it.0 > 1e-3) {
                     let turn = Quat::from_rotation_arc((elbow - shoulder).normalize_or(Vec3::NEG_Z), (elbow + out * deep - shoulder).normalize_or(Vec3::NEG_Z));
                     let hand = posed.bone(limb.end).turn;
                     human.stand(pose, posed, limb.root, turn * posed.bone(limb.root).turn);
@@ -123,7 +147,7 @@ impl Shell {
                     .into_iter()
                     .chain(knuckles)
                     .chain(tips)
-                    .filter_map(|(at, thick, share)| self.deep(human, posed, at, thick).map(|(deep, out)| (deep, out / share)))
+                    .filter_map(|(at, thick, share)| self.deep(human, posed, at, thick, leans).map(|(deep, out)| (deep, out / share)))
                     .max_by(|a, b| a.0.total_cmp(&b.0));
                 let Some((deep, out)) = deepest.filter(|it| it.0 > 1e-3) else { break };
                 let turn = posed.bone(limb.end).turn;
@@ -205,7 +229,7 @@ mod tests {
     fn deepest(shell: &Shell, human: &Human, posed: &Posed, side: usize) -> f32 {
         let [_, elbow, wrist] = human.arm[side].joints(posed);
         let points = (0..=4).map(|it| elbow.lerp(wrist, it as f32 / 4.0)).chain(human.fingers[side].iter().flatten().map(|it| posed.bone(*it).at));
-        points.filter_map(|at| shell.deep(human, posed, at, 0.0)).map(|it| it.0).fold(0.0, f32::max)
+        points.filter_map(|at| shell.deep(human, posed, at, 0.0, Vec2::ZERO)).map(|it| it.0).fold(0.0, f32::max)
     }
 
     #[test]
@@ -235,6 +259,10 @@ mod tests {
                     let after = deepest(&shell, &human, &posed, LEFT);
                     assert!(after < 0.006, "goal {index}: still {after} m in her");
                     assert!(posed.bone(limb.end).at.distance(before) < was * 3.0 + 0.09, "goal {index}: no further than it has to");
+                    if index == 0 {
+                        let out = turn.conjugate() * (posed.bone(limb.end).at - before);
+                        assert!(out.dot(AHEAD) > out.x.abs(), "a hand on a belly comes out before it: {out}");
+                    }
                     assert!(posed.bone(human.arm[RIGHT].end).at.distance(right) < 0.05, "the other arm hangs beside her");
                 }
             }
