@@ -181,12 +181,13 @@ fn follow(human: &Human, pose: &mut Pose, posed: &mut Posed, limb: &Limb, at: [V
     let ways = [(at[1] - at[0]).normalize_or(carries * rest[0]), (at[2] - at[1]).normalize_or(carries * rest[1])];
     // A straight arm does not say how it is turned about itself, so then it hangs as it would from its shoulder.
     let hangs = Quat::from_rotation_arc((carries * rest[0]).normalize(), ways[0]) * carries * hinge;
-    let bends = ways[0].cross(ways[1]);
-    let own = bends.normalize_or(hangs);
-    let share = ((bends.length() - 0.15) / 0.3).clamp(0.0, 1.0);
+    let own = ways[0].cross(ways[1]).normalize_or(hangs);
+    let share = ((ways[0].angle_between(ways[1]) - 0.15) / 0.3).clamp(0.0, 1.0);
     // A knee that bends backwards is a mistake of the camera.
     let share = if limb.hinge && own.dot(hangs) < 0.0 { 0.0 } else { share * share * (3.0 - 2.0 * share) };
-    let axis = hangs.normalize_or(own).lerp(own, share).normalize_or(own);
+    // Around the bone and not straight across, because an arm that bends the other way would turn over at once.
+    let hangs = hangs.normalize_or(own);
+    let axis = Quat::from_axis_angle(ways[0], hangs.cross(own).dot(ways[0]).atan2(hangs.dot(own)) * share) * hangs;
     let mut out = carries;
     for (bone, (way, rest)) in [limb.root, limb.middle].into_iter().zip(ways.into_iter().zip(rest)) {
         out = from_rest([way, axis], [rest, hinge]).unwrap_or(out);
@@ -266,6 +267,33 @@ mod tests {
                     let low = lowest(&human, &human.place(&pose));
                     assert!((low - 0.6).abs() < 0.01, "pose {index}: a foot at {low} and the ground at 0.6");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn an_arm_that_bends_never_turns_over_at_once() {
+        let human = mannequin::human();
+        let root = human.arm[LEFT].root;
+        // Forwards, aside and nearly straight backwards, from stretched until the hand is at the shoulder.
+        for aside in [0.0, 1.2, 3.0] {
+            let mut last: Option<Quat> = None;
+            for degrees in 0..=170 {
+                let mut watched = watch(&human, &human.skeleton.rest());
+                let [shoulder, elbow, wrist] = [SHOULDER, ELBOW, WRIST].map(|it| watched.points[it + LEFT]);
+                let upper = (elbow - shoulder).normalize();
+                let folds = Quat::from_axis_angle(upper, aside) * upper.cross(AHEAD).normalize();
+                let lower = Quat::from_axis_angle(folds, (degrees as f32).to_radians()) * upper;
+                watched.points[WRIST + LEFT] = elbow + lower * elbow.distance(wrist);
+                let mut pose = human.skeleton.rest();
+                watched.lay(&human, &mut pose, None);
+                let posed = human.place(&pose);
+                let went = posed.bone(human.arm[LEFT].end).at - posed.bone(human.arm[LEFT].middle).at;
+                assert!(went.angle_between(lower) < 0.03, "{degrees} degrees to {aside}: the lower arm goes elsewhere");
+                let turn = human.turned(&posed, root);
+                let step = last.replace(turn).map_or(0.0, |it| it.angle_between(turn).to_degrees());
+                assert!(step < 20.0, "{degrees} degrees to {aside}: turned {step} degrees at once");
+                assert!(degrees < 90 || step < 2.0, "{degrees} degrees to {aside}: an arm that folds further stays as it is turned, not {step}");
             }
         }
     }

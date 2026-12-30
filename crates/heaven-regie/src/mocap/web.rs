@@ -129,7 +129,7 @@ struct State {
     finder: bool,
     last: Option<f64>,
     size: [u32; 2],
-    pose: Option<Seen>,
+    pose: Option<(f64, Seen)>,
     /// The same body, calm enough to put on somebody.
     body: Option<(f64, Watched)>,
     steady: Steady,
@@ -243,10 +243,10 @@ impl Web {
     /// Where the body is now.
     pub fn pose(&self) -> Option<Seen> {
         let now = self.state.shared.now();
-        self.state.with(|it| it.pose.clone().filter(|it| now - it.at < SLOW))
+        self.state.with(|it| it.pose.as_ref().filter(|it| now - it.0 < SLOW).map(|it| it.1.clone()))
     }
 
-    /// The body as it is now, and when that was.
+    /// The body as it is now, and when it came in.
     pub fn body(&self) -> Option<(f64, Watched)> {
         let now = self.state.shared.now();
         self.state.with(|it| it.body.filter(|it| now - it.0 < SLOW))
@@ -574,11 +574,13 @@ fn answer(desk: &Desk, asked: &Request) -> Result<Answer> {
         (true, ["pose"]) => {
             let seen: Vec<Seen> = serde_json::from_slice(&asked.body)?;
             ensure!(seen.iter().all(|it| it.at.is_finite() && it.image.len() <= 64 && it.world.len() <= 64), "geen lichaam");
+            // What the page says about the time is wrong for a moment after either computer slept, so what is live goes by when it came in.
+            let now = desk.shared.now();
             desk.with(|it| {
                 for one in &seen {
-                    it.body = one.watched().map(|body| (one.at, it.steady.step(one.at, body)));
+                    it.body = one.watched().map(|body| (now, it.steady.step(one.at, body)));
                 }
-                it.pose = seen.last().cloned();
+                it.pose = seen.last().map(|it| (now, it.clone()));
                 if let Some(kept) = &mut it.kept {
                     kept.extend(seen);
                 }

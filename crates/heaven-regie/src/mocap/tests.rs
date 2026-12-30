@@ -210,6 +210,10 @@ fn a_recording_of_everything_at_once() {
     let about = json!({ "file": "", "begins": begins, "size": [1920, 1080], "device": "test" }).to_string();
     assert_eq!(ask(&url, &format!("take/{run}/end"), Some(about.as_bytes())).0, 200);
     until(&mut mocap, "the files of the phone", |it, _| !it.is_saving() && it.fetching.is_empty());
+    // A laptop that went on while this computer slept is ahead for a moment. What it says then is not newer than all that follows.
+    let ahead = json!([{ "at": now + 900.0, "image": vec![[0.5, 0.5, 1.0]; 33], "world": vec![[0.0, 0.0, 0.0]; 33] }]).to_string();
+    assert_eq!(ask(&url, "pose?me=a", Some(ahead.as_bytes())).0, 200);
+    assert!(mocap.body().is_some() && mocap.newest() < now + 60.0);
 
     let takes = store::takes(&home, "Hall");
     let [take] = &takes[..] else { panic!("{} recordings", takes.len()) };

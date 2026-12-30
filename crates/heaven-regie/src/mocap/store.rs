@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use glam::Quat;
 use heaven_clip::Inputs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -90,7 +91,7 @@ pub struct CameraFile {
     pub device: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PoseFile {
     pub file: String,
     pub frames: u32,
@@ -101,7 +102,15 @@ pub struct PoseFile {
 }
 
 fn level() -> [f32; 4] {
-    glam::Quat::IDENTITY.to_array()
+    Quat::IDENTITY.to_array()
+}
+
+impl PoseFile {
+    /// `level` as a turn, also when a file says nothing sensible.
+    pub fn stood(&self) -> Quat {
+        let level = Quat::from_array(self.level);
+        if level.is_finite() && level.length_squared() > 1e-6 { level.normalize() } else { Quat::IDENTITY }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

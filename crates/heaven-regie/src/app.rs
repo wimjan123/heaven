@@ -1649,9 +1649,9 @@ impl RegieApp {
             changed = true;
         }
         if self.tab == SidebarTab::Mocap {
-            // A picture with the newest face, as soon as the one before is there.
+            // A picture with the newest face, as soon as the one before is there, and one as staged when nobody is there any more.
             let newest = self.mocap.newest();
-            if newest > self.drawn_face
+            if newest != self.drawn_face
                 && (self.live || self.live_body)
                 && self.replay.is_none()
                 && self.is_ready()
@@ -1754,7 +1754,7 @@ impl RegieApp {
         let moves = take.pose.as_ref().map(|it| Moves::read(&take.path(&it.file))).transpose();
         match track.and_then(|track| Ok((track, moves?))) {
             Ok((track, moves)) => {
-                let level = take.pose.as_ref().map_or(Quat::IDENTITY, |it| Quat::from_array(it.level).normalize());
+                let level = take.pose.as_ref().map_or(Quat::IDENTITY, |it| it.stood());
                 let frames = (take.seconds * f64::from(take.fps)).round() as u32;
                 self.seek(take.begin, false);
                 if let Some(who) = take.who.filter(|who| self.plan.as_ref().is_some_and(|it| it.people.contains(who))) {
