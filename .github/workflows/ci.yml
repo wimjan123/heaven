@@ -8,6 +8,10 @@ on:
 
 permissions: {}
 
+env:
+  MOTION: -p heaven-asset -p heaven-bake -p heaven-anim -p heaven-tumble -p heaven-clip
+  NOT_MOTION: --exclude heaven-asset --exclude heaven-bake --exclude heaven-anim --exclude heaven-tumble --exclude heaven-clip
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -60,13 +64,50 @@ jobs:
       - name: Run structural checks, formatting, and clippy
         run: python3 tools/check.py --clippy
 
-  tests:
-    name: CPU tests and handling gate
+  # Most of the time goes to these tests, and they need no renderer, no window and no Regie. So they do not wait for those to compile.
+  motion:
+    name: Motion tests
     runs-on: ubuntu-latest
     permissions:
       contents: read
     env:
       HEAVEN_NO_CARD: "1"
+      # A panic still says its file and line. Without the rest the many test programs link faster.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: cargo-nextest
+
+      - name: Build the tests
+        run: cargo nextest run $MOTION --profile ci --no-run
+
+      - name: Run the tests
+        run: cargo nextest run $MOTION --profile ci
+
+  tests:
+    name: Other CPU tests and handling gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      HEAVEN_NO_CARD: "1"
+      # A panic still says its file and line. Without the rest the many test programs link faster.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,19 +141,19 @@ jobs:
           python3 tools/setup.py --no-dlss
           python3 tools/setup.py --check --no-dlss
 
-      # One build for the whole workspace. Building a few crates with -p picks other features and compiles everything again.
+      # Everything that is not in the job above, so a new crate is in here by itself.
       - name: Build the tests
-        run: cargo nextest run --workspace --profile ci --no-run
+        run: cargo nextest run --workspace $NOT_MOTION --profile ci --no-run
 
       - name: Run the tests
-        run: cargo nextest run --workspace --profile ci
+        run: cargo nextest run --workspace $NOT_MOTION --profile ci
 
       # The driver of Mesa draws on the processor. That is enough to open a card and to hand out its memory. Whole pictures take over 20
       # seconds each there, so tools/verify draws those on a real card. The three left out measure
       # the memory of the card, which is that of the whole computer here, or count on the timing of a real one.
       - name: Run the tests of the card on software Vulkan
         run: >
-          env -u HEAVEN_NO_CARD cargo nextest run --workspace --profile ci --ignore-default-filter -E 'package(heaven-gpu) & kind(test)
+          env -u HEAVEN_NO_CARD cargo nextest run --workspace $NOT_MOTION --profile ci --ignore-default-filter -E 'package(heaven-gpu) & kind(test)
           - binary(again) - test(=an_idle_card_has_its_memory_back) - test(=nobody_reads_an_answer_before_the_card_gave_it)'
 
       # The build above made this program too, so it is not built again.
@@ -142,11 +183,11 @@ jobs:
   check:
     name: Checks and CPU tests
     if: always()
-    needs: [lint, tests]
+    needs: [lint, motion, tests]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - name: Everything it needs has passed
-        run: test "$RESULTS" = "success success"
+        run: test "$RESULTS" = "success success success"
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
