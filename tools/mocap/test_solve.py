@@ -111,6 +111,9 @@ def film(path, begin, fps, seconds, at, looks, focal, taken, seed):
         wrist[:, hand[1:]] = off[:, hand[:1]] * (1 - 0.25)
     shape = true - middle[:, None] + off * fine + wrist
     stands = middle * [1, 1, taken / focal] + wander(random, len(times), fps, 0.5, (3,)) * [0.01, 0.01, 0.08]
+    # Half a second without anybody.
+    for it in (image, shape, stands):
+        it[int(3 * fps):int(3.5 * fps)] = np.nan
     np.savez(path, at=times - begin, image=image, shape=shape, stands=stands, focal=np.full(len(times), taken), size=size)
 
 

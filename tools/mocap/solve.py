@@ -79,6 +79,12 @@ class View:
 
     def __init__(self, path, offset, times):
         file = np.load(path)
+        # Pictures in which nobody was are not there at all.
+        file = {name: file[name] for name in file.files}
+        some = np.isfinite(file["image"]).all((1, 2)) & np.isfinite(file["shape"]).all((1, 2)) & np.isfinite(file["stands"]).all(1)
+        for name in ("image", "shape", "stands", "at", "focal", "sure"):
+            if name in file:
+                file[name] = file[name][some]
         at = file["at"] + offset
         self.size = file["size"].astype(float)
         self.image, self.there = resample(at, file["image"].astype(float), times)
@@ -297,6 +303,13 @@ def main():
     begin, end = told.range or (at[0], at[-1])
     times = np.arange(math.ceil(max(begin, at[0]) * told.fps), math.floor(min(end, at[-1]) * told.fps) + 1) / told.fps
     views = [View(path, offset - told.zero, times) for path, offset in zip(told.films, [0.0] + told.offset)]
+    # It begins and ends where some camera sees somebody. A gap in between is filled by what comes before and after it.
+    seen = np.flatnonzero(np.any([view.there for view in views], 0))
+    if not len(seen):
+        sys.exit("nobody is in any of the films in these seconds")
+    if seen[0] > 0 or seen[-1] < len(times) - 1:
+        times = times[seen[0]:seen[-1] + 1]
+        views = [View(path, offset - told.zero, times) for path, offset in zip(told.films, [0.0] + told.offset)]
     points, stands, cameras = solve(views, told.fps, device=told.device, say=print)
     write(told.out, points, stands, cameras, told.fps, times[0])
     for path, camera in zip(told.films, cameras):
