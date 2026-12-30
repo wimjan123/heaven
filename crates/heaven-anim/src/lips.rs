@@ -56,6 +56,7 @@ impl Hangs {
     /// The next picture, `seconds` after the last one, or none after a cut: then it hangs still. Gives how it turned away from the way in which
     /// shut lips would have it.
     pub fn goes(&mut self, lips: Lips, seconds: Option<f32>) -> Quat {
+        let seconds = seconds.filter(|it| !it.is_nan());
         let last = self.last.take().filter(|_| seconds.is_some());
         let (from, speed) = last.unwrap_or((lips, None));
         let (count, step) = match (last, seconds) {
@@ -182,7 +183,8 @@ mod tests {
         let mut hangs = Hangs::default();
         hangs.goes(Lips { at: Vec3::ZERO, way: Vec3::Y, open: 0.0 }, None);
         let whole = |hangs: &Hangs, turn: Quat| hangs.way.is_normalized() && turn.is_normalized();
-        for (way, seconds) in [(Vec3::NEG_Y, 1.0 / 30.0), (Vec3::Y, 1e-22), (Vec3::NEG_Y, 0.0), (Vec3::X, f32::INFINITY), (Vec3::X, -1.0)] {
+        for (way, seconds) in [(Vec3::NEG_Y, 1.0 / 30.0), (Vec3::Y, 1e-22), (Vec3::NEG_Y, 0.0), (Vec3::X, f32::INFINITY), (Vec3::X, -1.0), (Vec3::Y, f32::NAN)]
+        {
             let turn = hangs.goes(Lips { at: way * 0.001, way, open: 0.5 }, Some(seconds));
             assert!(whole(&hangs, turn), "{seconds} s towards {way}: {hangs:?}");
         }

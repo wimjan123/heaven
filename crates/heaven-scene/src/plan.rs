@@ -423,11 +423,16 @@ impl Plan {
         out
     }
 
+    /// The frame of a second, with what is between two frames behind the comma.
+    fn frame_at(&self, second: f64) -> f64 {
+        // A hair past a frame is that frame. Otherwise a second that cannot be written exactly shows the one before.
+        let frame = (second * self.fps()).clamp(0.0, f64::from(self.file.frames));
+        if (frame - frame.round()).abs() < 1e-6 { frame.round() } else { frame }
+    }
+
     /// The same in a moment you already have.
     pub fn fill(&self, second: f64, out: &mut Moment) {
-        // A hair past a frame is that frame. Otherwise a second that cannot be written exactly shows the one before.
-        let frame = (second * self.fps() + 1e-6).clamp(0.0, f64::from(self.file.frames));
-        let frame = if (frame - frame.round()).abs() < 1e-6 { frame.round() } else { frame };
+        let frame = self.frame_at(second);
         let outside = self.is_outside(frame);
         out.people.resize_with(self.people.len(), Person::default);
         for (person, to) in self.people.iter().zip(&mut out.people) {
@@ -537,9 +542,7 @@ impl Plan {
 
     /// Whether one of [`Self::things`] is there at a second.
     pub(crate) fn shows(&self, thing: usize, second: f64) -> bool {
-        // As in [`Self::fill`]: a second that falls on a frame is that frame, and not the end of the one before.
-        let frame = (second * self.fps() + 1e-6).clamp(0.0, f64::from(self.frames()));
-        self.props.get(thing).is_some_and(|it| self.thing(it, frame).visible)
+        self.props.get(thing).is_some_and(|it| self.thing(it, self.frame_at(second)).visible)
     }
 
     /// The sounds that begin from one second up to another.
@@ -710,6 +713,7 @@ mod tests {
         let plan = Plan::open(&folder.join("plan.json"), |_| anyhow::bail!("nobody speaks")).unwrap();
         for frame in 1..200 {
             let here = f64::from(frame) / 30.0;
+            assert_eq!(plan.frame_at(here), f64::from(frame), "nothing of the next one is in it");
             assert_eq!(plan.at(here).things[0].visible, frame % 2 == 0, "frame {frame}");
             for beside in [-1.0, 1.0] {
                 assert_eq!(plan.shows(0, here + beside / 30.0), frame % 2 != 0, "{beside} from frame {frame}");
