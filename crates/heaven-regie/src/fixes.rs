@@ -276,7 +276,7 @@ fn parse_frame_number(text: &str) -> Option<u32> {
 }
 
 fn is_beat_token(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) && text.chars().any(|c| c.is_ascii_alphabetic())
+    !text.is_empty() && !text.chars().any(char::is_whitespace)
 }
 
 /// Strip an optional trailing `[note:<id>]`, `(note:<id>)`, `[notitie-id:<id>]`, or `note:<id>` token.
@@ -560,6 +560,8 @@ fn extract_story_diff_scenes(diff: &str) -> BTreeMap<String, Option<String>> {
 
     for line in diff.lines() {
         if let Some(path) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("--- a/")) {
+            // Git appends a trailing tab to diff headers whose path contains spaces.
+            let path = path.trim_end_matches('\t');
             if let Some(rest) = path.strip_prefix("BuildData/Story/") {
                 let mut comps = rest.split('/');
                 if let (Some(scene), Some(file)) = (comps.next(), comps.next())
@@ -769,6 +771,24 @@ mod tests {
 
         let raw_frame = parse_anchor("f250");
         assert_eq!(raw_frame.resolve(&plan), 250);
+
+        // Numeric and non-ASCII beat tokens work in `beat +offsetf` anchors.
+        let num_beat = parse_anchor("123 +5f");
+        assert_eq!(num_beat.beat.as_deref(), Some("123"));
+        assert_eq!(num_beat.offset, 5);
+        let unicode_beat = parse_anchor("scène_één +2f");
+        assert_eq!(unicode_beat.beat.as_deref(), Some("scène_één"));
+        assert_eq!(unicode_beat.offset, 2);
+
+        // Diff fallback handles scene paths containing spaces (Git appends a trailing tab).
+        let spaced_diff = "\
+--- a/BuildData/Story/Old Hall/Old Hall.yarn\t
++++ b/BuildData/Story/Old Hall/Old Hall.yarn\t
+@@ -1 +1 @@
++A: Hi #line:hall_1
+";
+        let spaced = extract_story_diff_scenes(spaced_diff);
+        assert_eq!(spaced.get("Old Hall").and_then(|b| b.as_deref()), Some("hall_1"));
     }
 
     #[test]

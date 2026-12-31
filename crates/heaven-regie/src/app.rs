@@ -817,7 +817,7 @@ impl RegieApp {
                 {
                     self.commit_pending_note(tx);
                 }
-                if self.autoplay {
+                if self.autoplay && self.pending_note.is_none() {
                     self.autoplay = false;
                     self.stop_settle();
                     if let Some(tx) = tx {
@@ -1066,6 +1066,7 @@ impl RegieApp {
         self.ranging_armed = false;
         if tab == SidebarTab::Mocap {
             self.cancel_pending_note();
+            self.pending_fix_jump = None;
             self.open_mocap();
             // The studio is another picture than the scene that was there.
             self.show_studio();
@@ -1303,6 +1304,7 @@ impl RegieApp {
         self.live_mods = ev.mods;
         if ev.key == Key::Escape {
             self.cancel_pending_note();
+            self.pending_fix_jump = None;
             self.stop_flight();
             self.finish_recording();
             self.monitor_drag = None;
@@ -1703,6 +1705,7 @@ impl RegieApp {
         self.leave_mocap();
         self.stop_flight();
         self.stop_settle();
+        self.autoplay = false;
         self.monitor_drag = None;
         self.timeline_drag = None;
         self.around_drag = None;
@@ -1780,6 +1783,7 @@ impl RegieApp {
             return;
         }
         self.cancel_pending_note();
+        self.autoplay = false;
         self.leave_mocap();
         self.stop_flight();
         self.stop_settle();
@@ -1951,6 +1955,9 @@ impl RegieApp {
                 let at = idx.min(entries.len());
                 entries.insert(at, note);
             }
+            // Stable sort preserves equal-frame relative order while keeping chronological order
+            // if another note was added at an earlier frame before undo.
+            entries.sort_by_key(|n| n.start);
         }
         self.select_note(&first);
         if self.persist() && count > 1 {
@@ -2030,6 +2037,7 @@ impl RegieApp {
             return;
         }
         self.cancel_pending_note();
+        self.autoplay = false;
         self.leave_mocap();
         self.stop_flight();
         self.stop_settle();
@@ -2138,6 +2146,7 @@ impl RegieApp {
             return;
         }
         self.cancel_pending_note();
+        self.autoplay = false;
         if fix.scene != self.scene_name() {
             if let Some(index) = self.scenes.iter().position(|s| s.name == fix.scene) {
                 self.tab = SidebarTab::Feedback;

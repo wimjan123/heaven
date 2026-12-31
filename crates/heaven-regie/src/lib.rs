@@ -1034,9 +1034,22 @@ mod tests {
         rt.state.import_pasted_fixes("Regie-Fix: Take | hello +5f | Tweede fix");
         let second_fix_id = rt.state.fixes[0].id.clone();
         rt.state.plan = None;
+        rt.state.autoplay = true;
         rt.state.pending_fix_jump = Some(app::PendingFixJump { fix_id: fix_id.clone(), reply: false });
         rt.state.jump_to_fix(&second_fix_id);
         assert_eq!(rt.state.pending_fix_jump.as_ref().map(|j| j.fix_id.as_str()), Some(second_fix_id.as_str()));
+        assert!(!rt.state.autoplay, "navigating to a fix must clear pending autoplay");
+
+        // Escape cancels a queued cross-scene reply so it does not fire once the scene loads.
+        rt.state.pending_fix_jump = Some(app::PendingFixJump { fix_id: second_fix_id.clone(), reply: true });
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.50);
+        assert!(rt.state.pending_fix_jump.is_none(), "Escape must cancel a queued fix jump or reply");
+
+        // Entering Mocap also cancels any queued fix jump.
+        rt.state.pending_fix_jump = Some(app::PendingFixJump { fix_id: second_fix_id, reply: true });
+        rt.state.set_tab(app::SidebarTab::Mocap);
+        assert!(rt.state.pending_fix_jump.is_none(), "entering Mocap must cancel a queued fix jump or reply");
 
         let _ = fs::remove_dir_all(&dir);
     }
