@@ -48,7 +48,7 @@ def model(stack, boxes, intrinsics):
     return out
 
 
-@unittest.skipIf(np is None or not shutil.which("ffmpeg"), "needs numpy and ffmpeg")
+@unittest.skipIf(np is None or not shutil.which("ffmpeg") or not shutil.which("ffprobe"), "needs numpy, ffmpeg and ffprobe")
 class Watches(unittest.TestCase):
     def test_every_picture_gets_its_own(self):
         import watch

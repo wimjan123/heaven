@@ -1,6 +1,7 @@
 """Enforce Heaven Engine standalone architecture: crate layering, lints, zero game coupling, and Slang version sync."""
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -49,6 +50,14 @@ OLDER_PROP_WORDS = (
 )
 
 
+def matching_lines(pattern, text):
+    """Scan once in the common clean case. Split only matches for diagnostics."""
+    if pattern.search(text):
+        for number, line in enumerate(text.splitlines(), 1):
+            if match := pattern.search(line):
+                yield number, match[0]
+
+
 def prop_words(root):
     """Every line below a folder that names a prop of a game, by its path from there."""
     hits = {}
@@ -57,15 +66,36 @@ def prop_words(root):
             if not path.is_file() or path.suffix not in PROP_WORD_SUFFIXES or "__pycache__" in path.parts:
                 continue
             name = path.relative_to(root).as_posix()
-            for i, line in enumerate([name, *path.read_text().splitlines()]):
-                # A name with an underscore is two words.
-                match = FORBIDDEN_PROP_WORDS.search(line.replace("_", " "))
-                if match:
-                    hits.setdefault(name, []).append(f"{name}:{i}: {match.group(0)}")
+            # The filename is line zero. An underscore separates words in identifiers.
+            if match := FORBIDDEN_PROP_WORDS.search(name.replace("_", " ")):
+                hits[name] = [f"{name}:0: {match[0]}"]
+            for number, word in matching_lines(FORBIDDEN_PROP_WORDS, path.read_text().replace("_", " ")):
+                hits.setdefault(name, []).append(f"{name}:{number}: {word}")
     return hits
 
 
-FORBIDDEN_GAME_TOKENS = re.compile(r"(?:(?<![./\w])\./heaven(?![\w-])|(?<![./\w])\./ue\b)", re.IGNORECASE)
+FORBIDDEN_GAME_TOKENS = re.compile(r"(?<![./\w])\./(?:heaven(?![\w-])|ue\b)", re.IGNORECASE)
+FORBIDDEN_MACHINE_PATHS = re.compile(r"(?<![A-Za-z0-9_.-])(?:/home/(?!sdk\b)[a-zA-Z0-9._-]+/|/Users/[a-zA-Z0-9._-]+/|C:\\Users\\|\.claude/)")
+UNFINISHED_MACROS = re.compile(r"\b(?:todo|unimplemented)!\(")
+
+
+def source_hits(pattern, assets):
+    hits = []
+    for base in (ROOT / "crates", ROOT / "shaders", ROOT / "tools", ROOT / assets):
+        paths = [base] if base.is_file() else sorted(base.rglob("*"))
+        for path in paths:
+            if not path.is_file() or path.suffix in (".heav", ".svg", ".pyc") or "__pycache__" in path.parts:
+                continue
+            for number, word in matching_lines(pattern, path.read_text(errors="replace")):
+                hits.append(f"{path.relative_to(ROOT)}:{number}: {word}")
+    return hits
+
+
+def tracked_files(root):
+    # Git quotes non-ASCII names and embedded newlines unless the delimiter is NUL.
+    raw = subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
+    return os.fsdecode(raw).split("\0")[:-1]
+
 
 # Names of games, characters and places that must stay out, one on each line. The file itself is private, so Git ignores it.
 PRIVATE_NAMES = ROOT / ".private-names"
@@ -75,14 +105,6 @@ def private_names():
     lines = PRIVATE_NAMES.read_text().splitlines() if PRIVATE_NAMES.is_file() else []
     names = [re.escape(line.strip()) for line in lines if line.strip() and not line.startswith("#")]
     return re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(names) + r")(?![a-z])", re.IGNORECASE) if names else None
-
-
-def game_words(line):
-    """The words of a line that belong to one game."""
-    match = FORBIDDEN_GAME_TOKENS.search(line)
-    return [match.group(0)] if match else []
-
-FORBIDDEN_MACHINE_PATHS = re.compile(r"(?<![A-Za-z0-9_.-])(?:/home/(?!sdk\b)[a-zA-Z0-9._-]+/|/Users/[a-zA-Z0-9._-]+/|C:\\Users\\|\.claude/)")
 
 
 class ArchitectureTests(unittest.TestCase):
@@ -114,11 +136,11 @@ class ArchitectureTests(unittest.TestCase):
                 self.assertNotIn("heaven-bench", data.get(table, {}), f"{manifest.parent.name} must not depend on heaven-bench")
 
     def test_no_file_names_a_prop_of_a_game(self):
-        hits = [hit for name, own in prop_words(ROOT).items() if name not in OLDER_PROP_WORDS for hit in own]
+        found = prop_words(ROOT)
+        hits = [hit for name, own in found.items() if name not in OLDER_PROP_WORDS for hit in own]
         self.assertEqual(hits, [], "Say what it is for the engine, such as a rod, a box or a limp thing:\n" + "\n".join(hits))
-
-    def test_older_files_with_prop_words_still_need_their_exception(self):
-        self.assertEqual(sorted(OLDER_PROP_WORDS), sorted(name for name in prop_words(ROOT) if name in OLDER_PROP_WORDS))
+        stale = set(OLDER_PROP_WORDS) - found.keys()
+        self.assertFalse(stale, f"Remove unused prop word exceptions: {sorted(stale)}")
 
     def test_a_new_file_anywhere_is_looked_at_for_prop_words(self):
         new = (
@@ -136,7 +158,29 @@ class ArchitectureTests(unittest.TestCase):
                 path = Path(folder) / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("// A rod.\nfn takes_a_glove() {}\n")
-            self.assertEqual(sorted(prop_words(Path(folder))), sorted(new))
+            hits = prop_words(Path(folder))
+            self.assertEqual(hits, {name: [f"{name}:2: glove"] for name in new})
+            path = Path(folder) / "crates/new_glove.rs"
+            path.touch()
+            self.assertEqual(prop_words(Path(folder))["crates/new_glove.rs"], ["crates/new_glove.rs:0: glove"])
+
+    def test_source_diagnostics_preserve_boundaries_and_line_numbers(self):
+        cases = [
+            (FORBIDDEN_GAME_TOKENS, "../heaven ./heaven-cli\n./Heaven\n./ue", [(2, "./Heaven"), (3, "./ue")]),
+            (FORBIDDEN_MACHINE_PATHS, "/home/sdk/lib\n/home/example/file", [(2, "/home/example/")]),
+            (UNFINISHED_MACROS, "not_todo!()\ntodo!()\nunimplemented!()", [(2, "todo!("), (3, "unimplemented!(")]),
+        ]
+        for pattern, text, expected in cases:
+            with self.subTest(pattern=pattern):
+                self.assertEqual(list(matching_lines(pattern, text)), expected)
+
+    def test_tracked_paths_preserve_unicode_and_newlines(self):
+        with tempfile.TemporaryDirectory() as folder:
+            name = "café example.pem" if os.name == "nt" else "café\nexample.pem"
+            subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
+            (Path(folder) / name).touch()
+            subprocess.run(["git", "add", "-f", "--", name], cwd=folder, check=True)
+            self.assertEqual(tracked_files(folder), [name])
 
     def test_pure_crates_forbid_unsafe(self):
         for crate in PURE_CRATES:
@@ -169,23 +213,12 @@ class ArchitectureTests(unittest.TestCase):
     def test_no_unimplemented_macros_in_crates(self):
         hits = []
         for rs in sorted((ROOT / "crates").rglob("*.rs")):
-            for i, line in enumerate(rs.read_text().splitlines(), 1):
-                if re.search(r"\b(?:todo|unimplemented)!\(", line):
-                    hits.append(f"{rs.relative_to(ROOT)}:{i}")
+            for number, _ in matching_lines(UNFINISHED_MACROS, rs.read_text()):
+                hits.append(f"{rs.relative_to(ROOT)}:{number}")
         self.assertEqual(hits, [], "Remove unfinished todo!/unimplemented! macros:\n" + "\n".join(hits))
 
     def test_no_game_specific_coupling_in_engine_sources(self):
-        hits = []
-        roots = [ROOT / "crates", ROOT / "shaders", ROOT / "tools", ROOT / "assets/translate.json"]
-        for base in roots:
-            paths = [base] if base.is_file() else sorted(base.rglob("*"))
-            for path in paths:
-                if not path.is_file() or path.suffix in (".heav", ".svg", ".pyc"):
-                    continue
-                if "__pycache__" in path.parts:
-                    continue
-                for i, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
-                    hits.extend(f"{path.relative_to(ROOT)}:{i}: {it}" for it in game_words(line))
+        hits = source_hits(FORBIDDEN_GAME_TOKENS, "assets/translate.json")
         self.assertEqual(hits, [], "Engine sources must stay game-agnostic:\n" + "\n".join(hits))
 
     def test_no_private_names_in_tracked_files(self):
@@ -193,7 +226,7 @@ class ArchitectureTests(unittest.TestCase):
         if names is None:
             self.skipTest("no .private-names file here")
         hits = []
-        for name in subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True).splitlines():
+        for name in tracked_files(ROOT):
             path = ROOT / name
             if not path.is_file() or path.suffix in (".heav", ".lock") or path.name.startswith("LICENSE"):
                 continue
@@ -233,19 +266,11 @@ class ArchitectureTests(unittest.TestCase):
         )
 
     def test_no_machine_specific_paths_in_engine_sources(self):
-        hits = []
-        for base in (ROOT / "crates", ROOT / "shaders", ROOT / "tools", ROOT / "assets"):
-            for path in sorted(base.rglob("*")):
-                if not path.is_file() or path.suffix in (".heav", ".svg", ".pyc") or "__pycache__" in path.parts:
-                    continue
-                for i, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
-                    match = FORBIDDEN_MACHINE_PATHS.search(line)
-                    if match:
-                        hits.append(f"{path.relative_to(ROOT)}:{i}: {match.group(0)}")
+        hits = source_hits(FORBIDDEN_MACHINE_PATHS, "assets")
         self.assertEqual(hits, [], "Remove personal or machine-specific paths from engine sources:\n" + "\n".join(hits))
 
     def test_git_tracks_no_secrets_or_generated_files(self):
-        tracked = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True).splitlines()
+        tracked = tracked_files(ROOT)
         bad = [
             p
             for p in tracked
