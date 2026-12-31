@@ -1717,7 +1717,9 @@ impl RegieApp {
             }
             self.commit_pending_note(tx);
         } else {
-            self.status = "Beeld vastleggen…".into();
+            if !self.dirty {
+                self.status = "Beeld vastleggen…".into();
+            }
             self.set_frame(start, true);
         }
     }

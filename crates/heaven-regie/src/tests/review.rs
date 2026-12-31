@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn changing_quality_keeps_a_failed_save_visible() {
+fn changing_quality_and_cancelling_a_capture_keep_a_failed_save_visible() {
     let (dir, mut rt) = open_app("review-quality");
     rt.update(|s, tx| s.add_note(0, 0, None, tx));
     fs::create_dir(dir.join("Take.tmp")).unwrap();
@@ -16,6 +16,15 @@ fn changing_quality_keeps_a_failed_save_visible() {
     assert!(rt.state.is_ready());
     assert_eq!(rt.state.status, error);
     assert!(rt.state.dirty);
+
+    rt.update(|s, tx| s.add_note(10, 10, None, tx));
+    assert!(rt.state.pending_note.is_some());
+    assert_eq!(rt.state.status, error);
+    rt.state.seek(20, true);
+    assert!(rt.state.pending_note.is_none());
+    assert_eq!(rt.state.status, error);
+    assert!(rt.state.dirty);
+    assert_eq!(rt.state.entries()[0].text, "Unsaved change");
     fs::remove_dir_all(dir).unwrap();
 }
 
