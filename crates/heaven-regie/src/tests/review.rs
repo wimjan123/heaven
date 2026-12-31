@@ -1,6 +1,74 @@
 use super::*;
 
 #[test]
+fn reload_keeps_unsaved_edits_and_renders_despite_a_failed_save() {
+    let (dir, mut rt) = open_app("review-reload");
+    rt.update(|s, tx| s.add_note(0, 0, None, tx));
+    fs::create_dir(dir.join("Take.tmp")).unwrap();
+    rt.state.editor.text = "Edit before reload".into();
+    let generation = rt.state.generation;
+    rt.state.reload_current_scene();
+    assert_eq!(rt.state.generation, generation + 1);
+    rt.frame(0.032);
+    rt.frame(0.048);
+    assert!(rt.state.is_ready());
+    assert!(rt.state.dirty);
+    assert!(rt.state.status.starts_with("Opslaan mislukt"));
+    assert_eq!(rt.state.entries()[0].text, "Edit before reload");
+
+    fs::remove_dir(dir.join("Take.tmp")).unwrap();
+    assert!(rt.state.flush_notes());
+    assert_eq!(model::read_notes(&dir.join("Take.json")).unwrap()[0].text, "Edit before reload");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn queued_reply_still_draws_the_fix_when_a_save_fails_during_loading() {
+    let (dir, mut rt) = open_app("review-loading");
+    rt.state.scenes.push(SceneInfo { name: "Second".into(), lines: BTreeMap::new() });
+    rt.update(|s, tx| s.add_note(0, 0, None, tx));
+    let note = Note { id: "other".into(), scene: "Second".into(), ..rt.state.active_note().unwrap().clone() };
+    rt.state.book.insert("Second".into(), vec![note]);
+    rt.state.import_pasted_fixes("Regie-Fix: Second | door +10f | Camera");
+    let id = rt.state.fixes[0].id.clone();
+    rt.update(|s, tx| s.reply_to_fix(&id, tx));
+    assert!(rt.state.pending_fix_jump.as_ref().unwrap().reply);
+
+    // The target book is editable before the render worker sends Ready.
+    fs::create_dir(dir.join("Second.tmp")).unwrap();
+    rt.state.selected_notes.insert("other".into());
+    rt.state.delete_selected_notes();
+    assert!(rt.state.dirty);
+    rt.frame(0.032);
+    rt.frame(0.048);
+    assert_eq!(rt.state.view.as_ref().map(|shot| shot.frame), Some(42));
+    assert!(rt.state.is_ready());
+    assert!(rt.state.loading_message.is_empty());
+    assert!(rt.state.status.starts_with("Opslaan mislukt"));
+    assert!(rt.state.entries().is_empty());
+    assert_eq!(rt.state.fix_status(&id), None);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn selecting_and_seeking_keep_edits_made_since_the_last_poll() {
+    let (dir, mut rt) = open_app("review-selection");
+    rt.update(|s, tx| s.add_note(0, 0, None, tx));
+    let first = rt.state.active_note().unwrap().clone();
+    rt.update(|s, tx| s.add_note(0, 0, None, tx));
+    rt.state.editor.text = "Before selection".into();
+    rt.state.select_note(&first);
+    rt.state.editor.text = "Before seek".into();
+    rt.state.seek(10, true);
+    assert!(rt.state.active_note().is_none());
+    let saved = model::read_notes(&dir.join("Take.json")).unwrap();
+    assert_eq!(saved[0].text, "Before seek");
+    assert_eq!(saved[1].text, "Before selection");
+    assert_eq!(rt.state.entries(), saved);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn failed_note_save_blocks_fix_jumps_and_replies_until_retry() {
     let (dir, mut rt) = open_app("review-retry");
     rt.state.scenes.push(SceneInfo { name: "Second".into(), lines: BTreeMap::new() });

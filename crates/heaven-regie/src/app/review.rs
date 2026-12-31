@@ -137,9 +137,12 @@ impl RegieApp {
                 && let Some(tx) = tx
             {
                 self.reply_to_fix(&jump.fix_id, tx);
-            } else {
-                self.send_draw(target, true);
+                // A capture requests its own frame. If saving prevented it, still show the fix.
+                if self.pending_note.is_some() {
+                    return;
+                }
             }
+            self.send_draw(target, true);
         } else {
             self.active_fix_id = None;
             self.send_draw(0, true);

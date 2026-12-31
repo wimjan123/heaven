@@ -480,7 +480,7 @@ impl RegieApp {
         plan.beats.iter().position(|b| b.start <= self.frame && self.frame < b.end)
     }
 
-    // A click can switch scenes or close the window before the next poll sees the last edit.
+    // A click can replace the editor or close the window before the next poll sees the last edit.
     fn sync_note_editor(&mut self) -> bool {
         if self.editor.text == self.last_editor_text {
             return false;
@@ -513,9 +513,11 @@ impl RegieApp {
 
     /// Reload both the current scene and the build's fix list from Git.
     pub fn reload_current_scene(&mut self) {
-        if self.mocap.is_busy() || !self.flush_notes() {
+        if self.mocap.is_busy() {
             return;
         }
+        // Reload keeps the same in-memory book, so a failed save needn't prevent a render retry.
+        self.flush_notes();
         self.cancel_pending_fix_jump();
         self.reload_fixes();
         self.open_current_scene();
@@ -560,7 +562,9 @@ impl RegieApp {
         self.set_active_note(None);
         let name = self.scene_name().to_string();
         self.loading_message = format!("{name} wordt voorbereid…");
-        self.status = "Scène laden…".into();
+        if !self.dirty {
+            self.status = "Scène laden…".into();
+        }
         self.read_takes();
         self.backend.open_scene(self.generation, &name);
     }
@@ -754,7 +758,7 @@ impl RegieApp {
                         return false;
                     }
                 }
-                if self.view.is_none() {
+                if self.view.is_none() && !self.dirty {
                     self.status = if !self.audio_available && !self.audio_pending {
                         "Geluid niet beschikbaar".into()
                     } else if !self.entries().is_empty() {
@@ -1781,6 +1785,9 @@ impl RegieApp {
     }
 
     pub fn set_active_note(&mut self, id: Option<String>) {
+        if self.sync_note_editor() {
+            self.persist();
+        }
         self.active_note_id = id;
         let (text, area) = match self.active_note() {
             Some(note) => (note.text.clone(), note.area),
