@@ -926,7 +926,9 @@ impl RegieApp {
         }
         self.view = None;
         self.displayed_settled = false;
-        self.status = "Kwaliteit aanpassen…".into();
+        if !self.dirty {
+            self.status = "Kwaliteit aanpassen…".into();
+        }
         self.send_draw(self.frame, true);
     }
 
@@ -1880,6 +1882,10 @@ impl RegieApp {
         }
         let name = self.scene_name().to_string();
         let selected = std::mem::take(&mut self.selected_notes);
+        let deleting_active = self.active_note_id.as_ref().is_some_and(|id| selected.contains(id));
+        if deleting_active {
+            self.sync_note_editor();
+        }
         let mut removed = Vec::new();
         if let Some(entries) = self.book.get_mut(&name) {
             let mut kept = Vec::with_capacity(entries.len());
@@ -1896,7 +1902,7 @@ impl RegieApp {
             return;
         }
         let count = removed.len();
-        if self.active_note_id.as_deref().is_some_and(|id| selected.contains(id)) {
+        if deleting_active {
             self.set_active_note(None);
         }
         self.deleted.push(removed);
@@ -1909,6 +1915,7 @@ impl RegieApp {
 
     pub fn delete_active_note(&mut self) {
         let Some(id) = self.active_note_id.clone() else { return };
+        self.sync_note_editor();
         let name = self.scene_name().to_string();
         if let Some(entries) = self.book.get_mut(&name)
             && let Some(pos) = entries.iter().position(|n| n.id == id)

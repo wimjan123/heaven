@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn changing_quality_keeps_a_failed_save_visible() {
+    let (dir, mut rt) = open_app("review-quality");
+    rt.update(|s, tx| s.add_note(0, 0, None, tx));
+    fs::create_dir(dir.join("Take.tmp")).unwrap();
+    rt.state.editor.text = "Unsaved change".into();
+    rt.frame(0.032);
+    let error = rt.state.status.clone();
+    assert!(error.starts_with("Opslaan mislukt"));
+
+    rt.state.set_quality(Preview::High);
+    assert!(rt.state.view.is_none());
+    rt.frame(0.048);
+    assert!(rt.state.is_ready());
+    assert_eq!(rt.state.status, error);
+    assert!(rt.state.dirty);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn undo_restores_the_last_edit_before_single_and_bulk_deletion() {
+    let (dir, mut rt) = open_app("review-delete");
+    rt.update(|s, tx| s.add_note(0, 0, None, tx));
+    rt.state.editor.text = "Before delete".into();
+    rt.state.delete_active_note();
+    rt.state.restore_deleted_note();
+    assert_eq!(rt.state.editor.text, "Before delete");
+
+    rt.update(|s, tx| s.add_note(0, 0, None, tx));
+    rt.state.toggle_select_all_notes();
+    assert_eq!(rt.state.selected_notes.len(), 2);
+    rt.state.editor.text = "Before bulk delete".into();
+    rt.state.delete_selected_notes();
+    assert!(rt.state.entries().is_empty());
+    rt.state.restore_deleted_note();
+    let saved = model::read_notes(&dir.join("Take.json")).unwrap();
+    assert_eq!(saved[0].text, "Before delete");
+    assert_eq!(saved[1].text, "Before bulk delete");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn reload_keeps_unsaved_edits_and_renders_despite_a_failed_save() {
     let (dir, mut rt) = open_app("review-reload");
     rt.update(|s, tx| s.add_note(0, 0, None, tx));
