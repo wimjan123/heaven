@@ -4,6 +4,7 @@
 pub mod app;
 pub mod audio;
 pub mod engine;
+pub mod fixes;
 pub mod mocap;
 pub mod model;
 pub mod view;
@@ -172,8 +173,10 @@ mod tests {
     }
 
     impl RenderBackend for MockBackend {
-        fn open_scene(&mut self, generation: u64, _scene: &str) {
-            self.events.push_back(RenderEvent::Ready { generation, plan: self.plan.clone(), audio: None, audio_error: Some("silent".into()) });
+        fn open_scene(&mut self, generation: u64, scene: &str) {
+            let mut plan = self.plan.clone();
+            plan.scene = scene.to_string();
+            self.events.push_back(RenderEvent::Ready { generation, plan, audio: None, audio_error: Some("silent".into()) });
         }
 
         fn request_draw(&mut self, req: DrawRequest) {
@@ -712,6 +715,170 @@ mod tests {
         rt.state.set_tab(app::SidebarTab::Camera);
         assert!(rt.state.live_at(0).is_none());
         rt.state.mocap.quit(0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bulk_delete_and_batch_undo_work_with_select_mode_and_modifiers() {
+        let (dir, mut rt) = open_app("bulk-delete");
+        for (frame, text) in [(10, "Eerste"), (40, "Tweede"), (80, "Derde"), (110, "Vierde")] {
+            rt.state.seek(frame, true);
+            rt.frame(0.016);
+            rt.key(KeyEvent { key: Key::Text("m".into()), mods: Mods::default() });
+            rt.frame(0.016);
+            rt.frame(0.016);
+            rt.state.editor.text = text.into();
+            rt.frame(0.016);
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.entries().len(), 4);
+        let notes = rt.state.entries().to_vec();
+
+        // Enter select mode, Ctrl+click first, Shift+click third -> selects 0..=2 without seeking.
+        rt.state.seek(110, true);
+        rt.frame(0.016);
+        rt.state.click_note(&notes[0], Mods { ctrl: true, ..Mods::default() });
+        rt.state.click_note(&notes[2], Mods { shift: true, ..Mods::default() });
+        rt.frame(0.016);
+        assert!(rt.state.is_selecting());
+        assert_eq!(rt.state.selected_notes.len(), 3);
+        assert_eq!(rt.state.frame, 110, "selecting notes must not seek or render");
+
+        // Delete selected notes via UI button -> removes 3 at once, leaves 1.
+        rt.click("btn-delete-selected");
+        rt.frame(0.016);
+        assert_eq!(rt.state.entries().len(), 1);
+        assert_eq!(rt.state.entries()[0].text, "Vierde");
+        assert!(!rt.state.is_selecting());
+
+        // Single Undo restores all 3 deleted notes at once.
+        rt.click("btn-undo");
+        rt.frame(0.016);
+        assert_eq!(rt.state.entries().len(), 4);
+
+        // Select all via button and delete with Delete key.
+        rt.click("btn-select-mode");
+        rt.frame(0.016);
+        rt.click("btn-select-all");
+        rt.frame(0.016);
+        assert_eq!(rt.state.selected_notes.len(), 4);
+        rt.key(KeyEvent { key: Key::Delete, mods: Mods::default() });
+        rt.frame(0.016);
+        assert_eq!(rt.state.entries().len(), 0);
+        rt.state.restore_deleted_note();
+        rt.frame(0.016);
+        assert_eq!(rt.state.entries().len(), 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fixes_jump_across_scenes_avoid_old_camera_override_paste_and_reply() {
+        let dir = std::env::temp_dir().join(format!("heaven-regie-fixes-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let surface = NativeSurface::new();
+        let backend = Box::new(MockBackend::new(surface.clone()));
+        let config = Config {
+            game: "Sample".into(),
+            film_command: "sample film".into(),
+            scenes: vec![SceneInfo { name: "Take".into(), lines: BTreeMap::new() }, SceneInfo { name: "Second".into(), lines: BTreeMap::new() }],
+            initial: Some("Take".into()),
+            prepare_scene: Vec::new(),
+            rune_args: Vec::new(),
+        };
+        let state = RegieApp::new(dir.clone(), dir.clone(), config, surface, backend, AudioPlayer::silent()).unwrap();
+        let mut rt = Runtime::new(state, view::view, (1280.0, 760.0), Env::new(true, 1.0));
+        rt.poll = Some(|s, now, tx| s.poll(now, tx));
+        rt.on_key = Some(|s, ev, tx| s.on_key_down(ev, tx));
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.state.is_ready());
+
+        // Create a note with a camera override on shot 2 (frame 40 -> beat `door` starts at 32, so +10f = 42).
+        rt.state.seek(42, true);
+        rt.frame(0.016);
+        rt.state.step_camera_field(Adjustment { right: 0.75, ..Default::default() });
+        rt.frame(0.016);
+        rt.key(KeyEvent { key: Key::Text("m".into()), mods: Mods::default() });
+        rt.frame(0.016);
+        rt.frame(0.016);
+        rt.state.editor.text = "Camera staat te ver links.".into();
+        rt.frame(0.016);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.016);
+        let orig_note_id = rt.state.entries()[0].id.clone();
+
+        // Paste two fixes via clipboard (one linked to orig_note_id in Take, one in Second).
+        let clip_text = format!(
+            "Regie-Fix: Take | door +10f | Camera 20 cm naar rechts gezet [note:{orig_note_id}]\n\
+             Regie-Fix: Second | hello +12f | Licht op het gezicht verhoogd"
+        );
+        clipboard.set_text(&clip_text);
+        rt.click("subtab-fixes");
+        rt.frame(0.016);
+        rt.click("btn-paste-fixes");
+        rt.frame(0.032);
+        rt.frame(0.048);
+        assert_eq!(rt.state.open_fix_count(), 2);
+        assert_eq!(rt.state.open_fix_count_for_scene("Take"), 1);
+        assert_eq!(rt.state.open_fix_count_for_scene("Second"), 1);
+
+        // Linked note can be bulk-selected via `Selecteer gefixte`.
+        assert!(rt.state.fixed_note_ids_in_scene().contains(&orig_note_id));
+        rt.state.select_fixed_notes();
+        assert_eq!(rt.state.selected_notes.len(), 1);
+        rt.state.clear_selection();
+
+        // Jump to fix in Take: resolves `door +10f` = 42 and shows original camera (NOT the old 0.75m override).
+        let take_fix_id = rt.state.fixes.iter().find(|f| f.scene == "Take").unwrap().id.clone();
+        let second_fix_id = rt.state.fixes.iter().find(|f| f.scene == "Second").unwrap().id.clone();
+        rt.state.jump_to_fix(&take_fix_id);
+        rt.frame(0.064);
+        assert_eq!(rt.state.frame, 42);
+        assert_eq!(rt.state.displayed_camera, Adjustment::default(), "jumping to a fix must show the new build's camera");
+
+        // Reply to fix: marks fix Replied, creates a follow-up note with `reply_to` context.
+        rt.click(&format!("fix-reply-{take_fix_id}"));
+        rt.frame(0.080);
+        rt.frame(0.096);
+        assert_eq!(rt.state.fix_status(&take_fix_id), Some(fixes::FixStatus::Replied));
+        assert_eq!(rt.state.entries().len(), 2);
+        let reply_note = rt.state.active_note().expect("reply note active");
+        let reply = reply_note.reply_to.as_ref().expect("reply_to set");
+        assert_eq!(reply.summary, "Camera 20 cm naar rechts gezet");
+        assert_eq!(reply.original_note.as_deref(), Some("Camera staat te ver links."));
+        rt.state.editor.text = "Nog iets te ver rechts.".into();
+        rt.frame(0.112);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.128);
+
+        // `Kopieer alles` includes the reply context and note_id.
+        rt.click("copy-all");
+        rt.frame(0.144);
+        rt.frame(0.160);
+        let copied = rt.state.last_clipboard.as_deref().unwrap();
+        assert!(copied.contains("Reactie op eerdere fix: \"Camera 20 cm naar rechts gezet\""));
+        assert!(copied.contains("Nog iets te ver rechts."));
+
+        // Jump to fix in Second: automatically switches scene and seeks to `hello +12f` = 12.
+        rt.state.jump_to_fix(&second_fix_id);
+        rt.frame(0.176);
+        rt.frame(0.192);
+        assert_eq!(rt.state.scene_name(), "Second");
+        assert_eq!(rt.state.frame, 12);
+
+        // Accept and reopen persist to `seen_fixes.json`.
+        rt.state.accept_fix(&second_fix_id);
+        assert_eq!(rt.state.open_fix_count(), 0);
+        let reloaded = fixes::read_fix_store(&dir.join("seen_fixes.json")).unwrap();
+        assert_eq!(reloaded.statuses.get(&second_fix_id), Some(&fixes::FixStatus::Accepted));
+        rt.state.reopen_fix(&second_fix_id);
+        assert_eq!(rt.state.open_fix_count(), 1);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -408,6 +408,17 @@ impl PlanSummary {
     }
 }
 
+/// Context linking a follow-up note to an earlier fix the director is reacting to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixReply {
+    pub fix_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_note: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     pub id: String,
@@ -422,6 +433,8 @@ pub struct Note {
     pub shot: ShotInfo,
     pub area: Option<[f32; 4]>,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<FixReply>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -483,6 +496,7 @@ pub fn make_note(plan: &PlanSummary, start: u32, end: u32, shot: ShotInfo, camer
         shot,
         area,
         text: String::new(),
+        reply_to: None,
     }
 }
 
@@ -559,6 +573,8 @@ fn feedback(notes: &[Note], pictures: &[Option<String>], game: &str, film_comman
         "Beeldnummers beginnen bij 0. Tijden staan in minuten, seconden en beeldnummer. Het laatste beeld telt mee.".into(),
         "Controleer de beweging en overgangen in de game. Voorkom verspringingen.".into(),
         "Bij elke aanwijzing hoort een beeld. De bestandsnaam staat erbij, het bestand is meegestuurd.".into(),
+        "Vermeld elke opgeloste aanwijzing onderaan je commitbericht als:".into(),
+        "Regie-Fix: <Scène> | <beat +offsetf of beeld nr> | <korte uitleg wat er gefixed is> [note:<notitie-id>]".into(),
     ];
     let mut previous: Option<&str> = None;
     for (note, picture) in notes.iter().zip(pictures) {
@@ -575,7 +591,17 @@ fn feedback(notes: &[Note], pictures: &[Option<String>], game: &str, film_comman
             where_at.push_str(&format!(" tot {}", note.until));
         }
         lines.push(String::new());
-        lines.push(format!("{} ({} fps, beeld {frames}, plan {}) · {where_at}", span(note), note.fps, note.plan));
+        lines.push(format!("{} ({} fps, beeld {frames}, plan {}) · {where_at} [notitie-id: {}]", span(note), note.fps, note.plan, note.id));
+        if let Some(reply) = &note.reply_to {
+            let commit_note = match reply.commit.as_deref() {
+                Some(sha) => format!(" (commit {})", sha.get(..7).unwrap_or(sha)),
+                None => String::new(),
+            };
+            lines.push(format!("Reactie op eerdere fix{commit_note}: \"{}\"", reply.summary));
+            if let Some(orig) = reply.original_note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!("Oorspronkelijke notitie: \"{orig}\""));
+            }
+        }
         let trimmed = note.text.trim();
         let body = if !trimmed.is_empty() {
             trimmed
@@ -798,13 +824,23 @@ mod tests {
         let picture = fs::read(&png_path).unwrap();
         assert!(picture.len() > 64);
 
-        // The second note lost its picture.
-        let lost = Note { id: next_id(), ..note.clone() };
-        let bundle = export_bundle(&dir, &[note.clone(), lost], "Sample Game", "sample film").unwrap();
+        // The second note lost its picture and replies to an earlier fix.
+        let mut lost = Note { id: next_id(), ..note.clone() };
+        lost.reply_to = Some(FixReply {
+            fix_id: "git:deadbeef:0".into(),
+            commit: Some("deadbeef1234".into()),
+            summary: "Camera 20 cm naar rechts gezet.".into(),
+            original_note: Some("Ze staat achter het kozijn.".into()),
+        });
+        let bundle = export_bundle(&dir, &[note.clone(), lost.clone()], "Sample Game", "sample film").unwrap();
         let text = &bundle.text;
         for expected in [
             "Sample Game",
             "sample film",
+            "Regie-Fix: <Scène>",
+            &format!("[notitie-id: {}]", note.id),
+            "Reactie op eerdere fix (commit deadbee): \"Camera 20 cm naar rechts gezet.\"",
+            "Oorspronkelijke notitie: \"Ze staat achter het kozijn.\"",
             "00:00:29 tot 00:03:10",
             "hello +29f tot door +68f",
             "10.00, 20.00, 30.00, 40.00",

@@ -15,14 +15,15 @@ use rune::{ClipboardContent, Drag, Key, KeyEvent, Mods, Phase, PointerButton, Te
 use crate::{
     audio::AudioPlayer,
     engine::{DrawRequest, Live, LiveFace, RenderBackend, RenderEvent},
+    fixes::{FixEntry, FixStatus, FixStore, load_git_fixes, parse_pasted_fixes, read_fix_store, save_fix_store},
     mocap::{
         Mocap, News, Piece, Sample,
         body::Moves,
         store::{self, Take, Track},
     },
     model::{
-        Adjustment, CameraPose, Config, Note, PlanSummary, Preview, SceneInfo, ShotInfo, Stand, export_bundle, make_note, read_notes, save_annotated_png,
-        save_notes, world_up,
+        Adjustment, CameraPose, Config, FixReply, Note, PlanSummary, Preview, SceneInfo, ShotInfo, Stand, export_bundle, make_note, read_notes,
+        save_annotated_png, save_notes, world_up,
     },
 };
 
@@ -33,6 +34,26 @@ pub enum SidebarTab {
     Feedback,
     Camera,
     Mocap,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FeedbackView {
+    #[default]
+    Notes,
+    Fixes,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FixesScope {
+    #[default]
+    All,
+    Scene,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingFixJump {
+    pub fix_id: String,
+    pub reply: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +110,7 @@ pub struct PendingNote {
     pub end: u32,
     pub camera: Adjustment,
     pub area: Option<[f32; 4]>,
+    pub reply_to: Option<FixReply>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,8 +136,18 @@ pub struct RegieApp {
     pub scenes: Vec<SceneInfo>,
     pub scene_index: usize,
     pub book: BTreeMap<String, Vec<Note>>,
-    pub deleted: Vec<Note>,
+    pub deleted: Vec<Vec<Note>>,
     pub active_note_id: Option<String>,
+    pub select_mode: bool,
+    pub selected_notes: HashSet<String>,
+    pub selection_anchor: Option<String>,
+    pub feedback_view: FeedbackView,
+    pub fixes: Vec<FixEntry>,
+    pub fix_store: FixStore,
+    pub active_fix_id: Option<String>,
+    pub fixes_scope: FixesScope,
+    pub show_handled_fixes: bool,
+    pub pending_fix_jump: Option<PendingFixJump>,
     pub editor: TextEdit,
     pub last_editor_text: String,
 
@@ -238,6 +270,7 @@ impl RegieApp {
         for scene in &config.scenes {
             book.insert(scene.name.clone(), read_notes(&folder.join(format!("{}.json", scene.name)))?);
         }
+        let fix_store = read_fix_store(&folder.join("seen_fixes.json")).unwrap_or_default();
         let scene_index = config.initial.as_deref().and_then(|name| config.scenes.iter().position(|s| s.name == name)).unwrap_or(0);
         let initial_name = config.scenes.get(scene_index).map(|s| s.name.clone()).unwrap_or_default();
         let audio_available = audio.is_available();
@@ -253,6 +286,16 @@ impl RegieApp {
             book,
             deleted: Vec::new(),
             active_note_id: None,
+            select_mode: false,
+            selected_notes: HashSet::new(),
+            selection_anchor: None,
+            feedback_view: FeedbackView::Notes,
+            fixes: Vec::new(),
+            fix_store,
+            active_fix_id: None,
+            fixes_scope: FixesScope::All,
+            show_handled_fixes: false,
+            pending_fix_jump: None,
             editor: TextEdit::default(),
             last_editor_text: String::new(),
             surface,
@@ -322,6 +365,7 @@ impl RegieApp {
             shown_mocap: (0.0, f64::NEG_INFINITY),
             recorded: (false, 0),
         };
+        app.reload_fixes();
         app.open_current_scene();
         Ok(app)
     }
@@ -433,6 +477,28 @@ impl RegieApp {
         if self.mocap.is_busy() || self.dirty && !self.persist() {
             return;
         }
+        self.pending_fix_jump = None;
+        self.scene_index = index;
+        self.open_current_scene();
+    }
+
+    /// Reload both the current scene and the build's fix list from Git.
+    pub fn reload_current_scene(&mut self) {
+        if self.mocap.is_busy() {
+            return;
+        }
+        self.pending_fix_jump = None;
+        self.reload_fixes();
+        self.open_current_scene();
+    }
+
+    fn open_scene_for_fix(&mut self, index: usize) {
+        if index >= self.scenes.len() {
+            return;
+        }
+        if self.mocap.is_busy() || self.dirty && !self.persist() {
+            return;
+        }
         self.scene_index = index;
         self.open_current_scene();
     }
@@ -445,6 +511,7 @@ impl RegieApp {
         self.audio.clear();
         self.generation += 1;
         self.deleted.clear();
+        self.clear_selection();
         self.pending_note = None;
         self.view = None;
         self.last_pixels = None;
@@ -606,7 +673,23 @@ impl RegieApp {
                         audio_error.or_else(|| self.audio.device_error().map(ToString::to_string)).unwrap_or_else(|| "Geluid niet beschikbaar".into());
                 }
                 self.frame = 0;
-                self.send_draw(0, true);
+                if let Some(jump) = self.pending_fix_jump.take()
+                    && let Some(fix) = self.fixes.iter().find(|f| f.id == jump.fix_id && f.scene == self.scene_name()).cloned()
+                    && let Some(plan) = self.plan.as_ref()
+                {
+                    let target = fix.anchor.resolve(plan);
+                    self.active_fix_id = Some(fix.id.clone());
+                    self.show_time(target);
+                    if jump.reply
+                        && let Some(tx) = tx.as_deref_mut()
+                    {
+                        self.reply_to_fix(&fix.id, tx);
+                    } else {
+                        self.send_draw(target, true);
+                    }
+                } else {
+                    self.send_draw(0, true);
+                }
                 true
             }
             RenderEvent::Frame { generation, request, shot, pixels, distance } => {
@@ -1145,6 +1228,7 @@ impl RegieApp {
             self.monitor_drag = None;
             self.ranging_armed = false;
             self.open_menu = None;
+            self.clear_selection();
             tx.blur();
             return true;
         }
@@ -1234,6 +1318,16 @@ impl RegieApp {
                 Key::End => {
                     self.seek(last, true);
                     return true;
+                }
+                Key::Delete | Key::Backspace if self.tab == SidebarTab::Feedback && self.feedback_view == FeedbackView::Notes => {
+                    if !self.selected_notes.is_empty() {
+                        self.delete_selected_notes();
+                        return true;
+                    }
+                    if self.active_note_id.is_some() {
+                        self.delete_active_note();
+                        return true;
+                    }
                 }
                 _ => {}
             }
@@ -1446,7 +1540,7 @@ impl RegieApp {
                 self.open_menu = None;
                 tx.blur();
                 let ranging = self.ranging_armed || tx.mods().shift;
-                // Click a note marker in the marker band (y: 26..64).
+                // Click a note or open fix marker in the marker band (y: 26..64).
                 if !ranging && (26.0..=64.0).contains(&drag.y) {
                     let hit = self.entries().iter().rev().find(|n| {
                         let x0 = self.timeline_x(n.start as f32, drag.w);
@@ -1456,6 +1550,21 @@ impl RegieApp {
                     if let Some(note) = hit.cloned() {
                         self.select_note(&note);
                         return;
+                    }
+                    if let Some(plan) = &self.plan {
+                        let fix_hit = self
+                            .fixes
+                            .iter()
+                            .filter(|f| f.scene == self.scene_name() && self.is_fix_open(f))
+                            .find(|f| {
+                                let x = self.timeline_x(f.anchor.resolve(plan) as f32, drag.w);
+                                (drag.x - x).abs() <= 7.0
+                            })
+                            .map(|f| f.id.clone());
+                        if let Some(fix_id) = fix_hit {
+                            self.jump_to_fix(&fix_id);
+                            return;
+                        }
                     }
                 }
                 let at = self.timeline_frame_at(drag.x, drag.w);
@@ -1498,6 +1607,10 @@ impl RegieApp {
     }
 
     pub fn add_note(&mut self, start: u32, end: u32, area: Option<[f32; 4]>, tx: &mut Tx) {
+        self.add_note_with_reply(start, end, area, None, tx);
+    }
+
+    pub fn add_note_with_reply(&mut self, start: u32, end: u32, area: Option<[f32; 4]>, reply_to: Option<FixReply>, tx: &mut Tx) {
         // A note is about the scene as it was staged, and not about a face that somebody tries.
         self.leave_mocap();
         self.stop_flight();
@@ -1506,8 +1619,9 @@ impl RegieApp {
         self.ranging_armed = false;
         self.measuring = None;
         self.waiting.clear();
+        self.clear_selection();
         let cam = self.camera_at(start);
-        self.pending_note = Some(PendingNote { start, end, camera: cam, area });
+        self.pending_note = Some(PendingNote { start, end, camera: cam, area, reply_to });
         if let Some(view) = &self.view
             && view.frame == start
             && self.displayed_camera == cam
@@ -1529,7 +1643,8 @@ impl RegieApp {
         let Some(plan) = self.plan.clone() else { return };
         let Some(shot) = self.view.clone() else { return };
         let Some(pixels) = self.last_pixels.clone() else { return };
-        let note = make_note(&plan, pending.start, pending.end, shot.clone(), pending.camera, pending.area);
+        let mut note = make_note(&plan, pending.start, pending.end, shot.clone(), pending.camera, pending.area);
+        note.reply_to = pending.reply_to;
         let png_path = self.folder.join(format!("{}.png", note.id));
         if let Err(err) = save_annotated_png(&png_path, shot.size, &pixels, pending.area) {
             self.status = format!("Beeld niet opgeslagen: {err}");
@@ -1542,6 +1657,7 @@ impl RegieApp {
             entries.sort_by_key(|n| n.start);
         }
         self.tab = SidebarTab::Feedback;
+        self.feedback_view = FeedbackView::Notes;
         self.set_active_note(Some(id));
         self.persist();
         tx.focus("note-editor", false);
@@ -1558,6 +1674,7 @@ impl RegieApp {
         self.waiting.clear();
         self.pause(false);
         self.tab = SidebarTab::Feedback;
+        self.feedback_view = FeedbackView::Notes;
         self.show_original = false;
         self.set_active_note(Some(note.id.clone()));
         self.show_time(note.start);
@@ -1585,6 +1702,113 @@ impl RegieApp {
         self.last_editor_text = text;
     }
 
+    pub fn is_selecting(&self) -> bool {
+        self.select_mode || !self.selected_notes.is_empty()
+    }
+
+    pub fn toggle_select_mode(&mut self) {
+        if self.is_selecting() {
+            self.clear_selection();
+        } else {
+            self.select_mode = true;
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.select_mode = false;
+        self.selected_notes.clear();
+        self.selection_anchor = None;
+    }
+
+    pub fn click_note(&mut self, note: &Note, mods: Mods) {
+        if mods.shift {
+            self.select_mode = true;
+            let ids: Vec<String> = self.entries().iter().map(|n| n.id.clone()).collect();
+            let target = ids.iter().position(|id| id == &note.id);
+            let anchor = self.selection_anchor.as_deref().or(self.active_note_id.as_deref()).and_then(|aid| ids.iter().position(|id| id == aid)).or(target);
+            if let (Some(a), Some(b)) = (anchor, target) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                for id in &ids[lo..=hi] {
+                    self.selected_notes.insert(id.clone());
+                }
+            }
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(note.id.clone());
+            }
+            return;
+        }
+        if mods.ctrl || mods.cmd || self.select_mode {
+            self.select_mode = true;
+            if !self.selected_notes.remove(&note.id) {
+                self.selected_notes.insert(note.id.clone());
+            }
+            self.selection_anchor = Some(note.id.clone());
+            return;
+        }
+        self.selection_anchor = Some(note.id.clone());
+        self.select_note(note);
+    }
+
+    pub fn toggle_select_all_notes(&mut self) {
+        let all_ids: Vec<String> = self.entries().iter().map(|n| n.id.clone()).collect();
+        if all_ids.is_empty() {
+            return;
+        }
+        self.select_mode = true;
+        if all_ids.iter().all(|id| self.selected_notes.contains(id)) {
+            self.selected_notes.clear();
+        } else {
+            self.selected_notes.extend(all_ids);
+        }
+    }
+
+    pub fn fixed_note_ids_in_scene(&self) -> HashSet<String> {
+        let referenced: HashSet<&str> = self.fixes.iter().filter_map(|f| f.note_id.as_deref()).collect();
+        self.entries().iter().filter(|n| referenced.contains(n.id.as_str())).map(|n| n.id.clone()).collect()
+    }
+
+    pub fn select_fixed_notes(&mut self) {
+        let fixed = self.fixed_note_ids_in_scene();
+        if fixed.is_empty() {
+            return;
+        }
+        self.select_mode = true;
+        self.selected_notes = fixed;
+    }
+
+    pub fn delete_selected_notes(&mut self) {
+        if self.selected_notes.is_empty() {
+            return;
+        }
+        let name = self.scene_name().to_string();
+        let selected = std::mem::take(&mut self.selected_notes);
+        let mut removed = Vec::new();
+        if let Some(entries) = self.book.get_mut(&name) {
+            let mut kept = Vec::with_capacity(entries.len());
+            for note in entries.drain(..) {
+                if selected.contains(&note.id) {
+                    removed.push(note);
+                } else {
+                    kept.push(note);
+                }
+            }
+            *entries = kept;
+        }
+        if removed.is_empty() {
+            return;
+        }
+        let count = removed.len();
+        if self.active_note_id.as_deref().is_some_and(|id| selected.contains(id)) {
+            self.set_active_note(None);
+        }
+        self.deleted.push(removed);
+        self.select_mode = false;
+        self.selection_anchor = None;
+        if self.persist() {
+            self.status = if count == 1 { "1 notitie verwijderd".into() } else { format!("{count} notities verwijderd") };
+        }
+    }
+
     pub fn delete_active_note(&mut self) {
         let Some(id) = self.active_note_id.clone() else { return };
         let name = self.scene_name().to_string();
@@ -1592,21 +1816,246 @@ impl RegieApp {
             && let Some(pos) = entries.iter().position(|n| n.id == id)
         {
             let removed = entries.remove(pos);
-            self.deleted.push(removed);
+            self.selected_notes.remove(&id);
+            self.deleted.push(vec![removed]);
             self.set_active_note(None);
             self.persist();
         }
     }
 
     pub fn restore_deleted_note(&mut self) {
-        let Some(note) = self.deleted.pop() else { return };
+        let Some(batch) = self.deleted.pop() else { return };
+        if batch.is_empty() {
+            return;
+        }
+        let count = batch.len();
+        let first = batch[0].clone();
         let name = self.scene_name().to_string();
         if let Some(entries) = self.book.get_mut(&name) {
-            entries.push(note.clone());
+            entries.extend(batch);
             entries.sort_by_key(|n| n.start);
         }
-        self.select_note(&note);
-        self.persist();
+        self.select_note(&first);
+        if self.persist() && count > 1 {
+            self.status = format!("{count} notities hersteld");
+        }
+    }
+
+    /// Refresh the fix list from Git (`Regie-Fix:` trailers + story diff fallback) merged with pasted fixes.
+    pub fn reload_fixes(&mut self) {
+        let known_scenes: Vec<String> = self.scenes.iter().map(|s| s.name.clone()).collect();
+        let git_fixes = load_git_fixes(&self.root, &known_scenes);
+        let mut seen = HashSet::new();
+        let mut merged = Vec::new();
+        for fix in self.fix_store.pasted.iter().cloned().chain(git_fixes) {
+            if seen.insert(fix.id.clone()) {
+                merged.push(fix);
+            }
+        }
+        self.fixes = merged;
+    }
+
+    pub fn persist_fix_store(&mut self) -> bool {
+        let path = self.folder.join("seen_fixes.json");
+        match save_fix_store(&path, &self.fix_store) {
+            Ok(()) => true,
+            Err(err) => {
+                self.status = format!("Fix-status niet opgeslagen: {err}");
+                false
+            }
+        }
+    }
+
+    pub fn fix_status(&self, id: &str) -> Option<FixStatus> {
+        self.fix_store.statuses.get(id).copied()
+    }
+
+    pub fn is_fix_open(&self, fix: &FixEntry) -> bool {
+        self.fix_status(&fix.id).is_none()
+    }
+
+    pub fn open_fix_count(&self) -> usize {
+        self.fixes.iter().filter(|f| self.is_fix_open(f)).count()
+    }
+
+    pub fn open_fix_count_for_scene(&self, scene: &str) -> usize {
+        self.fixes.iter().filter(|f| f.scene == scene && self.is_fix_open(f)).count()
+    }
+
+    pub fn visible_fixes(&self, open: bool) -> Vec<&FixEntry> {
+        self.fixes
+            .iter()
+            .filter(|f| {
+                let scope_ok = match self.fixes_scope {
+                    FixesScope::All => true,
+                    FixesScope::Scene => f.scene == self.scene_name(),
+                };
+                scope_ok && self.is_fix_open(f) == open
+            })
+            .collect()
+    }
+
+    pub fn note_by_id(&self, id: &str) -> Option<&Note> {
+        self.book.values().flatten().find(|n| n.id == id)
+    }
+
+    pub fn open_fixes_view(&mut self) {
+        self.open_menu = None;
+        self.set_tab(SidebarTab::Feedback);
+        self.feedback_view = FeedbackView::Fixes;
+    }
+
+    /// Jump straight to a fix: switch scene if needed, resolve `beat + offset` against the new plan,
+    /// and display the new build's own camera (without re-applying any old note's camera proposal).
+    pub fn jump_to_fix(&mut self, id: &str) {
+        let Some(fix) = self.fixes.iter().find(|f| f.id == id).cloned() else { return };
+        if self.mocap.is_busy() {
+            return;
+        }
+        self.leave_mocap();
+        self.stop_flight();
+        self.stop_settle();
+        self.measuring = None;
+        self.waiting.clear();
+        self.pause(false);
+        self.tab = SidebarTab::Feedback;
+        self.feedback_view = FeedbackView::Fixes;
+        self.active_fix_id = Some(fix.id.clone());
+        self.set_active_note(None);
+
+        if fix.scene != self.scene_name() {
+            if let Some(index) = self.scenes.iter().position(|s| s.name == fix.scene) {
+                self.pending_fix_jump = Some(PendingFixJump { fix_id: fix.id, reply: false });
+                self.open_scene_for_fix(index);
+            } else {
+                self.status = format!("Scène {} niet gevonden", fix.scene);
+            }
+            return;
+        }
+
+        let Some(plan) = &self.plan else { return };
+        let target = fix.anchor.resolve(plan);
+        // Always show the new build's real camera, never an old note's camera override.
+        self.show_original = !self.proposal_at(target).is_empty();
+        self.replay = None;
+        self.show_time(target);
+        self.active_area = None;
+        self.send_draw(target, true);
+        if !self.dirty {
+            self.status = format!("Fix in {}", fix.scene);
+        }
+    }
+
+    pub fn step_fix(&mut self, delta: isize) {
+        let ids: Vec<String> = self.visible_fixes(true).into_iter().map(|f| f.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let next = match self.active_fix_id.as_deref().and_then(|id| ids.iter().position(|it| it == id)) {
+            Some(pos) => ((pos as isize + delta).rem_euclid(ids.len() as isize)) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    ids.len() - 1
+                }
+            }
+        };
+        self.jump_to_fix(&ids[next]);
+    }
+
+    pub fn accept_fix(&mut self, id: &str) {
+        self.fix_store.statuses.insert(id.to_string(), FixStatus::Accepted);
+        if self.persist_fix_store() {
+            self.status = "Fix afgevinkt".into();
+        }
+    }
+
+    pub fn accept_all_open_fixes(&mut self) {
+        let ids: Vec<String> = self.visible_fixes(true).into_iter().map(|f| f.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let count = ids.len();
+        for id in ids {
+            self.fix_store.statuses.insert(id, FixStatus::Accepted);
+        }
+        if self.persist_fix_store() {
+            self.status = if count == 1 { "1 fix afgevinkt".into() } else { format!("{count} fixes afgevinkt") };
+        }
+    }
+
+    pub fn reopen_fix(&mut self, id: &str) {
+        self.fix_store.statuses.remove(id);
+        if self.persist_fix_store() {
+            self.status = "Fix heropend".into();
+        }
+    }
+
+    /// Create a follow-up note replying directly to `id`, preserving the prior fix context for `Kopieer alles`.
+    pub fn reply_to_fix(&mut self, id: &str, tx: &mut Tx) {
+        let Some(fix) = self.fixes.iter().find(|f| f.id == id).cloned() else { return };
+        if self.mocap.is_busy() {
+            return;
+        }
+        if fix.scene != self.scene_name() {
+            if let Some(index) = self.scenes.iter().position(|s| s.name == fix.scene) {
+                self.tab = SidebarTab::Feedback;
+                self.feedback_view = FeedbackView::Fixes;
+                self.active_fix_id = Some(fix.id.clone());
+                self.pending_fix_jump = Some(PendingFixJump { fix_id: fix.id, reply: true });
+                self.open_scene_for_fix(index);
+            } else {
+                self.status = format!("Scène {} niet gevonden", fix.scene);
+            }
+            return;
+        }
+        let Some(plan) = &self.plan else { return };
+        let target = if self.active_fix_id.as_deref() == Some(id) { self.frame } else { fix.anchor.resolve(plan) };
+        let original_note = fix.note_id.as_deref().and_then(|nid| self.note_by_id(nid)).map(|n| n.text.clone()).filter(|t| !t.trim().is_empty());
+        let reply = FixReply { fix_id: fix.id.clone(), commit: fix.commit.clone(), summary: fix.summary.clone(), original_note };
+        self.fix_store.statuses.insert(fix.id.clone(), FixStatus::Replied);
+        self.persist_fix_store();
+        self.active_fix_id = Some(fix.id);
+        self.add_note_with_reply(target, target, self.active_area, Some(reply), tx);
+    }
+
+    pub fn paste_fixes(&mut self, tx: &mut Tx) {
+        self.status = "Klembord lezen…".into();
+        tx.read_clipboard(|s: &mut Self, content, _| {
+            s.import_pasted_fixes(content.text());
+        });
+    }
+
+    pub fn import_pasted_fixes(&mut self, text: &str) -> usize {
+        let parsed = parse_pasted_fixes(text, self.scene_name());
+        if parsed.is_empty() {
+            self.status = "Geen Regie-Fix regels op het klembord".into();
+            return 0;
+        }
+        let existing: HashSet<String> = self.fixes.iter().map(|f| f.id.clone()).collect();
+        let mut added = Vec::new();
+        for entry in parsed {
+            if !existing.contains(&entry.id) && !added.iter().any(|it: &FixEntry| it.id == entry.id) {
+                added.push(entry);
+            }
+        }
+        let count = added.len();
+        if count == 0 {
+            self.status = "Deze fixes staan er al in".into();
+            return 0;
+        }
+        let first_id = added[0].id.clone();
+        // Newest pasted items appear first.
+        added.append(&mut self.fix_store.pasted);
+        self.fix_store.pasted = added;
+        self.persist_fix_store();
+        self.reload_fixes();
+        self.tab = SidebarTab::Feedback;
+        self.feedback_view = FeedbackView::Fixes;
+        self.active_fix_id = Some(first_id);
+        self.status = if count == 1 { "1 fix geplakt".into() } else { format!("{count} fixes geplakt") };
+        count
     }
 
     pub fn persist(&mut self) -> bool {
