@@ -1040,16 +1040,31 @@ mod tests {
         assert_eq!(rt.state.pending_fix_jump.as_ref().map(|j| j.fix_id.as_str()), Some(second_fix_id.as_str()));
         assert!(!rt.state.autoplay, "navigating to a fix must clear pending autoplay");
 
-        // Escape cancels a queued cross-scene reply so it does not fire once the scene loads.
+        // Escape cancels a queued fix jump and clears active_fix_id so a subsequent reply resolves the anchor instead of frame 0.
+        rt.state.active_fix_id = Some(second_fix_id.clone());
         rt.state.pending_fix_jump = Some(app::PendingFixJump { fix_id: second_fix_id.clone(), reply: true });
         rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
         rt.frame(1.50);
         assert!(rt.state.pending_fix_jump.is_none(), "Escape must cancel a queued fix jump or reply");
+        assert!(rt.state.active_fix_id.is_none(), "cancelling a queued jump must clear active_fix_id");
 
-        // Entering Mocap also cancels any queued fix jump.
+        // Now restore plan at frame 0 and reply directly to `second_fix_id` (`hello +5f` = 5): must capture frame 5, not 0.
+        rt.state.open_current_scene();
+        for i in 0..8 {
+            rt.frame(1.60 + i as f64 * 0.016);
+        }
+        assert_eq!(rt.state.frame, 0);
+        rt.update(|s, tx| s.reply_to_fix(&second_fix_id, tx));
+        assert_eq!(rt.state.pending_note.as_ref().map(|p| p.start), Some(5));
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.80);
+
+        // Entering Mocap also cancels any queued fix jump and clears active_fix_id.
+        rt.state.active_fix_id = Some(second_fix_id.clone());
         rt.state.pending_fix_jump = Some(app::PendingFixJump { fix_id: second_fix_id, reply: true });
         rt.state.set_tab(app::SidebarTab::Mocap);
         assert!(rt.state.pending_fix_jump.is_none(), "entering Mocap must cancel a queued fix jump or reply");
+        assert!(rt.state.active_fix_id.is_none(), "entering Mocap must clear active_fix_id for cancelled jump");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -604,7 +604,7 @@ fn extract_story_diff_scenes(diff: &str) -> BTreeMap<String, Option<String>> {
 fn detect_yarn_beat(line: &str) -> Option<String> {
     if let Some(idx) = line.find("#line:") {
         let rest = &line[idx + "#line:".len()..];
-        let token: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).collect();
+        let token: String = rest.chars().take_while(|c| !c.is_whitespace() && !matches!(c, '#' | '<' | '>' | '"' | '\'')).collect();
         if !token.is_empty() {
             return Some(token);
         }
