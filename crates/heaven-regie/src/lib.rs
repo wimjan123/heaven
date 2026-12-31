@@ -127,9 +127,7 @@ pub fn run(host: &Host, mut config: Config) -> Result<()> {
             false
         })
         .on_close(|s: &mut RegieApp, _| {
-            if s.dirty {
-                s.persist();
-            }
+            s.flush_notes();
             s.mocap.quit(s.frame);
             s.audio.clear();
             s.backend.shutdown();
@@ -147,6 +145,8 @@ pub fn run(host: &Host, mut config: Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    mod review;
+
     use std::collections::VecDeque;
     use std::sync::Arc;
 

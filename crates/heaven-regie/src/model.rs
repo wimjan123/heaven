@@ -438,9 +438,9 @@ pub struct Note {
 }
 
 #[derive(Serialize, Deserialize)]
-struct BookFile {
+struct BookFile<T> {
     version: u32,
-    notes: Vec<Note>,
+    notes: T,
 }
 
 pub fn timecode(frame: u32, fps: u32) -> String {
@@ -505,14 +505,18 @@ pub fn read_notes(path: &Path) -> Result<Vec<Note>> {
         return Ok(Vec::new());
     }
     let text = fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))?;
-    let file: BookFile = serde_json::from_str(&text).with_context(|| format!("invalid notes in {}", path.display()))?;
+    let file: BookFile<Vec<Note>> = serde_json::from_str(&text).with_context(|| format!("invalid notes in {}", path.display()))?;
     ensure!(file.version == 1, "Onbekend formaat in {}", path.display());
     Ok(file.notes)
 }
 
 pub fn save_notes(path: &Path, notes: &[Note]) -> Result<()> {
+    save_json(path, &BookFile { version: 1, notes })
+}
+
+pub(crate) fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension("tmp");
-    let body = serde_json::to_string_pretty(&BookFile { version: 1, notes: notes.to_vec() })? + "\n";
+    let body = serde_json::to_string_pretty(value)? + "\n";
     fs::write(&tmp, body).with_context(|| format!("could not write {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))?;
     Ok(())

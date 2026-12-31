@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::model::{PlanSummary, timecode};
+use crate::model::{PlanSummary, save_json, timecode};
 
 const STORE_VERSION: u32 = 1;
 const GIT_LOG_LIMIT: &str = "200";
@@ -143,7 +143,7 @@ impl FixEntry {
     }
 }
 
-/// Local review statuses + pasted fixes stored in `Saved/Regie/seen_fixes.json`.
+/// Local review statuses + pasted fixes stored in `Saved/Regie/.seen_fixes.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FixStore {
     #[serde(default = "store_version")]
@@ -175,11 +175,7 @@ pub fn read_fix_store(path: &Path) -> Result<FixStore> {
 }
 
 pub fn save_fix_store(path: &Path, store: &FixStore) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    let body = serde_json::to_string_pretty(store)? + "\n";
-    fs::write(&tmp, body).with_context(|| format!("could not write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))?;
-    Ok(())
+    save_json(path, store)
 }
 
 /// Parse an anchor string such as `door +14f`, `door +14f (beeld 120)`, `beeld 420`, `f420`, or `00:01:12`.
