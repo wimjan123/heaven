@@ -5,6 +5,7 @@ pub mod app;
 pub mod audio;
 mod bench;
 pub mod engine;
+pub mod fixes;
 pub mod mocap;
 pub mod model;
 pub mod view;
@@ -195,14 +196,10 @@ mod tests {
     }
 
     impl RenderBackend for MockBackend {
-        fn open_scene(&mut self, generation: u64, _scene: &str) {
-            self.events.push_back(RenderEvent::Ready {
-                generation,
-                plan: self.plan.clone(),
-                audio: None,
-                audio_error: Some("silent".into()),
-                audio_pending: false,
-            });
+        fn open_scene(&mut self, generation: u64, scene: &str) {
+            let mut plan = self.plan.clone();
+            plan.scene = scene.to_string();
+            self.events.push_back(RenderEvent::Ready { generation, plan, audio: None, audio_error: Some("silent".into()), audio_pending: false });
         }
 
         fn request_draw(&mut self, req: DrawRequest) {
@@ -742,6 +739,333 @@ mod tests {
         rt.state.set_tab(app::SidebarTab::Camera);
         assert!(rt.state.live_at(0).is_none());
         rt.state.mocap.quit(0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bulk_delete_and_batch_undo_work_with_select_mode_and_modifiers() {
+        let (dir, mut rt) = open_app("bulk-delete");
+        for (frame, text) in [(10, "Eerste"), (40, "Tweede"), (80, "Derde"), (110, "Vierde")] {
+            rt.state.seek(frame, true);
+            rt.frame(0.016);
+            rt.key(KeyEvent { key: Key::Text("m".into()), mods: Mods::default() });
+            rt.frame(0.016);
+            rt.frame(0.016);
+            rt.state.editor.text = text.into();
+            rt.frame(0.016);
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.entries().len(), 4);
+        let notes = rt.state.entries().to_vec();
+
+        // Enter select mode, Ctrl+click first, Shift+click third -> selects 0..=2 without seeking.
+        rt.state.seek(110, true);
+        rt.frame(0.016);
+        rt.state.click_note(&notes[0], Mods { ctrl: true, ..Mods::default() });
+        rt.state.click_note(&notes[2], Mods { shift: true, ..Mods::default() });
+        rt.frame(0.016);
+        assert!(rt.state.is_selecting());
+        assert_eq!(rt.state.selected_notes.len(), 3);
+        assert_eq!(rt.state.frame, 110, "selecting notes must not seek or render");
+
+        // Delete selected notes via UI button -> removes 3 at once, leaves 1.
+        rt.click("btn-delete-selected");
+        rt.frame(0.016);
+        assert_eq!(rt.state.entries().len(), 1);
+        assert_eq!(rt.state.entries()[0].text, "Vierde");
+        assert!(!rt.state.is_selecting());
+
+        // Single Undo restores all 3 deleted notes at once.
+        rt.click("btn-undo");
+        rt.frame(0.016);
+        assert_eq!(rt.state.entries().len(), 4);
+
+        // Select all via button and delete with Delete key.
+        rt.click("btn-select-mode");
+        rt.frame(0.016);
+        rt.click("btn-select-all");
+        rt.frame(0.016);
+        assert_eq!(rt.state.selected_notes.len(), 4);
+        rt.key(KeyEvent { key: Key::Delete, mods: Mods::default() });
+        rt.frame(0.016);
+        assert_eq!(rt.state.entries().len(), 0);
+        rt.state.restore_deleted_note();
+        rt.frame(0.016);
+        assert_eq!(rt.state.entries().len(), 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fixes_jump_across_scenes_avoid_old_camera_override_paste_and_reply() {
+        let dir = std::env::temp_dir().join(format!("heaven-regie-fixes-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let surface = NativeSurface::new();
+        let backend = Box::new(MockBackend::new(surface.clone()));
+        let config = Config {
+            game: "Sample".into(),
+            film_command: "sample film".into(),
+            scenes: vec![SceneInfo { name: "Take".into(), lines: BTreeMap::new() }, SceneInfo { name: "Second".into(), lines: BTreeMap::new() }],
+            initial: Some("Take".into()),
+            prepare_scene: Vec::new(),
+            rune_args: Vec::new(),
+        };
+        let state = RegieApp::new(dir.clone(), dir.clone(), config, surface, backend, AudioPlayer::silent()).unwrap();
+        let mut rt = Runtime::new(state, view::view, (1280.0, 760.0), Env::new(true, 1.0));
+        rt.poll = Some(|s, now, tx| s.poll(now, tx));
+        rt.on_key = Some(|s, ev, tx| s.on_key_down(ev, tx));
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.state.is_ready());
+
+        // Create a note with a camera override on shot 2 (frame 40 -> beat `door` starts at 32, so +10f = 42).
+        rt.state.seek(42, true);
+        rt.frame(0.016);
+        rt.state.step_camera_field(Adjustment { right: 0.75, ..Default::default() });
+        rt.frame(0.016);
+        rt.key(KeyEvent { key: Key::Text("m".into()), mods: Mods::default() });
+        rt.frame(0.016);
+        rt.frame(0.016);
+        rt.state.editor.text = "Camera staat te ver links.".into();
+        rt.frame(0.016);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.016);
+        let orig_note_id = rt.state.entries()[0].id.clone();
+
+        // Paste two fixes via clipboard (one linked to orig_note_id in Take, one in Second).
+        let clip_text = format!(
+            "Regie-Fix: Take | door +10f | Camera 20 cm naar rechts gezet [note:{orig_note_id}]\n\
+             Regie-Fix: Second | hello +12f | Licht op het gezicht verhoogd"
+        );
+        clipboard.set_text(&clip_text);
+        rt.click("subtab-fixes");
+        rt.frame(0.016);
+        rt.click("btn-paste-fixes");
+        rt.frame(0.032);
+        rt.frame(0.048);
+        assert_eq!(rt.state.open_fix_count(), 2);
+        assert_eq!(rt.state.open_fix_count_for_scene("Take"), 1);
+        assert_eq!(rt.state.open_fix_count_for_scene("Second"), 1);
+
+        // Linked note can be bulk-selected via `Selecteer gefixte`.
+        assert!(rt.state.fixed_note_ids_in_scene().contains(&orig_note_id));
+        rt.state.select_fixed_notes();
+        assert_eq!(rt.state.selected_notes.len(), 1);
+        rt.state.clear_selection();
+
+        // Jump to fix in Take: resolves `door +10f` = 42 and shows original camera (NOT the old 0.75m override).
+        let take_fix_id = rt.state.fixes.iter().find(|f| f.scene == "Take").unwrap().id.clone();
+        let second_fix_id = rt.state.fixes.iter().find(|f| f.scene == "Second").unwrap().id.clone();
+        rt.state.jump_to_fix(&take_fix_id);
+        rt.frame(0.064);
+        assert_eq!(rt.state.frame, 42);
+        assert_eq!(rt.state.displayed_camera, Adjustment::default(), "jumping to a fix must show the new build's camera");
+
+        // Reply to fix: marks fix Replied, creates a follow-up note with `reply_to` context.
+        rt.click(&format!("fix-reply-{take_fix_id}"));
+        rt.frame(0.080);
+        rt.frame(0.096);
+        assert_eq!(rt.state.fix_status(&take_fix_id), Some(fixes::FixStatus::Replied));
+        assert_eq!(rt.state.entries().len(), 2);
+        let reply_note = rt.state.active_note().expect("reply note active");
+        let reply = reply_note.reply_to.as_ref().expect("reply_to set");
+        assert_eq!(reply.summary, "Camera 20 cm naar rechts gezet");
+        assert_eq!(reply.original_note.as_deref(), Some("Camera staat te ver links."));
+        rt.state.editor.text = "Nog iets te ver rechts.".into();
+        rt.frame(0.112);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.128);
+
+        // `Kopieer alles` includes the reply context and note_id.
+        rt.click("copy-all");
+        rt.frame(0.144);
+        rt.frame(0.160);
+        let copied = rt.state.last_clipboard.as_deref().unwrap();
+        assert!(copied.contains("Reactie op eerdere fix: \"Camera 20 cm naar rechts gezet\""));
+        assert!(copied.contains("Nog iets te ver rechts."));
+
+        // Jump to fix in Second: automatically switches scene and seeks to `hello +12f` = 12.
+        rt.state.jump_to_fix(&second_fix_id);
+        rt.frame(0.176);
+        rt.frame(0.192);
+        assert_eq!(rt.state.scene_name(), "Second");
+        assert_eq!(rt.state.frame, 12);
+
+        // Accept and reopen persist to `.seen_fixes.json`.
+        rt.state.accept_fix(&second_fix_id);
+        assert_eq!(rt.state.open_fix_count(), 0);
+        let reloaded = fixes::read_fix_store(&dir.join(fixes::FIX_STORE_FILE)).unwrap();
+        assert_eq!(reloaded.statuses.get(&second_fix_id), Some(&fixes::FixStatus::Accepted));
+        rt.state.reopen_fix(&second_fix_id);
+        assert_eq!(rt.state.open_fix_count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_regressions_empty_selection_delete_overlapping_pin_direct_reply_interrupted_reply_and_store_errors() {
+        let dir = std::env::temp_dir().join(format!("heaven-regie-review-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Unsupported fix-store version must fail loudly instead of silently overwriting on startup.
+        fs::write(dir.join(fixes::FIX_STORE_FILE), r#"{"version":99,"statuses":{},"pasted":[]}"#).unwrap();
+        let surface = NativeSurface::new();
+        let bad_cfg = Config {
+            game: "Sample".into(),
+            film_command: "sample film".into(),
+            scenes: vec![SceneInfo { name: "Take".into(), lines: BTreeMap::new() }],
+            initial: Some("Take".into()),
+            prepare_scene: Vec::new(),
+            rune_args: Vec::new(),
+        };
+        assert!(
+            RegieApp::new(dir.clone(), dir.clone(), bad_cfg.clone(), surface.clone(), Box::new(MockBackend::new(surface.clone())), AudioPlayer::silent())
+                .is_err()
+        );
+        fs::remove_file(dir.join(fixes::FIX_STORE_FILE)).unwrap();
+
+        // 2. Build runtime with ProgressiveMockBackend so captures can be interrupted mid-settle.
+        let backend = Box::new(ProgressiveMockBackend { inner: MockBackend::new(surface.clone()), settle_step: 0, total_extra: 2 });
+        let state = RegieApp::new(dir.clone(), dir.clone(), bad_cfg, surface, backend, AudioPlayer::silent()).unwrap();
+        let mut rt = Runtime::new(state, view::view, (1280.0, 760.0), Env::new(true, 1.0));
+        rt.poll = Some(|s, now, tx| s.poll(now, tx));
+        rt.on_key = Some(|s, ev, tx| s.on_key_down(ev, tx));
+        for i in 0..8 {
+            rt.frame(i as f64 * 0.016);
+        }
+        assert!(rt.state.is_ready() && rt.state.displayed_settled);
+
+        // Create two notes sharing the exact same start frame (frame 20), plus a range note covering 20..80 with camera+area.
+        rt.state.seek(20, true);
+        for i in 8..16 {
+            rt.frame(i as f64 * 0.016);
+        }
+        rt.state.step_camera_field(Adjustment { right: 0.9, ..Default::default() });
+        for i in 16..24 {
+            rt.frame(i as f64 * 0.016);
+        }
+        rt.update(|s, tx| s.add_note(20, 80, Some([0.1, 0.1, 0.5, 0.5]), tx));
+        for i in 24..32 {
+            rt.frame(i as f64 * 0.016);
+        }
+        rt.state.editor.text = "Alpha".into();
+        rt.frame(0.55);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.57);
+        rt.update(|s, tx| s.add_note(20, 20, None, tx));
+        for i in 36..44 {
+            rt.frame(i as f64 * 0.016);
+        }
+        rt.state.editor.text = "Beta".into();
+        rt.frame(0.75);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.77);
+        let original_order: Vec<String> = rt.state.entries().iter().map(|n| n.text.clone()).collect();
+        assert_eq!(original_order, vec!["Alpha", "Beta"]);
+
+        // Empty selection mode: Selecteer -> Alles -> Geen -> Delete must NOT delete the active note.
+        rt.click("btn-select-mode");
+        rt.frame(0.80);
+        rt.click("btn-select-all");
+        rt.frame(0.82);
+        rt.click("btn-select-all");
+        rt.frame(0.84);
+        assert!(rt.state.select_mode && rt.state.selected_notes.is_empty());
+        rt.key(KeyEvent { key: Key::Delete, mods: Mods::default() });
+        rt.frame(0.86);
+        assert_eq!(rt.state.entries().len(), 2, "Delete in empty select mode must not remove the active note");
+
+        // Batch delete & undo preserves exact order of notes sharing the same start frame.
+        rt.click("btn-select-all");
+        rt.frame(0.88);
+        rt.click("btn-delete-selected");
+        rt.frame(0.90);
+        assert_eq!(rt.state.entries().len(), 0);
+        rt.click("btn-undo");
+        rt.frame(0.92);
+        let restored_order: Vec<String> = rt.state.entries().iter().map(|n| n.text.clone()).collect();
+        assert_eq!(restored_order, original_order);
+
+        // Select the first range note (20..80, has camera + area), then paste a fix at `door +10f` (= 42, inside 20..80!).
+        let first_note = rt.state.entries()[0].clone();
+        rt.state.select_note(&first_note);
+        for i in 60..68 {
+            rt.frame(i as f64 * 0.016);
+        }
+        assert!(rt.state.active_area.is_some());
+        assert_eq!(rt.state.import_pasted_fixes("Regie-Fix: Take | door +10f | Camera bijgesteld"), 1);
+        let fix_id = rt.state.fixes[0].id.clone();
+        rt.frame(1.10);
+
+        // Direct reply immediately after paste (without jumping first): must target frame 42, clear old area, and NOT mark Replied if interrupted!
+        rt.click(&format!("fix-reply-{fix_id}"));
+        assert!(rt.state.pending_note.is_some());
+        let pending = rt.state.pending_note.as_ref().unwrap();
+        assert_eq!(pending.start, 42, "direct reply after paste must target the fix frame, not the previous frame");
+        assert_eq!(pending.camera, Adjustment::default(), "direct reply must use the new build's camera");
+        assert!(pending.area.is_none(), "direct reply must not inherit the previous note's area");
+        assert_eq!(rt.state.fix_status(&fix_id), None, "fix must not be marked Replied before capture finishes");
+
+        // Interrupt capture with Escape -> fix stays Open and no note is added.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.15);
+        assert!(rt.state.pending_note.is_none());
+        assert_eq!(rt.state.fix_status(&fix_id), None);
+        assert_eq!(rt.state.entries().len(), 2);
+
+        // Timeline click on mint fix diamond at frame 42 (inside note's 20..80 range!) opens the fix, not the note.
+        let fix_x = rt.state.timeline_x(42.0, 1252.0) + 14.0;
+        rt.pointer_down(fix_x, 660.0);
+        rt.pointer_up(fix_x, 660.0);
+        for i in 75..83 {
+            rt.frame(i as f64 * 0.016);
+        }
+        assert_eq!(rt.state.feedback_view, app::FeedbackView::Fixes);
+        assert_eq!(rt.state.active_fix_id.as_deref(), Some(fix_id.as_str()));
+        assert_eq!(rt.state.frame, 42);
+        assert_eq!(rt.state.displayed_camera, Adjustment::default());
+
+        // Overlapping fix jump while a scene is still loading replaces the queued jump instead of leaving the old one.
+        rt.state.import_pasted_fixes("Regie-Fix: Take | hello +5f | Tweede fix");
+        let second_fix_id = rt.state.fixes[0].id.clone();
+        rt.state.plan = None;
+        rt.state.autoplay = true;
+        rt.state.pending_fix_jump = Some(app::PendingFixJump { fix_id: fix_id.clone(), reply: false });
+        rt.state.jump_to_fix(&second_fix_id);
+        assert_eq!(rt.state.pending_fix_jump.as_ref().map(|j| j.fix_id.as_str()), Some(second_fix_id.as_str()));
+        assert!(!rt.state.autoplay, "navigating to a fix must clear pending autoplay");
+
+        // Escape cancels a queued fix jump and clears active_fix_id so a subsequent reply resolves the anchor instead of frame 0.
+        rt.state.active_fix_id = Some(second_fix_id.clone());
+        rt.state.pending_fix_jump = Some(app::PendingFixJump { fix_id: second_fix_id.clone(), reply: true });
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.50);
+        assert!(rt.state.pending_fix_jump.is_none(), "Escape must cancel a queued fix jump or reply");
+        assert!(rt.state.active_fix_id.is_none(), "cancelling a queued jump must clear active_fix_id");
+
+        // Now restore plan at frame 0 and reply directly to `second_fix_id` (`hello +5f` = 5): must capture frame 5, not 0.
+        rt.state.open_current_scene();
+        for i in 0..8 {
+            rt.frame(1.60 + i as f64 * 0.016);
+        }
+        assert_eq!(rt.state.frame, 0);
+        rt.update(|s, tx| s.reply_to_fix(&second_fix_id, tx));
+        assert_eq!(rt.state.pending_note.as_ref().map(|p| p.start), Some(5));
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.80);
+
+        // Entering Mocap also cancels any queued fix jump and clears active_fix_id.
+        rt.state.active_fix_id = Some(second_fix_id.clone());
+        rt.state.pending_fix_jump = Some(app::PendingFixJump { fix_id: second_fix_id, reply: true });
+        rt.state.set_tab(app::SidebarTab::Mocap);
+        assert!(rt.state.pending_fix_jump.is_none(), "entering Mocap must cancel a queued fix jump or reply");
+        assert!(rt.state.active_fix_id.is_none(), "entering Mocap must clear active_fix_id for cancelled jump");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

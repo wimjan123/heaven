@@ -11,9 +11,10 @@ use std::{
 
 use heaven_regie::{
     Adjustment, Config, PlanSummary, SceneInfo, ShotInfo,
-    app::{RegieApp, SidebarTab},
+    app::{FeedbackView, RegieApp, SidebarTab},
     audio::AudioPlayer,
     engine::{DrawRequest, RenderBackend, RenderEvent},
+    fixes::{FixAnchor, FixEntry, FixSource, FixStatus},
     mocap::{
         Mocap,
         store::{FaceFile, Take},
@@ -144,7 +145,10 @@ fn build_state() -> RegieApp {
     let config = Config {
         game: "Heaven Preview".into(),
         film_command: "film".into(),
-        scenes: vec![SceneInfo { name: "Opening".into(), lines: BTreeMap::from([("greeting".into(), "A   Welcome to the stage.".into())]) }],
+        scenes: vec![
+            SceneInfo { name: "Opening".into(), lines: BTreeMap::from([("greeting".into(), "A   Welcome to the stage.".into())]) },
+            SceneInfo { name: "Courtyard".into(), lines: BTreeMap::new() },
+        ],
         initial: Some("Opening".into()),
         prepare_scene: Vec::new(),
         rune_args: Vec::new(),
@@ -157,13 +161,61 @@ fn build_state() -> RegieApp {
     app.loading_message.clear();
     app.status = "Lokaal opgeslagen".into();
     app.show_time(600);
-    let mut note = make_note(&plan, 600, 900, shot, Adjustment::default(), Some([0.22, 0.24, 0.34, 0.32]));
+    let mut note = make_note(&plan, 600, 900, shot.clone(), Adjustment::default(), Some([0.22, 0.24, 0.34, 0.32]));
     note.text = "Licht iets warmer en camera iets lager.".into();
     let id = note.id.clone();
     save_annotated_png(&dir.join(format!("{id}.png")), note.shot.size, &pixels, note.area).unwrap();
-    app.book.insert("Opening".into(), vec![note]);
+    let mut note2 = make_note(&plan, 1120, 1120, shot, Adjustment::default(), None);
+    note2.text = "Ze kijkt net naast de camera tijdens de begroeting.".into();
+    let id2 = note2.id.clone();
+    save_annotated_png(&dir.join(format!("{id2}.png")), note2.shot.size, &pixels, None).unwrap();
+    app.book.insert("Opening".into(), vec![note, note2]);
+    app.fixes = vec![
+        FixEntry {
+            id: "git:9a3f12b:0".into(),
+            scene: "Opening".into(),
+            anchor: FixAnchor { beat: Some("approach".into()), offset: 180, frame: Some(600), timecode: None, label: "approach +180f".into() },
+            summary: "Licht op het gezicht iets warmer gezet en camera 15 cm lager geplaatst.".into(),
+            note_id: Some(id.clone()),
+            commit: Some("9a3f12b44e01".into()),
+            date: Some("2026-12-31T09:40:00+01:00".into()),
+            source: FixSource::Trailer,
+        },
+        FixEntry {
+            id: "git:7c01de4:0".into(),
+            scene: "Courtyard".into(),
+            anchor: FixAnchor { beat: Some("gate".into()), offset: 24, frame: Some(240), timecode: None, label: "gate +24f".into() },
+            summary: "Hand zakt niet meer door de leuning bij het openen.".into(),
+            note_id: None,
+            commit: Some("7c01de481122".into()),
+            date: Some("2026-12-31T09:15:00+01:00".into()),
+            source: FixSource::Trailer,
+        },
+        FixEntry {
+            id: "git:4f10aa9:0".into(),
+            scene: "Opening".into(),
+            anchor: FixAnchor { beat: Some("establishing".into()), offset: 30, frame: Some(30), timecode: None, label: "establishing +30f".into() },
+            summary: "Overgang van openingsshot vloeiender gemaakt.".into(),
+            note_id: None,
+            commit: Some("4f10aa998877".into()),
+            date: Some("2026-12-30T18:10:00+01:00".into()),
+            source: FixSource::Trailer,
+        },
+    ];
+    app.fix_store.statuses.insert("git:4f10aa9:0".into(), FixStatus::Accepted);
     app.set_active_note(Some(id));
     app
+}
+
+fn scene_select(app: &mut RegieApp) {
+    app.feedback_view = FeedbackView::Notes;
+    app.select_fixed_notes();
+}
+
+fn scene_fixes(app: &mut RegieApp) {
+    app.feedback_view = FeedbackView::Fixes;
+    app.active_fix_id = Some("git:9a3f12b:0".into());
+    app.active_area = None;
 }
 
 fn scene_camera(app: &mut RegieApp) {
@@ -191,7 +243,7 @@ fn scene_mocap(app: &mut RegieApp) {
 fn main() {
     let spec = AppSpec {
         min_size: Some((1020.0, 660.0)),
-        scenes: &[("camera", scene_camera), ("mocap", scene_mocap)],
+        scenes: &[("select", scene_select), ("fixes", scene_fixes), ("camera", scene_camera), ("mocap", scene_mocap)],
         setup: Some(|s: &mut RegieApp, waker| s.setup(waker)),
         poll: Some(|s: &mut RegieApp, now, tx| s.poll(now, tx)),
         on_key: Some(|s: &mut RegieApp, ev, tx| s.on_key_down(ev, tx)),
