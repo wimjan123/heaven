@@ -161,10 +161,18 @@ impl Read {
 impl Place {
     /// `data` is the folder with BuildData.
     pub fn open(gpu: &mut Gpu, renderer: &mut Renderer, library: &mut Library, map: &str, data: &Path) -> Result<Self> {
+        let _span = heaven_asset::trace::span_detail("place", "place.open", || map.to_owned());
         let (store, own) = (library.store.clone(), library.own.clone());
         let (data, name, baked) = (data.to_owned(), map.to_owned(), Baked::default());
-        let (read, live) = Live::open(move || Read::open(&store, &own, &data, &name, &baked))?;
-        Ok(Self { live: Some(live), ..Self::stand_up(gpu, renderer, library, map, Arc::new(read))? })
+        let (read, live) = {
+            let _s = heaven_asset::trace::span("place", "place.read_open");
+            Live::open(move || Read::open(&store, &own, &data, &name, &baked))?
+        };
+        let stood = {
+            let _s = heaven_asset::trace::span("place", "place.stand_up");
+            Self::stand_up(gpu, renderer, library, map, Arc::new(read))?
+        };
+        Ok(Self { live: Some(live), ..stood })
     }
 
     /// A place with nothing in it, for as long as nobody can read what it should be.

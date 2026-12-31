@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod audio;
+mod bench;
 pub mod engine;
 pub mod fixes;
 pub mod mocap;
@@ -64,22 +65,42 @@ impl FolderLock {
 
 /// Launch the native Rune Regie desktop workspace in-process against `host`.
 pub fn run(host: &Host, mut config: Config) -> Result<()> {
+    let process_start = std::time::Instant::now();
+    heaven_asset::trace::init();
+    let _span_run = heaven_asset::trace::span("regie", "regie.run");
     if config.scenes.is_empty() {
+        let _s = heaven_asset::trace::span("regie", "regie.discover_scenes");
         config.scenes = discover_scenes(&host.root);
     }
     if config.scenes.is_empty() {
         bail!("Geen scènes gevonden in {}", host.root.join("BuildData/Story").display());
     }
     let folder = host.root.join("Saved/Regie");
-    let _lock = FolderLock::acquire(&folder)?;
+    let _lock = {
+        let _s = heaven_asset::trace::span("regie", "regie.folder_lock");
+        FolderLock::acquire(&folder)?
+    };
 
     let surface = NativeSurface::new();
-    let backend = Box::new(GpuBackend::spawn(host.clone(), surface.clone(), config.prepare_scene.clone()));
-    let audio = AudioPlayer::open();
+    let backend = {
+        let _s = heaven_asset::trace::span("regie", "regie.spawn_backend");
+        Box::new(GpuBackend::spawn(host.clone(), surface.clone(), config.prepare_scene.clone()))
+    };
+    let audio = {
+        let _s = heaven_asset::trace::span("regie", "regie.audio_open");
+        AudioPlayer::open()
+    };
     let title = format!("Regie  /  {}", config.game);
     let rune_args = std::mem::take(&mut config.rune_args);
-    let mut state = RegieApp::new(host.root.clone(), folder, config, surface, backend, audio)?;
+    let mut state = {
+        let _s = heaven_asset::trace::span("regie", "regie.app_new");
+        RegieApp::new(host.root.clone(), folder, config, surface, backend, audio)?
+    };
+    if let Some(bench_path) = std::env::var_os("HEAVEN_REGIE_BENCH").filter(|it| !it.is_empty()) {
+        return bench::run_script(Path::new(&bench_path), state, process_start);
+    }
     if rune_args.iter().any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--video" | "--out" | "--strip")) {
+        let _s = heaven_asset::trace::span("regie", "regie.wait_initial_frame");
         state.wait_for_initial_frame(std::time::Duration::from_secs(180));
     }
 
@@ -112,6 +133,7 @@ pub fn run(host: &Host, mut config: Config) -> Result<()> {
             s.mocap.quit(s.frame);
             s.audio.clear();
             s.backend.shutdown();
+            heaven_asset::trace::flush();
         });
     if !rune_args.is_empty() {
         let mut argv = vec!["regie".to_string()];
@@ -119,6 +141,7 @@ pub fn run(host: &Host, mut config: Config) -> Result<()> {
         app = app.args(argv);
     }
     app.run();
+    heaven_asset::trace::flush();
     Ok(())
 }
 
@@ -176,7 +199,7 @@ mod tests {
         fn open_scene(&mut self, generation: u64, scene: &str) {
             let mut plan = self.plan.clone();
             plan.scene = scene.to_string();
-            self.events.push_back(RenderEvent::Ready { generation, plan, audio: None, audio_error: Some("silent".into()) });
+            self.events.push_back(RenderEvent::Ready { generation, plan, audio: None, audio_error: Some("silent".into()), audio_pending: false });
         }
 
         fn request_draw(&mut self, req: DrawRequest) {
@@ -200,6 +223,7 @@ mod tests {
                 shot: ShotInfo { frame: req.frame, size: [w, h], place: "Studio".into(), original: orig, view },
                 pixels: Arc::from(pixels),
                 distance: req.measure.map(|at| 4.0 + at[0]),
+                more_settle: 0,
             });
         }
 
@@ -871,13 +895,322 @@ mod tests {
         assert_eq!(rt.state.scene_name(), "Second");
         assert_eq!(rt.state.frame, 12);
 
-        // Accept and reopen persist to `seen_fixes.json`.
+        // Accept and reopen persist to `.seen_fixes.json`.
         rt.state.accept_fix(&second_fix_id);
         assert_eq!(rt.state.open_fix_count(), 0);
-        let reloaded = fixes::read_fix_store(&dir.join("seen_fixes.json")).unwrap();
+        let reloaded = fixes::read_fix_store(&dir.join(fixes::FIX_STORE_FILE)).unwrap();
         assert_eq!(reloaded.statuses.get(&second_fix_id), Some(&fixes::FixStatus::Accepted));
         rt.state.reopen_fix(&second_fix_id);
         assert_eq!(rt.state.open_fix_count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_regressions_empty_selection_delete_overlapping_pin_direct_reply_interrupted_reply_and_store_errors() {
+        let dir = std::env::temp_dir().join(format!("heaven-regie-review-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Unsupported fix-store version must fail loudly instead of silently overwriting on startup.
+        fs::write(dir.join(fixes::FIX_STORE_FILE), r#"{"version":99,"statuses":{},"pasted":[]}"#).unwrap();
+        let surface = NativeSurface::new();
+        let bad_cfg = Config {
+            game: "Sample".into(),
+            film_command: "sample film".into(),
+            scenes: vec![SceneInfo { name: "Take".into(), lines: BTreeMap::new() }],
+            initial: Some("Take".into()),
+            prepare_scene: Vec::new(),
+            rune_args: Vec::new(),
+        };
+        assert!(
+            RegieApp::new(dir.clone(), dir.clone(), bad_cfg.clone(), surface.clone(), Box::new(MockBackend::new(surface.clone())), AudioPlayer::silent())
+                .is_err()
+        );
+        fs::remove_file(dir.join(fixes::FIX_STORE_FILE)).unwrap();
+
+        // 2. Build runtime with ProgressiveMockBackend so captures can be interrupted mid-settle.
+        let backend = Box::new(ProgressiveMockBackend { inner: MockBackend::new(surface.clone()), settle_step: 0, total_extra: 2 });
+        let state = RegieApp::new(dir.clone(), dir.clone(), bad_cfg, surface, backend, AudioPlayer::silent()).unwrap();
+        let mut rt = Runtime::new(state, view::view, (1280.0, 760.0), Env::new(true, 1.0));
+        rt.poll = Some(|s, now, tx| s.poll(now, tx));
+        rt.on_key = Some(|s, ev, tx| s.on_key_down(ev, tx));
+        for i in 0..8 {
+            rt.frame(i as f64 * 0.016);
+        }
+        assert!(rt.state.is_ready() && rt.state.displayed_settled);
+
+        // Create two notes sharing the exact same start frame (frame 20), plus a range note covering 20..80 with camera+area.
+        rt.state.seek(20, true);
+        for i in 8..16 {
+            rt.frame(i as f64 * 0.016);
+        }
+        rt.state.step_camera_field(Adjustment { right: 0.9, ..Default::default() });
+        for i in 16..24 {
+            rt.frame(i as f64 * 0.016);
+        }
+        rt.update(|s, tx| s.add_note(20, 80, Some([0.1, 0.1, 0.5, 0.5]), tx));
+        for i in 24..32 {
+            rt.frame(i as f64 * 0.016);
+        }
+        rt.state.editor.text = "Alpha".into();
+        rt.frame(0.55);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.57);
+        rt.update(|s, tx| s.add_note(20, 20, None, tx));
+        for i in 36..44 {
+            rt.frame(i as f64 * 0.016);
+        }
+        rt.state.editor.text = "Beta".into();
+        rt.frame(0.75);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.77);
+        let original_order: Vec<String> = rt.state.entries().iter().map(|n| n.text.clone()).collect();
+        assert_eq!(original_order, vec!["Alpha", "Beta"]);
+
+        // Empty selection mode: Selecteer -> Alles -> Geen -> Delete must NOT delete the active note.
+        rt.click("btn-select-mode");
+        rt.frame(0.80);
+        rt.click("btn-select-all");
+        rt.frame(0.82);
+        rt.click("btn-select-all");
+        rt.frame(0.84);
+        assert!(rt.state.select_mode && rt.state.selected_notes.is_empty());
+        rt.key(KeyEvent { key: Key::Delete, mods: Mods::default() });
+        rt.frame(0.86);
+        assert_eq!(rt.state.entries().len(), 2, "Delete in empty select mode must not remove the active note");
+
+        // Batch delete & undo preserves exact order of notes sharing the same start frame.
+        rt.click("btn-select-all");
+        rt.frame(0.88);
+        rt.click("btn-delete-selected");
+        rt.frame(0.90);
+        assert_eq!(rt.state.entries().len(), 0);
+        rt.click("btn-undo");
+        rt.frame(0.92);
+        let restored_order: Vec<String> = rt.state.entries().iter().map(|n| n.text.clone()).collect();
+        assert_eq!(restored_order, original_order);
+
+        // Select the first range note (20..80, has camera + area), then paste a fix at `door +10f` (= 42, inside 20..80!).
+        let first_note = rt.state.entries()[0].clone();
+        rt.state.select_note(&first_note);
+        for i in 60..68 {
+            rt.frame(i as f64 * 0.016);
+        }
+        assert!(rt.state.active_area.is_some());
+        assert_eq!(rt.state.import_pasted_fixes("Regie-Fix: Take | door +10f | Camera bijgesteld"), 1);
+        let fix_id = rt.state.fixes[0].id.clone();
+        rt.frame(1.10);
+
+        // Direct reply immediately after paste (without jumping first): must target frame 42, clear old area, and NOT mark Replied if interrupted!
+        rt.click(&format!("fix-reply-{fix_id}"));
+        assert!(rt.state.pending_note.is_some());
+        let pending = rt.state.pending_note.as_ref().unwrap();
+        assert_eq!(pending.start, 42, "direct reply after paste must target the fix frame, not the previous frame");
+        assert_eq!(pending.camera, Adjustment::default(), "direct reply must use the new build's camera");
+        assert!(pending.area.is_none(), "direct reply must not inherit the previous note's area");
+        assert_eq!(rt.state.fix_status(&fix_id), None, "fix must not be marked Replied before capture finishes");
+
+        // Interrupt capture with Escape -> fix stays Open and no note is added.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.15);
+        assert!(rt.state.pending_note.is_none());
+        assert_eq!(rt.state.fix_status(&fix_id), None);
+        assert_eq!(rt.state.entries().len(), 2);
+
+        // Timeline click on mint fix diamond at frame 42 (inside note's 20..80 range!) opens the fix, not the note.
+        let fix_x = rt.state.timeline_x(42.0, 1252.0) + 14.0;
+        rt.pointer_down(fix_x, 660.0);
+        rt.pointer_up(fix_x, 660.0);
+        for i in 75..83 {
+            rt.frame(i as f64 * 0.016);
+        }
+        assert_eq!(rt.state.feedback_view, app::FeedbackView::Fixes);
+        assert_eq!(rt.state.active_fix_id.as_deref(), Some(fix_id.as_str()));
+        assert_eq!(rt.state.frame, 42);
+        assert_eq!(rt.state.displayed_camera, Adjustment::default());
+
+        // Overlapping fix jump while a scene is still loading replaces the queued jump instead of leaving the old one.
+        rt.state.import_pasted_fixes("Regie-Fix: Take | hello +5f | Tweede fix");
+        let second_fix_id = rt.state.fixes[0].id.clone();
+        rt.state.plan = None;
+        rt.state.pending_fix_jump = Some(app::PendingFixJump { fix_id: fix_id.clone(), reply: false });
+        rt.state.jump_to_fix(&second_fix_id);
+        assert_eq!(rt.state.pending_fix_jump.as_ref().map(|j| j.fix_id.as_str()), Some(second_fix_id.as_str()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct ProgressiveMockBackend {
+        inner: MockBackend,
+        settle_step: u8,
+        total_extra: u8,
+    }
+
+    impl RenderBackend for ProgressiveMockBackend {
+        fn open_scene(&mut self, generation: u64, scene: &str) {
+            self.settle_step = 0;
+            self.inner.open_scene(generation, scene);
+        }
+
+        fn request_draw(&mut self, req: DrawRequest) {
+            self.inner.requests.push(req.clone());
+            self.inner.seq += 1;
+            let more_settle = if req.still {
+                self.settle_step = 0;
+                self.total_extra
+            } else {
+                self.settle_step = self.settle_step.saturating_add(1);
+                0
+            };
+            // Encode settle step in the pixel color so the test can verify which frame was captured.
+            let shade = 40u8.saturating_add(self.settle_step.saturating_mul(80));
+            let [w, h] = [160u32, 90u32];
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            for px in pixels.chunks_exact_mut(4) {
+                px.copy_from_slice(&[shade, shade, shade, 255]);
+            }
+            let _ = self.inner.surface.push_bytes(
+                ByteFrame { width: w, height: h, format: Format::Rgbx, color: ColorInfo::default(), planes: [pixels.clone(), Vec::new()] },
+                self.inner.seq,
+            );
+            let orig =
+                CameraPose { eye: [1.0, 2.0, 3.0], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], fov: 75.0, lens: Some(LensPose { fstop: 8.0, focus: 2.0 }) };
+            self.inner.events.push_back(RenderEvent::Frame {
+                generation: req.generation,
+                request: Box::new(req.clone()),
+                shot: ShotInfo { frame: req.frame, size: [w, h], place: "Studio".into(), original: orig, view: orig },
+                pixels: Arc::from(pixels),
+                distance: None,
+                more_settle,
+            });
+        }
+
+        fn drain_events(&mut self) -> Vec<RenderEvent> {
+            self.inner.drain_events()
+        }
+
+        fn set_waker(&mut self, waker: rune::Waker) {
+            self.inner.set_waker(waker);
+        }
+
+        fn shutdown(&mut self) {
+            self.inner.shutdown();
+        }
+    }
+
+    #[test]
+    fn add_note_waits_for_progressive_settle_before_capturing_png() {
+        let dir = std::env::temp_dir().join(format!("heaven-regie-settle-note-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let surface = NativeSurface::new();
+        let backend = Box::new(ProgressiveMockBackend { inner: MockBackend::new(surface.clone()), settle_step: 0, total_extra: 2 });
+        let config = Config {
+            game: "Sample".into(),
+            film_command: "sample film".into(),
+            scenes: vec![SceneInfo { name: "Take".into(), lines: BTreeMap::new() }],
+            initial: Some("Take".into()),
+            prepare_scene: Vec::new(),
+            rune_args: Vec::new(),
+        };
+        let state = RegieApp::new(dir.clone(), dir.clone(), config, surface, backend, AudioPlayer::silent()).unwrap();
+        let mut rt = Runtime::new(state, view::view, (1280.0, 760.0), Env::new(true, 1.0));
+        rt.poll = Some(|s, now, tx| s.poll(now, tx));
+        rt.on_key = Some(|s, ev, tx| s.on_key_down(ev, tx));
+        // Frame 1: Ready arrives and dispatches initial still draw (step 0, shade = 40, more_settle = 2).
+        rt.frame(0.0);
+        // Frame 2: Initial noisy draw arrives; displayed_settled must be false and refinement step 1 is in flight.
+        rt.frame(0.016);
+        assert!(rt.state.view.is_some());
+        assert!(!rt.state.displayed_settled);
+        // Add a note right during progressive refinement! Must NOT commit the noisy step-0 frame immediately.
+        rt.update(|s, tx| s.add_note(0, 0, None, tx));
+        assert!(rt.state.entries().is_empty(), "note must wait for settled pixels instead of capturing step 0");
+        assert!(rt.state.pending_note.is_some());
+        // Next frame drains the superseded step-1 draw (shade = 120); it must STILL not commit.
+        rt.frame(0.032);
+        assert!(rt.state.entries().is_empty(), "superseded refinement draw must not commit pending note");
+        assert!(rt.state.pending_note.is_some());
+
+        // Pump frames until the re-requested still draw and its 2 refinement steps complete.
+        for i in 3..12 {
+            rt.frame(i as f64 * 0.016);
+        }
+        assert!(rt.state.displayed_settled);
+        assert!(rt.state.pending_note.is_none());
+        assert_eq!(rt.state.entries().len(), 1);
+        let note_id = rt.state.entries()[0].id.clone();
+        let file = File::open(dir.join(format!("{note_id}.png"))).unwrap();
+        let mut reader = png::Decoder::new(std::io::BufReader::new(file)).read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        let px = &buf[..3.min(info.buffer_size())];
+        // Step 2 (final settled refinement) has shade = 40 + 2 * 80 = 200 (step 0 was 40, step 1 was 120).
+        assert_eq!(px, &[200, 200, 200], "saved note PNG must capture the final settled frame, not an intermediate refinement frame");
+
+        // Blur note-editor before testing further keyboard shortcuts.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.250);
+
+        // Starting another capture during refinement: timeline drag must not strand pending_note,
+        // and explicit Escape / seek cancels pending_note and restores is_ready().
+        rt.state.seek(20, true);
+        rt.frame(0.300);
+        assert!(!rt.state.displayed_settled);
+        rt.update(|s, tx| s.add_note(20, 20, None, tx));
+        assert!(rt.state.pending_note.is_some());
+        assert!(!rt.state.is_ready());
+        // Attempting a timeline drag while capture is pending is ignored so the capture isn't stranded.
+        let drag_x = rt.state.timeline_x(60.0, 1252.0) + 14.0;
+        rt.pointer_down(drag_x, 700.0);
+        rt.pointer_up(drag_x, 700.0);
+        assert_eq!(rt.state.frame, 20, "timeline drag during note capture must not supersede target frame");
+        assert!(rt.state.pending_note.is_some(), "note capture must still be pending before Escape");
+        // Pressing Escape cancels the pending capture without creating a note and restores readiness.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.332);
+        assert!(rt.state.pending_note.is_none());
+        assert!(rt.state.is_ready());
+        assert_eq!(rt.state.entries().len(), 1);
+        // Explicit seek also cancels a pending capture cleanly.
+        rt.update(|s, tx| s.add_note(30, 30, None, tx));
+        assert!(rt.state.pending_note.is_some());
+        assert!(!rt.state.is_ready());
+        rt.state.seek(40, true);
+        assert!(rt.state.pending_note.is_none());
+        assert!(rt.state.is_ready());
+        assert_eq!(rt.state.entries().len(), 1);
+
+        // Starting note capture while already holding a timeline or monitor drag clears both drags
+        // so progressive refinement completes instead of stranding the editor.
+        rt.state.seek(50, false);
+        rt.frame(0.400);
+        assert!(!rt.state.displayed_settled);
+        rt.state.timeline_drag = Some(app::TimelineDrag { first_frame: 50, ranging: false });
+        rt.state.monitor_drag = Some(app::MonitorDrag {
+            camera_mode: false,
+            truck: false,
+            dragged: true,
+            focuses: false,
+            start_x: 0.0,
+            start_y: 0.0,
+            last_x: 10.0,
+            last_y: 10.0,
+            previous_area: None,
+        });
+        rt.key(KeyEvent { key: Key::Text("m".into()), mods: Mods::default() });
+        rt.frame(0.416);
+        assert!(rt.state.timeline_drag.is_none());
+        assert!(rt.state.monitor_drag.is_none());
+        assert!(rt.state.pending_note.is_some());
+        rt.pointer_up(drag_x, 700.0);
+        for i in 0..8 {
+            rt.frame(0.432 + i as f64 * 0.016);
+        }
+        assert!(rt.state.pending_note.is_none());
+        assert!(rt.state.is_ready());
+        assert_eq!(rt.state.entries().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

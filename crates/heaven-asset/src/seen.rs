@@ -20,7 +20,7 @@ const COARSE: Duration = Duration::from_millis(2100);
 const BY_HAND: u64 = 16 << 20;
 
 /// What a disk says about a file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct About {
     written: SystemTime,
     size: u64,
@@ -69,6 +69,7 @@ pub struct Seen {
 
 impl Seen {
     pub fn of(path: &Path) -> Self {
+        crate::trace::count(crate::trace::Metric::SeenOf);
         let about = About::of(path);
         let content = about.filter(About::is_young).and_then(|_| content(path));
         Self { about, content, settled: Arc::new(AtomicBool::new(content.is_none())) }
@@ -76,6 +77,7 @@ impl Seen {
 
     /// Whether this is still the same file.
     pub fn is_still(&self, path: &Path) -> bool {
+        crate::trace::count(crate::trace::Metric::SeenIsStill);
         self.is(path, About::of(path))
     }
 

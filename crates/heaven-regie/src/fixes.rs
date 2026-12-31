@@ -17,6 +17,8 @@ use crate::model::{PlanSummary, timecode};
 const STORE_VERSION: u32 = 1;
 const GIT_LOG_LIMIT: &str = "200";
 const GIT_DIFF_LIMIT: &str = "20";
+/// Local review-status store file inside `Saved/Regie/`. Leading dot avoids colliding with any scene name.
+pub const FIX_STORE_FILE: &str = ".seen_fixes.json";
 
 /// Where a fix entry came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,10 +303,9 @@ fn extract_note_id(text: &str) -> (String, Option<String>) {
 fn parse_note_tag(tag: &str) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
     for prefix in ["note:", "notitie:", "notitie-id:", "note_id:", "id:"] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            let offset = prefix.len();
-            let raw = tag.get(offset..)?.trim();
-            if !raw.is_empty() && !rest.contains(char::is_whitespace) {
+        if lower.starts_with(prefix) {
+            let raw = tag.get(prefix.len()..)?.trim();
+            if !raw.is_empty() && !raw.contains(char::is_whitespace) {
                 return Some(raw.to_string());
             }
         }
@@ -481,18 +482,37 @@ pub fn load_git_fixes(root: &Path, known_scenes: &[String]) -> Vec<FixEntry> {
     }
 
     // Fallback: inspect recent commits that modified `BuildData/Story/` without a `Regie-Fix:` trailer.
-    if let Some(raw_diff) = run_git(root, &["log", "-n", GIT_DIFF_LIMIT, "-p", "-U0", "--format=%x1eCOMMIT%x1f%H%x1f%cI%x1f%s%x1f", "--", "BuildData/Story"]) {
+    if let Some(raw_diff) =
+        run_git(root, &["log", "-n", GIT_DIFF_LIMIT, "-p", "-U0", "--format=%x1eCOMMIT%x1f%H%x1f%cI%x1f%s%x1f%b%x1f", "--", "BuildData/Story"])
+    {
         let next_order = commit_order.len();
         for (fallback_idx, block) in raw_diff.split("\x1eCOMMIT\x1f").skip(1).enumerate() {
-            let mut fields = block.splitn(4, '\x1f');
+            let mut fields = block.splitn(5, '\x1f');
             let Some(sha) = fields.next().map(str::trim).filter(|s| !s.is_empty()) else { continue };
             if trailer_commits.contains(sha) {
                 continue;
             }
             let date = fields.next().map(str::trim).filter(|s| !s.is_empty());
             let subject = fields.next().map(str::trim).unwrap_or("");
+            let body = fields.next().unwrap_or("");
             let diff = fields.next().unwrap_or("");
             if subject.is_empty() {
+                continue;
+            }
+            // Even if this story commit fell outside the general 200-commit window, never synthesize a fallback
+            // for a commit that already carries explicit `Regie-Fix:` trailers.
+            let mut extra_found = 0usize;
+            for line in std::iter::once(subject).chain(body.lines()) {
+                if let Some(entry) = parse_regie_fix_line(line, Some(sha), date, extra_found, FixSource::Trailer) {
+                    if known_scenes.is_empty() || known_scenes.iter().any(|s| s == &entry.scene) {
+                        let order = commit_order.get(sha).copied().unwrap_or(next_order + fallback_idx);
+                        ordered_entries.push((order, entry));
+                    }
+                    extra_found += 1;
+                }
+            }
+            if extra_found > 0 {
+                trailer_commits.insert(sha.to_string());
                 continue;
             }
             let order = commit_order.get(sha).copied().unwrap_or(next_order + fallback_idx);
@@ -527,13 +547,15 @@ pub fn load_git_fixes(root: &Path, known_scenes: &[String]) -> Vec<FixEntry> {
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(root).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let out =
+        Command::new("git").arg("-c").arg("core.quotePath=false").arg("-C").arg(root).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Extract touched scenes and the first changed beat/line ID per scene from a `git log -p -U0` diff under `BuildData/Story/`.
+/// Prefers added (`+`) lines over deleted (`-`) lines so renamed beats target the new identifier.
 fn extract_story_diff_scenes(diff: &str) -> BTreeMap<String, Option<String>> {
-    let mut scenes: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut scenes: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     let mut current: Option<(String, bool)> = None; // (scene_name, is_yarn)
 
     for line in diff.lines() {
@@ -544,7 +566,7 @@ fn extract_story_diff_scenes(diff: &str) -> BTreeMap<String, Option<String>> {
                     && !scene.is_empty()
                     && (file == "montage.json" || file.ends_with(".yarn"))
                 {
-                    scenes.entry(scene.to_string()).or_insert(None);
+                    scenes.entry(scene.to_string()).or_insert((None, None));
                     current = Some((scene.to_string(), file.ends_with(".yarn")));
                     continue;
                 }
@@ -555,19 +577,26 @@ fn extract_story_diff_scenes(diff: &str) -> BTreeMap<String, Option<String>> {
             continue;
         }
         let Some((scene, is_yarn)) = current.as_ref() else { continue };
-        if scenes.get(scene).is_some_and(Option::is_some) {
+        let is_add = line.starts_with('+') && !line.starts_with("+++");
+        let is_del = line.starts_with('-') && !line.starts_with("---");
+        if !is_add && !is_del {
             continue;
         }
-        if !(line.starts_with('+') || line.starts_with('-')) || line.starts_with("+++") || line.starts_with("---") {
+        let slot = scenes.entry(scene.clone()).or_insert((None, None));
+        if is_add && slot.0.is_some() || is_del && slot.1.is_some() {
             continue;
         }
         let content = &line[1..];
         let detected = if *is_yarn { detect_yarn_beat(content) } else { detect_montage_beat(content) };
         if let Some(beat) = detected {
-            scenes.insert(scene.clone(), Some(beat));
+            if is_add {
+                slot.0 = Some(beat);
+            } else {
+                slot.1 = Some(beat);
+            }
         }
     }
-    scenes
+    scenes.into_iter().map(|(scene, (added, deleted))| (scene, added.or(deleted))).collect()
 }
 
 fn detect_yarn_beat(line: &str) -> Option<String> {
@@ -760,6 +789,23 @@ mod tests {
         assert_eq!(entry.note_id.as_deref(), Some("abc123"));
         assert_eq!(entry.short_commit(), Some("deadbee"));
         assert_eq!(entry.short_date().as_deref(), Some("30-12 14:22"));
+
+        // Exported `[notitie-id: <id>]` with a space after the colon round-trips literally.
+        let spaced_tag =
+            parse_regie_fix_line("Regie-Fix: Opening | door | Licht bijgesteld [notitie-id: deadbeef99]", None, None, 0, FixSource::Pasted).unwrap();
+        assert_eq!(spaced_tag.note_id.as_deref(), Some("deadbeef99"));
+        assert_eq!(spaced_tag.summary, "Licht bijgesteld");
+
+        // Diff fallback prefers added lines over deleted lines when a Yarn line is renamed.
+        let rename_diff = "\
+--- a/BuildData/Story/Opening/Opening.yarn
++++ b/BuildData/Story/Opening/Opening.yarn
+@@ -1 +1 @@
+-A: Old #line:old_beat
++A: New #line:new_beat
+";
+        let renamed = extract_story_diff_scenes(rename_diff);
+        assert_eq!(renamed.get("Opening").and_then(|b| b.as_deref()), Some("new_beat"));
 
         let pasted = parse_pasted_fixes(
             "Hier is wat ik heb gefixed:\nRegie-Fix: Opening | beeld 42 | Licht zachter gemaakt (note:n1)\nRegie-Fix: Hall | Hand valt niet meer door tafel\n",

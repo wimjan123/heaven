@@ -2,7 +2,12 @@
 //! sinks in and leaves a print. All of it follows from the plan before the first picture, so a second of the strip always shows the same
 //! ground, whichever way somebody got there.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec2, Vec3, Vec3Swizzles, vec2};
@@ -12,6 +17,7 @@ use heaven_anim::{
 };
 use heaven_asset::{Contact, Dents, Grounds, Print, TILE, trail};
 use heaven_render::Soft;
+use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::{
@@ -317,61 +323,391 @@ struct Look {
     down: Option<f32>,
 }
 
+enum GroundArg<'a> {
+    Ref(&'a Ground),
+    Mut(&'a mut Ground),
+}
+
+impl GroundArg<'_> {
+    fn as_ref(&self) -> &Ground {
+        match self {
+            Self::Ref(g) => g,
+            Self::Mut(g) => g,
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Ground> {
+        match self {
+            Self::Ref(_) => None,
+            Self::Mut(g) => Some(g),
+        }
+    }
+}
+
+const PRINTS_CACHE_MAGIC: &[u8; 8] = b"HPRINTS5";
+
+fn prints_cache_path(key: u64) -> PathBuf {
+    crate::derived_cache_root().join(format!("prints/{key:016x}.bin"))
+}
+
+fn prints_cache_key(gives: &[Gives], plan: &Plan, ground: &Ground, brought: &[Brought], lies: Option<&Stands>, cast_sig: u64, grounds_src: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    PRINTS_CACHE_MAGIC.hash(&mut h);
+    plan.key().hash(&mut h);
+    plan.frames().hash(&mut h);
+    plan.fps().to_bits().hash(&mut h);
+    ground.name.hash(&mut h);
+    ground.solids.fingerprint().hash(&mut h);
+    grounds_src.hash(&mut h);
+    cast_sig.hash(&mut h);
+    for g in gives {
+        g.ground.hash(&mut h);
+        g.on.hash(&mut h);
+        g.fixed.hash(&mut h);
+        g.sinks.to_bits().hash(&mut h);
+        g.deepest.to_bits().hash(&mut h);
+        g.runners.to_bits().hash(&mut h);
+    }
+    for b in brought {
+        b.thing.hash(&mut h);
+        b.piece.hash(&mut h);
+    }
+    if let Some(lies) = lies {
+        for f in [lies.at.x, lies.at.y, lies.at.z, lies.turn.x, lies.turn.y, lies.turn.z, lies.turn.w] {
+            f.to_bits().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_vec3(out: &mut Vec<u8>, v: Vec3) {
+    put_f32(out, v.x);
+    put_f32(out, v.y);
+    put_f32(out, v.z);
+}
+fn get_u32(cur: &mut &[u8]) -> Option<u32> {
+    if cur.len() < 4 {
+        return None;
+    }
+    let v = u32::from_le_bytes(cur[..4].try_into().ok()?);
+    *cur = &cur[4..];
+    Some(v)
+}
+fn get_f32(cur: &mut &[u8]) -> Option<f32> {
+    Some(f32::from_bits(get_u32(cur)?))
+}
+fn get_vec3(cur: &mut &[u8]) -> Option<Vec3> {
+    Some(Vec3::new(get_f32(cur)?, get_f32(cur)?, get_f32(cur)?))
+}
+fn get_u8(cur: &mut &[u8]) -> Option<u8> {
+    let (&b, rest) = cur.split_first()?;
+    *cur = rest;
+    Some(b)
+}
+
+fn save_prints_cache(path: &Path, sinks: &[Vec<f32>], kinds: &[Kind]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut buf = Vec::with_capacity(64 * 1024);
+    buf.extend_from_slice(PRINTS_CACHE_MAGIC);
+    put_u32(&mut buf, sinks.len() as u32);
+    for row in sinks {
+        put_u32(&mut buf, row.len() as u32);
+        for &v in row {
+            put_f32(&mut buf, v);
+        }
+    }
+    put_u32(&mut buf, kinds.len() as u32);
+    for k in kinds {
+        put_u32(&mut buf, k.contacts.len() as u32);
+        for ((beat, c), &his) in k.contacts.iter().zip(&k.his) {
+            put_u32(&mut buf, beat.map_or(u32::MAX, |b| b as u32));
+            buf.push(u8::from(his));
+            put_f32(&mut buf, c.from);
+            put_f32(&mut buf, c.seconds);
+            put_vec3(&mut buf, c.at);
+            put_vec3(&mut buf, c.normal);
+            put_vec3(&mut buf, c.impulse);
+            put_f32(&mut buf, c.print.half.x);
+            put_f32(&mut buf, c.print.half.y);
+            put_f32(&mut buf, c.print.yaw);
+            buf.push(u8::from(c.print.oval));
+            put_vec3(&mut buf, c.slip);
+            match c.comes {
+                Some(v) => {
+                    buf.push(1);
+                    put_f32(&mut buf, v);
+                }
+                None => buf.push(0),
+            }
+            put_u32(&mut buf, c.source);
+        }
+    }
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let res = std::fs::write(&tmp, &buf).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res?;
+    Ok(())
+}
+
+type CachedKinds = (Vec<Vec<f32>>, Vec<(Vec<(Option<usize>, Contact)>, Vec<bool>)>);
+
+fn load_prints_cache(path: &Path, expected_kinds: usize) -> Option<CachedKinds> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut cur = bytes.as_slice();
+    if cur.len() < 8 || &cur[..8] != PRINTS_CACHE_MAGIC {
+        return None;
+    }
+    cur = &cur[8..];
+    let n_sinks = get_u32(&mut cur)? as usize;
+    if n_sinks > cur.len() / 4 {
+        return None;
+    }
+    let mut sinks = Vec::with_capacity(n_sinks);
+    for _ in 0..n_sinks {
+        let len = get_u32(&mut cur)? as usize;
+        if len > cur.len() / 4 {
+            return None;
+        }
+        let mut row = Vec::with_capacity(len);
+        for _ in 0..len {
+            row.push(get_f32(&mut cur)?);
+        }
+        sinks.push(row);
+    }
+    let n_kinds = get_u32(&mut cur)? as usize;
+    if n_kinds != expected_kinds || n_kinds > cur.len() / 4 {
+        return None;
+    }
+    let mut kinds = Vec::with_capacity(n_kinds);
+    for _ in 0..n_kinds {
+        let n = get_u32(&mut cur)? as usize;
+        // Minimum serialized size per contact: 4+1+4+4+12+12+12+8+4+1+12+1+4 = 79 bytes.
+        if n > cur.len() / 79 {
+            return None;
+        }
+        let mut contacts = Vec::with_capacity(n);
+        let mut his = Vec::with_capacity(n);
+        for _ in 0..n {
+            let b = get_u32(&mut cur)?;
+            let beat = (b != u32::MAX).then_some(b as usize);
+            let is_his = get_u8(&mut cur)? != 0;
+            let from = get_f32(&mut cur)?;
+            let seconds = get_f32(&mut cur)?;
+            let at = get_vec3(&mut cur)?;
+            let normal = get_vec3(&mut cur)?;
+            let impulse = get_vec3(&mut cur)?;
+            let half = vec2(get_f32(&mut cur)?, get_f32(&mut cur)?);
+            let yaw = get_f32(&mut cur)?;
+            let oval = get_u8(&mut cur)? != 0;
+            let slip = get_vec3(&mut cur)?;
+            let comes = if get_u8(&mut cur)? != 0 { Some(get_f32(&mut cur)?) } else { None };
+            let source = get_u32(&mut cur)?;
+            contacts.push((beat, Contact { from, seconds, at, normal, impulse, print: Print { half, yaw, oval }, slip, comes, source }));
+            his.push(is_his);
+        }
+        kinds.push((contacts, his));
+    }
+    if !cur.is_empty() {
+        return None;
+    }
+    Some((sinks, kinds))
+}
+
 impl Prints {
     /// `people` has how each of the cast is built and how far what she stands on is under her bare soles. `lies` is how the place of the plan
     /// lies in this one, for a place that a scene goes on to. `brought` is hidden again afterwards.
+    #[allow(dead_code)]
     pub fn new(gives: &[Gives], plan: &Plan, ground: &mut Ground, brought: &[Brought], lies: Option<&Stands>, people: &[Option<(Built, f32)>]) -> Result<Self> {
-        let place = &ground.name.clone();
+        Self::build(gives, plan, GroundArg::Mut(ground), brought, lies, None, || people.iter().collect())
+    }
+
+    /// Same as [`Self::new`] with a content-hashed disk cache under `heaven_asset::home()/cache/prints`
+    /// and lazy `Built` construction so cache hits skip both skeleton building and solid raycasting.
+    /// `build_people` returns `(people, cacheable)`; persistence is suppressed when `cacheable` is `false`.
+    pub fn open_cached(
+        gives: &[Gives],
+        plan: &Plan,
+        ground: &mut Ground,
+        brought: &[Brought],
+        lies: Option<&Stands>,
+        cast_sig: Option<u64>,
+        build_people: impl FnOnce() -> (Vec<Option<(Built, f32)>>, bool),
+    ) -> Result<Self> {
+        Self::build_lazy(gives, plan, GroundArg::Mut(ground), brought, lies, cast_sig, build_people)
+    }
+
+    /// Same as [`Self::open_cached`] when no scene-brought soft props mutate `ground`.
+    pub fn open_shared_cached(
+        gives: &[Gives],
+        plan: &Plan,
+        ground: &Ground,
+        lies: Option<&Stands>,
+        cast_sig: Option<u64>,
+        build_people: impl FnOnce() -> (Vec<Option<(Built, f32)>>, bool),
+    ) -> Result<Self> {
+        Self::build_lazy(gives, plan, GroundArg::Ref(ground), &[], lies, cast_sig, build_people)
+    }
+
+    fn build_lazy(
+        gives: &[Gives],
+        plan: &Plan,
+        ground_arg: GroundArg<'_>,
+        brought: &[Brought],
+        lies: Option<&Stands>,
+        cast_sig: Option<u64>,
+        build_people: impl FnOnce() -> (Vec<Option<(Built, f32)>>, bool),
+    ) -> Result<Self> {
+        let grounds_src = include_str!("../../../assets/grounds.json");
+        let cache_file = cast_sig.filter(|_| crate::derived_cache_enabled() && ground_arg.as_ref().solids.cache_stable()).map(|sig| {
+            let key = prints_cache_key(gives, plan, ground_arg.as_ref(), brought, lies, sig, grounds_src);
+            prints_cache_path(key)
+        });
+        if let Some(path) = &cache_file
+            && let Some((sinks, cached_kinds)) = load_prints_cache(path, gives.len())
+        {
+            let _s = heaven_asset::trace::span("stage", "prints.cache_hit");
+            heaven_asset::disk_cache::touch(path);
+            let grounds = Grounds::read(grounds_src)?;
+            let ground_final = ground_arg.as_ref();
+            let place = &ground_final.name;
+            let first = NUMBER + plan.places().iter().position(|it| it == place).unwrap_or_default() as u64 * KINDS;
+            let kind = |(number, (gives, (contacts, his))): (u64, (&Gives, (Vec<_>, Vec<_>)))| {
+                let kind = material(&grounds, gives)?;
+                let brought_ids =
+                    brought.iter().filter(|it| gives.has(shape(ground_final.solids.name(it.piece)))).map(|it| crate::stage::number(it.thing)).collect();
+                let below = highest(&contacts) + UNDER;
+                Ok(Kind {
+                    on: Vec::new(),
+                    kind,
+                    contacts,
+                    his,
+                    others: None,
+                    names: gives.on.clone(),
+                    brought: brought_ids,
+                    number,
+                    below,
+                    trod: None,
+                    over: Over::default(),
+                })
+            };
+            let kinds = (first..).zip(gives.iter().zip(cached_kinds)).map(kind).collect::<Result<_>>()?;
+            return Ok(Self { place: place.into(), kinds, sinks, fps: plan.fps() / EVERY as f64 });
+        }
+        let (people_owned, people_ok) = build_people();
+        let save_path = cache_file.as_deref().filter(|_| people_ok);
+        let made = Self::build(gives, plan, ground_arg, brought, lies, save_path, || people_owned.iter().collect())?;
+        Ok(made)
+    }
+
+    fn build<'p>(
+        gives: &[Gives],
+        plan: &Plan,
+        mut ground_arg: GroundArg<'_>,
+        brought: &[Brought],
+        lies: Option<&Stands>,
+        cache_file: Option<&Path>,
+        get_people: impl FnOnce() -> Vec<&'p Option<(Built, f32)>>,
+    ) -> Result<Self> {
+        let people = get_people();
+        let place = &ground_arg.as_ref().name.clone();
         let grounds = Grounds::read(include_str!("../../../assets/grounds.json"))?;
         let parts: Vec<Vec<Pad>> = people.iter().map(|it| it.as_ref().map_or_else(Vec::new, |(built, lift)| pads(&built.human, *lift))).collect();
         let frames: Vec<usize> = (0..=plan.frames() as usize).step_by(EVERY).collect();
         let second = |frame: usize| frame as f64 / plan.fps();
-        let mut moment = Moment::default();
         // For each look what of the things that the scene brings is not there.
         let mut away: Vec<Vec<bool>> = Vec::with_capacity(frames.len());
         let mut looks: Vec<Vec<Option<Look>>> = people.iter().map(|_| Vec::with_capacity(frames.len())).collect();
-        for frame in &frames {
-            if plan.place_at(second(*frame)) != place {
-                looks.iter_mut().for_each(|it| it.push(None));
-                away.push(vec![true; brought.len()]);
-                continue;
+        let eval_people = |moment: &Moment, ground: &Ground| -> Vec<Option<Look>> {
+            (0..people.len())
+                .map(|who| {
+                    let person = &moment.people[who];
+                    let (built, _) = people[who].as_ref().filter(|_| person.present && !person.body.is_empty())?;
+                    let posed = built.human.place(&built.pose(&person.body));
+                    ground.solids.fetch(posed.bone(built.human.pelvis).at, 2.0);
+                    // A binding has the ankle right over the middle of its runner.
+                    let rides = built.human.leg.iter().any(|leg| {
+                        let ankle = posed.bone(leg.end).at;
+                        moment
+                            .things
+                            .iter()
+                            .any(|it| it.visible && it.place.at.xy().distance(ankle.xy()) < 0.1 && (0.0..0.25).contains(&(ankle.z - it.place.at.z)))
+                    });
+                    let feet = built.human.leg.iter().map(|it| posed.bone(it.end).at.z).fold(f32::INFINITY, f32::min);
+                    let upright = built.human.hips(&posed).z - feet > UPRIGHT;
+                    let pads: Vec<(Lying, f32, usize)> = parts[who]
+                        .iter()
+                        .map(|pad| {
+                            let lies = pad.lies(&posed);
+                            // Only what can reach the ground asks where that is, because a long scene asks it a million times.
+                            let near = !rides && (pad.sole.is_some() || !upright);
+                            let under = near.then_some(lies.at).and_then(|at| soft(ground, gives, at));
+                            under.map_or((lies, f32::INFINITY, 0), |(high, kind)| (lies, lies.at.z - high, kind))
+                        })
+                        .collect();
+                    let low = |sole: bool| pads.iter().zip(&parts[who]).filter(|it| it.1.sole.is_some() == sole).map(|it| it.0.1).fold(f32::INFINITY, f32::min);
+                    // The kind of ground under the lowest part of her says how deep.
+                    let sinks = pads.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map_or(0.0, |it| gives[it.2].sinks);
+                    Some(Look { down: over(low(true), low(false)).map(|over| over + sinks), pads })
+                })
+                .collect()
+        };
+        if brought.is_empty() {
+            let ground_ref = ground_arg.as_ref();
+            let per_frame: Vec<Option<Vec<Option<Look>>>> = frames
+                .par_iter()
+                .map_init(Moment::default, |moment, &frame| {
+                    if plan.place_at(second(frame)) != place {
+                        return None;
+                    }
+                    plan.fill_for_prints(second(frame), moment);
+                    if let Some(lies) = lies {
+                        moment.go(lies);
+                    }
+                    Some(eval_people(moment, ground_ref))
+                })
+                .collect();
+            for row in per_frame {
+                away.push(Vec::new());
+                match row {
+                    Some(row) => {
+                        for (who, item) in row.into_iter().enumerate() {
+                            looks[who].push(item);
+                        }
+                    }
+                    None => looks.iter_mut().for_each(|it| it.push(None)),
+                }
             }
-            plan.fill(second(*frame), &mut moment);
-            if let Some(lies) = lies {
-                moment.go(lies);
-            }
-            let way = plan.beat_at(second(*frame)).map(|beat| plan.way(beat)).unwrap_or_default();
-            bring(ground, brought, plan, &moment, &way, second(*frame));
-            away.push(brought.iter().map(|it| ground.solids.is_away(it.piece)).collect());
-            for (who, looks) in looks.iter_mut().enumerate() {
-                let person = &moment.people[who];
-                let Some((built, _)) = people[who].as_ref().filter(|_| person.present && !person.body.is_empty()) else {
-                    looks.push(None);
+        } else {
+            let ground = ground_arg.as_mut().context("brought soft ground needs mutable Ground")?;
+            let mut moment = Moment::default();
+            for frame in &frames {
+                if plan.place_at(second(*frame)) != place {
+                    looks.iter_mut().for_each(|it| it.push(None));
+                    away.push(vec![true; brought.len()]);
                     continue;
-                };
-                let posed = built.human.place(&built.pose(&person.body));
-                ground.solids.fetch(posed.bone(built.human.pelvis).at, 2.0);
-                // A binding has the ankle right over the middle of its runner.
-                let rides = built.human.leg.iter().any(|leg| {
-                    let ankle = posed.bone(leg.end).at;
-                    moment.things.iter().any(|it| it.visible && it.place.at.xy().distance(ankle.xy()) < 0.1 && (0.0..0.25).contains(&(ankle.z - it.place.at.z)))
-                });
-                let feet = built.human.leg.iter().map(|it| posed.bone(it.end).at.z).fold(f32::INFINITY, f32::min);
-                let upright = built.human.hips(&posed).z - feet > UPRIGHT;
-                let pads: Vec<(Lying, f32, usize)> = parts[who]
-                    .iter()
-                    .map(|pad| {
-                        let lies = pad.lies(&posed);
-                        // Only what can reach the ground asks where that is, because a long scene asks it a million times.
-                        let near = !rides && (pad.sole.is_some() || !upright);
-                        let under = near.then_some(lies.at).and_then(|at| soft(ground, gives, at));
-                        under.map_or((lies, f32::INFINITY, 0), |(high, kind)| (lies, lies.at.z - high, kind))
-                    })
-                    .collect();
-                let low = |sole: bool| pads.iter().zip(&parts[who]).filter(|it| it.1.sole.is_some() == sole).map(|it| it.0.1).fold(f32::INFINITY, f32::min);
-                // The kind of ground under the lowest part of her says how deep.
-                let sinks = pads.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map_or(0.0, |it| gives[it.2].sinks);
-                looks.push(Some(Look { down: over(low(true), low(false)).map(|over| over + sinks), pads }));
+                }
+                plan.fill_for_prints(second(*frame), &mut moment);
+                if let Some(lies) = lies {
+                    moment.go(lies);
+                }
+                let way = plan.beat_at(second(*frame)).map(|beat| plan.way(beat)).unwrap_or_default();
+                bring(ground, brought, plan, &moment, &way, second(*frame));
+                away.push(brought.iter().map(|it| ground.solids.is_away(it.piece)).collect());
+                for (who, item) in eval_people(&moment, ground).into_iter().enumerate() {
+                    looks[who].push(item);
+                }
             }
         }
         let step = EVERY as f32 / plan.fps() as f32;
@@ -407,7 +743,10 @@ impl Prints {
                     last.fill(None);
                 }
                 was = Some((beat, look));
-                brought.iter().zip(&away[index]).for_each(|(it, away)| ground.solids.hide(it.piece, *away));
+                if let Some(ground) = ground_arg.as_mut() {
+                    brought.iter().zip(&away[index]).for_each(|(it, away)| ground.solids.hide(it.piece, *away));
+                }
+                let ground_now: &Ground = ground_arg.as_ref();
                 for (number, (lies, gap, kind)) in look.pads.iter().enumerate() {
                     let deep = (sinks[who][index] - gap).min(gives[*kind].deepest);
                     if deep < LEAST {
@@ -424,7 +763,7 @@ impl Prints {
                     last[number] = Some((at, deep));
                     // A sole lies as the foot does, seen from ground that may slope as well.
                     let normal = lies.up.map_or(Vec3::Z, |up| {
-                        let slope = |way: Vec3| soft(ground, gives, at + way * 0.04).map_or(0.0, |(high, _)| (high - at.z) / 0.04);
+                        let slope = |way: Vec3| soft(ground_now, gives, at + way * 0.04).map_or(0.0, |(high, _)| (high - at.z) / 0.04);
                         let tilt = up.xy() / up.z + vec2(slope(Vec3::X), slope(Vec3::Y));
                         tilt.clamp_length_max(0.3).extend(1.0).normalize()
                     });
@@ -449,15 +788,24 @@ impl Prints {
                 }
             }
         }
-        brought.iter().for_each(|it| ground.solids.hide(it.piece, true));
+        if let Some(ground) = ground_arg.as_mut() {
+            brought.iter().for_each(|it| ground.solids.hide(it.piece, true));
+        }
+        let ground_final: &Ground = ground_arg.as_ref();
         let first = NUMBER + plan.places().iter().position(|it| it == place).unwrap_or_default() as u64 * KINDS;
         let kind = |(number, (gives, (contacts, his))): (u64, (&Gives, (Vec<_>, Vec<_>)))| {
             let kind = material(&grounds, gives)?;
-            let brought = brought.iter().filter(|it| gives.has(shape(ground.solids.name(it.piece)))).map(|it| crate::stage::number(it.thing)).collect();
+            let brought = brought.iter().filter(|it| gives.has(shape(ground_final.solids.name(it.piece)))).map(|it| crate::stage::number(it.thing)).collect();
             let below = highest(&contacts) + UNDER;
             Ok(Kind { on: Vec::new(), kind, contacts, his, others: None, names: gives.on.clone(), brought, number, below, trod: None, over: Over::default() })
         };
-        let kinds = (first..).zip(gives.iter().zip(contacts.into_iter().zip(his))).map(kind).collect::<Result<_>>()?;
+        let kinds: Vec<Kind> = (first..).zip(gives.iter().zip(contacts.into_iter().zip(his))).map(kind).collect::<Result<_>>()?;
+        if let Some(path) = cache_file
+            && ground_final.solids.cache_stable()
+            && save_prints_cache(path, &sinks, &kinds).is_ok()
+        {
+            crate::prune_derived_cache();
+        }
         Ok(Self { place: place.into(), kinds, sinks, fps: plan.fps() / EVERY as f64 })
     }
 
@@ -739,5 +1087,47 @@ mod tests {
         let drifts = Gives { on: vec!["Drift*".into(), "Lane".into()], ..hill[0].clone() };
         assert_eq!(["Drift12", "Lane", "Lane2", "Roof"].map(|it| drifts.has(it)), [true, true, false, false]);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn prints_cache_roundtrip_is_exact() {
+        let path = std::env::temp_dir().join(format!("heaven-prints-cache-{}.bin", std::process::id()));
+        let sinks = vec![vec![0.0, 0.03, 0.05], vec![0.01]];
+        let contacts = trodden(3);
+        let his: Vec<bool> = (0..contacts.len()).map(|i| i % 2 == 0).collect();
+        let kinds = vec![Kind {
+            on: Vec::new(),
+            kind: powder(),
+            contacts: contacts.clone(),
+            his: his.clone(),
+            others: None,
+            names: vec!["Ground".into()],
+            brought: Vec::new(),
+            number: NUMBER,
+            below: 1.0,
+            trod: None,
+            over: Over::default(),
+        }];
+        save_prints_cache(&path, &sinks, &kinds).unwrap();
+        let (got_sinks, got_kinds) = load_prints_cache(&path, 1).unwrap();
+        assert_eq!(got_sinks, sinks);
+        assert_eq!(got_kinds.len(), 1);
+        assert_eq!(got_kinds[0].1, his);
+        assert_eq!(got_kinds[0].0.len(), contacts.len());
+        for ((wb, wc), (gb, gc)) in contacts.iter().zip(&got_kinds[0].0) {
+            assert_eq!(wb, gb);
+            assert_eq!(
+                (wc.from, wc.seconds, wc.at, wc.normal, wc.impulse, wc.slip, wc.comes, wc.source),
+                (gc.from, gc.seconds, gc.at, gc.normal, gc.impulse, gc.slip, gc.comes, gc.source)
+            );
+            assert_eq!((wc.print.half, wc.print.yaw, wc.print.oval), (gc.print.half, gc.print.yaw, gc.print.oval));
+        }
+        assert!(load_prints_cache(&path, 2).is_none());
+        // Corrupt header with absurd counts must return None without attempting huge allocations.
+        let mut corrupt = Vec::from(*PRINTS_CACHE_MAGIC);
+        corrupt.extend_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&path, &corrupt).unwrap();
+        assert!(load_prints_cache(&path, 1).is_none());
+        let _ = std::fs::remove_file(&path);
     }
 }

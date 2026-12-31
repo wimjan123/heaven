@@ -341,6 +341,7 @@ impl Library {
 
     /// The textures of some materials, baked and packed side by side.
     fn bring(&mut self, gpu: &mut Gpu, renderer: &mut Renderer, looks: &[&Look]) -> Result<()> {
+        let _span = heaven_asset::trace::span("library", "lib.bring_textures");
         // Who needs more of a picture than somebody else decides.
         let mut wanted: BTreeMap<&str, u32> = BTreeMap::new();
         for (material, widest) in looks {
@@ -349,11 +350,15 @@ impl Library {
                 wanted.entry(name).and_modify(|it| *it = most.max(*it)).or_insert(most);
             }
         }
-        let baked: Vec<_> = wanted.into_par_iter().map(|(name, most)| (name, most, self.store.texture(name))).collect();
+        let baked: Vec<_> = {
+            let _s = heaven_asset::trace::span("library", "lib.bring_bake");
+            wanted.into_par_iter().map(|(name, most)| (name, most, self.store.texture(name))).collect()
+        };
         // One that is there already is not packed again, and only its stamp is new.
         let mut left: VecDeque<_> =
             baked.into_iter().map(|(name, most, blobs)| (name, most.min(renderer.sharpest), blobs, renderer.has_texture(name))).collect();
         let packer = Packer::new(gpu);
+        let _s_pack = heaven_asset::trace::span("library", "lib.bring_pack_upload");
         while !left.is_empty() {
             let some = group(&mut left, renderer.waits(), |(_, most, blobs, there)| match blobs {
                 Ok(blobs) if !there => texture_size(blobs, *most),
@@ -379,9 +384,17 @@ impl Library {
     /// `root` is the checkout of the game, with BuildData and Saved in it. `rules` are its tables for materials, on top of the ones of
     /// the engine.
     pub fn new(home: &Path, root: &Path, rules: &[PathBuf]) -> Result<Self> {
+        let _span = heaven_asset::trace::span("library", "lib.new");
         let files = Rules { files: rules.iter().map(|it| (it.clone(), Seen::of(it))).collect() };
         let own = own(root);
-        crate::basics::bring(&Store::new(home).with_own(&own), &own)?;
+        {
+            let _s = heaven_asset::trace::span("library", "lib.basics_bring");
+            crate::basics::bring(&Store::new(home).with_own(&own), &own)?;
+        }
+        let rules = {
+            let _s = heaven_asset::trace::span("library", "lib.rules_read");
+            files.read()?
+        };
         Ok(Self {
             store: Store::new(home).with_own(&own),
             own,
@@ -393,7 +406,7 @@ impl Library {
             broken: None,
             notes: Vec::new(),
             root: root.into(),
-            rules: files.read()?,
+            rules,
             files,
             shapes: HashMap::new(),
             hairs: HashMap::new(),
@@ -453,30 +466,40 @@ impl Library {
         renderer: &mut Renderer,
         meshes: &[(String, Vec<String>)],
     ) -> Result<(Vec<Option<(ShapeId, Vec<MaterialId>)>>, Uses)> {
+        let _span = heaven_asset::trace::span_detail("library", "lib.load", || format!("{} meshes", meshes.len()));
         let new: Vec<_> =
             meshes.iter().map(|(mesh, _)| plain(mesh)).filter(|mesh| !self.shapes.contains_key(*mesh)).collect::<BTreeSet<_>>().into_iter().collect();
-        let baked: Vec<_> = new.into_par_iter().map(|mesh| (mesh, self.shape(mesh))).collect();
+        let baked: Vec<_> = {
+            let _s = heaven_asset::trace::span("library", "lib.load_bake_shapes");
+            new.into_par_iter().map(|mesh| (mesh, self.shape(mesh))).collect()
+        };
         let mut wanted = self.wears(meshes);
         for blobs in baked.iter().filter_map(|it| it.1.as_ref().ok()) {
             wanted.extend(parts(blobs)?.iter().map(|part| self.paint_of(&part.slot, &part.material)));
         }
-        self.paint(gpu, renderer, wanted.iter().cloned())?;
+        {
+            let _s = heaven_asset::trace::span("library", "lib.load_paint");
+            self.paint(gpu, renderer, wanted.iter().cloned())?;
+        }
         let (packer, mut left) = (Packer::new(gpu), VecDeque::from(baked));
-        while !left.is_empty() {
-            let some = group(&mut left, renderer.waits(), |(_, blobs)| blobs.as_ref().map_or(0, mesh_size));
-            let pack = |mesh: &str, blobs: Blobs| -> Result<(Vec<String>, Goods)> {
-                let own = parts(&blobs)?.iter().map(|part| self.paint_of(&part.slot, &part.material)).collect();
-                Ok((own, if blobs.kind() == "blocks" { Goods::Blocks(blobs) } else { Goods::Shape(packer.shape(mesh, &blobs)?) }))
-            };
-            let packed: Vec<_> = some.into_par_iter().map(|(mesh, blobs)| (mesh, blobs.map(|blobs| pack(mesh, blobs)))).collect();
-            for (mesh, load) in packed {
-                match load {
-                    Ok(load) => {
-                        let (own, goods) = load?;
-                        self.shape_of(renderer, mesh, &own, Some(goods))?;
-                        renderer.unload_when_full(gpu)?;
+        {
+            let _s = heaven_asset::trace::span("library", "lib.load_pack_upload");
+            while !left.is_empty() {
+                let some = group(&mut left, renderer.waits(), |(_, blobs)| blobs.as_ref().map_or(0, mesh_size));
+                let pack = |mesh: &str, blobs: Blobs| -> Result<(Vec<String>, Goods)> {
+                    let own = parts(&blobs)?.iter().map(|part| self.paint_of(&part.slot, &part.material)).collect();
+                    Ok((own, if blobs.kind() == "blocks" { Goods::Blocks(blobs) } else { Goods::Shape(packer.shape(mesh, &blobs)?) }))
+                };
+                let packed: Vec<_> = some.into_par_iter().map(|(mesh, blobs)| (mesh, blobs.map(|blobs| pack(mesh, blobs)))).collect();
+                for (mesh, load) in packed {
+                    match load {
+                        Ok(load) => {
+                            let (own, goods) = load?;
+                            self.shape_of(renderer, mesh, &own, Some(goods))?;
+                            renderer.unload_when_full(gpu)?;
+                        }
+                        Err(error) => self.note(format!("{error:#}")),
                     }
-                    Err(error) => self.note(format!("{error:#}")),
                 }
             }
         }
@@ -586,12 +609,64 @@ impl Library {
         self.person_with(gpu, renderer, &packer, name, wish)
     }
 
+    /// Dress several people (or alternate outfits) in parallel on CPU threads, then upload to the GPU in order.
+    pub fn people_in(&mut self, gpu: &mut Gpu, renderer: &mut Renderer, asks: &[(String, Wish)]) -> Result<Vec<Result<Person>>> {
+        if asks.len() <= 1 {
+            return Ok(asks.iter().map(|(name, wish)| self.person_in(gpu, renderer, name, wish)).collect());
+        }
+        for (name, wish) in asks {
+            self.asked(name, wish);
+        }
+        let there = self.there(renderer);
+        let paints = self.paints();
+        let packer = Packer::new(gpu);
+        let dresser = &self.dresser;
+        let freshes: Vec<Result<Fresh>> = {
+            let _s = heaven_asset::trace::span_detail("library", "lib.people_work_out_par", || format!("{} people", asks.len()));
+            asks.par_iter().map(|(name, wish)| Fresh::work_out(&paints, &packer, there.clone(), dresser, name, wish)).collect()
+        };
+        let mut out = Vec::with_capacity(freshes.len());
+        {
+            let _s = heaven_asset::trace::span("library", "lib.people_upload");
+            for fresh in freshes {
+                match fresh {
+                    Ok(fresh) => {
+                        let mut load = Load::new(fresh);
+                        let mut err = None;
+                        while match load.step(gpu, renderer, self) {
+                            Ok(more) => more,
+                            Err(why) => {
+                                err = Some(why);
+                                false
+                            }
+                        } {
+                            renderer.unload_when_full(gpu)?;
+                        }
+                        out.push(match err {
+                            Some(why) => Err(why),
+                            None => load.done(renderer, self),
+                        });
+                    }
+                    Err(why) => out.push(Err(why)),
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn person_with(&mut self, gpu: &mut Gpu, renderer: &mut Renderer, packer: &Packer, name: &str, wish: &Wish) -> Result<Person> {
         self.asked(name, wish);
         let there = self.there(renderer);
-        let mut load = Load::new(Fresh::work_out(&self.paints(), packer, there, &self.dresser, name, wish)?);
-        while load.step(gpu, renderer, self)? {
-            renderer.unload_when_full(gpu)?;
+        let fresh = {
+            let _s = heaven_asset::trace::span_detail("library", "lib.person_work_out", || name.to_owned());
+            Fresh::work_out(&self.paints(), packer, there, &self.dresser, name, wish)?
+        };
+        let mut load = Load::new(fresh);
+        {
+            let _s = heaven_asset::trace::span_detail("library", "lib.person_upload", || name.to_owned());
+            while load.step(gpu, renderer, self)? {
+                renderer.unload_when_full(gpu)?;
+            }
         }
         load.done(renderer, self)
     }
@@ -691,7 +766,7 @@ impl Library {
     /// since the packing began, the change is refused and she keeps on what she wears.
     pub(crate) fn texture_of(&mut self, renderer: &mut Renderer, name: &str, load: Option<TextureParcel>) -> Result<bool> {
         let new = !renderer.has_texture(name);
-        if let Some(load) = load {
+        if new && let Some(load) = load {
             renderer.take_texture(name, load)?;
         }
         ensure!(renderer.has_texture(name), "{name} left the card meanwhile");

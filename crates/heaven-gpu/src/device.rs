@@ -487,7 +487,9 @@ impl Gpu {
             if checked {
                 info = info.enabled_layer_names(&names).push_next(&mut features);
             }
+            let _span_instance = heaven_asset::trace::span("gpu", "gpu.create_instance");
             let instance = entry.create_instance(&info, None).context("starting Vulkan")?;
+            drop(_span_instance);
             let messenger = checked.then(|| {
                 let debug = ash::ext::debug_utils::Instance::new(&entry, &instance);
                 let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
@@ -561,7 +563,9 @@ impl Gpu {
                 .push_next(structures)
                 .push_next(query)
                 .push_next(meshes);
+            let _span_dev = heaven_asset::trace::span("gpu", "gpu.create_device");
             let raw = instance.create_device(physical, &info, None).context("opening the graphics card")?;
+            drop(_span_dev);
             let queue = raw.get_device_queue(family, 0);
             // Small blocks on the card (4 MB is gpu-allocator's minimum), because what comes and goes leaves holes in them.
             // Uncompacted BLASes and build scratch live in a separate ephemeral allocator so their 3-frame lifetime never fragments persistent blocks.
@@ -656,8 +660,12 @@ impl Gpu {
             let layout = raw.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)?;
             let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
             let timeline = raw.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None)?;
+            let _span_pc_read = heaven_asset::trace::span("gpu", "gpu.pipelines_bin_read");
             let kept = crate::keep::there();
+            drop(_span_pc_read);
+            let _span_pc_create = heaven_asset::trace::span_detail("gpu", "gpu.create_pipeline_cache", || format!("{} KiB", kept.len() >> 10));
             let pipelines = raw.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&kept), None)?;
+            drop(_span_pc_create);
 
             let mut limits = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
             let mut driver = vk::PhysicalDeviceDriverProperties::default();
@@ -803,6 +811,22 @@ impl Gpu {
             .sum()
     }
 
+    /// Total device-local memory budget reported by Vulkan (`EXT_memory_budget`), or 0 when unavailable.
+    pub fn memory_budget(&self) -> u64 {
+        if !self.core.budget {
+            return 0;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut about = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: the card is alive as long as `self`, and the extension is on.
+        unsafe { self.core.instance.get_physical_device_memory_properties2(self.physical, &mut about) };
+        let heaps = about.memory_properties;
+        (0..heaps.memory_heap_count as usize)
+            .filter(|it| heaps.memory_heaps[*it].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|it| budget.heap_budget[it])
+            .sum()
+    }
+
     /// Full breakdown of live allocations, allocator block capacity/empty space, and Vulkan heap usage.
     pub fn memory_report(&self) -> MemoryReport {
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
@@ -929,6 +953,8 @@ impl Gpu {
 
     /// Wait until the card has nothing left to do.
     pub fn idle(&self) {
+        heaven_asset::trace::count(heaven_asset::trace::Metric::GpuIdle);
+        let _span = heaven_asset::trace::span("gpu", "gpu.idle");
         if let Err(error) = self.core.rests() {
             eprintln!("the graphics card stopped: {error}");
             crate::command::gone();

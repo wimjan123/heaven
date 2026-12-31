@@ -80,10 +80,16 @@ pub fn lost(what: String) {
 
 pub fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
     note(path.as_ref());
-    std::fs::read(path)
+    crate::trace::count(crate::trace::Metric::TrailRead);
+    let data = std::fs::read(path)?;
+    crate::trace::count_add(crate::trace::Metric::TrailReadBytes, data.len() as u64);
+    Ok(data)
 }
 
 pub fn text(path: impl AsRef<Path>) -> Result<String> {
     note(path.as_ref());
-    std::fs::read_to_string(path)
+    crate::trace::count(crate::trace::Metric::TrailRead);
+    let data = std::fs::read_to_string(path)?;
+    crate::trace::count_add(crate::trace::Metric::TrailReadBytes, data.len() as u64);
+    Ok(data)
 }

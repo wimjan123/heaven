@@ -15,7 +15,7 @@ use rune::{ClipboardContent, Drag, Key, KeyEvent, Mods, Phase, PointerButton, Te
 use crate::{
     audio::AudioPlayer,
     engine::{DrawRequest, Live, LiveFace, RenderBackend, RenderEvent},
-    fixes::{FixEntry, FixStatus, FixStore, load_git_fixes, parse_pasted_fixes, read_fix_store, save_fix_store},
+    fixes::{FIX_STORE_FILE, FixEntry, FixStatus, FixStore, load_git_fixes, parse_pasted_fixes, read_fix_store, save_fix_store},
     mocap::{
         Mocap, News, Piece, Sample,
         body::Moves,
@@ -136,7 +136,7 @@ pub struct RegieApp {
     pub scenes: Vec<SceneInfo>,
     pub scene_index: usize,
     pub book: BTreeMap<String, Vec<Note>>,
-    pub deleted: Vec<Vec<Note>>,
+    pub deleted: Vec<Vec<(usize, Note)>>,
     pub active_note_id: Option<String>,
     pub select_mode: bool,
     pub selected_notes: HashSet<String>,
@@ -162,10 +162,13 @@ pub struct RegieApp {
     pub displayed_camera: Adjustment,
     /// Somebody in the picture has a face that is performed.
     displayed_face: bool,
+    /// Whether `last_pixels` came from a fully settled frame (not an interactive or mid-refinement draw).
+    pub displayed_settled: bool,
     pub loading_message: String,
     pub status: String,
     pub dirty: bool,
     pub audio_available: bool,
+    pub audio_pending: bool,
     pub audio_tip: String,
 
     pub frame: u32,
@@ -195,6 +198,8 @@ pub struct RegieApp {
     pub flight_last_clock: Option<f64>,
     pub refine_due: Option<f64>,
     pub settle_left: u8,
+    /// Whether we are currently receiving progressive refinement draws toward a settled frame.
+    settling: bool,
 
     pub ranging_armed: bool,
     pub active_area: Option<[f32; 4]>,
@@ -270,7 +275,7 @@ impl RegieApp {
         for scene in &config.scenes {
             book.insert(scene.name.clone(), read_notes(&folder.join(format!("{}.json", scene.name)))?);
         }
-        let fix_store = read_fix_store(&folder.join("seen_fixes.json")).unwrap_or_default();
+        let fix_store = read_fix_store(&folder.join(FIX_STORE_FILE))?;
         let scene_index = config.initial.as_deref().and_then(|name| config.scenes.iter().position(|s| s.name == name)).unwrap_or(0);
         let initial_name = config.scenes.get(scene_index).map(|s| s.name.clone()).unwrap_or_default();
         let audio_available = audio.is_available();
@@ -307,10 +312,12 @@ impl RegieApp {
             last_pixels: None,
             displayed_camera: Adjustment::default(),
             displayed_face: false,
+            displayed_settled: false,
             loading_message: format!("{initial_name} wordt voorbereid…"),
             status: "Scène laden…".into(),
             dirty: false,
             audio_available,
+            audio_pending: false,
             audio_tip,
             frame: 0,
             quality: Preview::Fast,
@@ -336,6 +343,7 @@ impl RegieApp {
             flight_last_clock: None,
             refine_due: None,
             settle_left: 0,
+            settling: false,
             ranging_armed: false,
             active_area: None,
             monitor_drag: None,
@@ -509,12 +517,14 @@ impl RegieApp {
         self.stop_settle();
         self.pause(false);
         self.audio.clear();
+        self.audio_pending = false;
         self.generation += 1;
         self.deleted.clear();
         self.clear_selection();
         self.pending_note = None;
         self.view = None;
         self.last_pixels = None;
+        self.displayed_settled = false;
         self.plan = None;
         self.frame = 0;
         self.in_flight = false;
@@ -534,6 +544,9 @@ impl RegieApp {
         self.measuring = None;
         self.waiting.clear();
         self.show_original = false;
+        if self.pending_fix_jump.is_none() {
+            self.active_fix_id = None;
+        }
         self.set_active_note(None);
         let name = self.scene_name().to_string();
         self.loading_message = format!("{name} wordt voorbereid…");
@@ -602,9 +615,12 @@ impl RegieApp {
                     && self.monitor_drag.is_none()
                     && self.timeline_drag.is_none()
                 {
-                    self.settle_left = 4;
+                    self.settling = true;
                     if !self.in_flight {
+                        self.settle_left = 3;
                         self.send_draw(self.frame, false);
+                    } else {
+                        self.settle_left = 4;
                     }
                 }
             } else {
@@ -625,10 +641,10 @@ impl RegieApp {
         changed
     }
 
-    /// Block until the initial scene finishes loading and renders its first frame (for headless captures).
+    /// Block until the initial scene finishes loading and renders its settled first frame (for headless captures).
     pub fn wait_for_initial_frame(&mut self, timeout: Duration) {
         let deadline = std::time::Instant::now() + timeout;
-        while self.view.is_none() && std::time::Instant::now() < deadline {
+        while std::time::Instant::now() < deadline {
             let mut failed = false;
             for event in self.backend.drain_events() {
                 if matches!(event, RenderEvent::Failed { .. }) {
@@ -636,10 +652,10 @@ impl RegieApp {
                 }
                 self.handle_render_event(event, None);
             }
-            if failed || self.view.is_some() {
+            if failed || (self.view.is_some() && !self.in_flight && self.queued_draw.is_none() && self.settle_left == 0) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -652,7 +668,7 @@ impl RegieApp {
                 self.loading_message = format!("{}\n\n{text}", self.scene_name());
                 true
             }
-            RenderEvent::Ready { generation, plan, audio, audio_error } => {
+            RenderEvent::Ready { generation, plan, audio, audio_error, audio_pending } => {
                 if generation != self.generation {
                     return false;
                 }
@@ -660,12 +676,17 @@ impl RegieApp {
                 self.timeline_length = plan.frames.max(1) as f32;
                 self.performer = self.performer.take().filter(|it| plan.people.contains(it)).or_else(|| plan.people.first().cloned());
                 self.plan = Some(plan);
+                self.audio_pending = audio_pending;
                 if let Some(samples) = audio
                     && self.audio.is_available()
                 {
                     self.audio.set_track(samples);
                     self.audio_available = true;
                     self.audio_tip = "Geluid aan of uit".into();
+                } else if audio_pending {
+                    self.audio.clear();
+                    self.audio_available = false;
+                    self.audio_tip = "Geluid laden…".into();
                 } else {
                     self.audio.clear();
                     self.audio_available = false;
@@ -692,7 +713,38 @@ impl RegieApp {
                 }
                 true
             }
-            RenderEvent::Frame { generation, request, shot, pixels, distance } => {
+            RenderEvent::AudioReady { generation, audio, audio_error } => {
+                if generation != self.generation {
+                    return false;
+                }
+                self.audio_pending = false;
+                if let Some(samples) = audio
+                    && self.audio.is_available()
+                {
+                    self.audio.set_track(samples);
+                    self.audio_available = true;
+                    self.audio_tip = "Geluid aan of uit".into();
+                    if self.playing
+                        && let Some(plan) = &self.plan
+                    {
+                        let fps = plan.fps.max(1) as f64;
+                        self.audio.set_rate(self.playback_rate());
+                        self.audio.set_muted(self.muted);
+                        self.audio.seek_seconds(f64::from(self.frame) / fps);
+                        self.audio.set_playing(true);
+                    }
+                    if self.view.is_some() && self.status == "Geluid niet beschikbaar" {
+                        self.status = if !self.entries().is_empty() { "Lokaal opgeslagen".into() } else { "Klaar".into() };
+                    }
+                } else {
+                    self.audio.clear();
+                    self.audio_available = false;
+                    self.audio_tip =
+                        audio_error.or_else(|| self.audio.device_error().map(ToString::to_string)).unwrap_or_else(|| "Geluid niet beschikbaar".into());
+                }
+                true
+            }
+            RenderEvent::Frame { generation, request, shot, pixels, distance, more_settle } => {
                 if generation != self.generation {
                     return false;
                 }
@@ -721,7 +773,7 @@ impl RegieApp {
                     }
                 }
                 if self.view.is_none() {
-                    self.status = if !self.audio_available {
+                    self.status = if !self.audio_available && !self.audio_pending {
                         "Geluid niet beschikbaar".into()
                     } else if !self.entries().is_empty() {
                         "Lokaal opgeslagen".into()
@@ -735,12 +787,29 @@ impl RegieApp {
                 self.last_pixels = Some(pixels);
                 self.displayed_camera = request.camera;
                 self.displayed_face = request.live.is_some();
+                if request.still {
+                    if more_settle > 0 {
+                        self.displayed_settled = false;
+                        self.settling = true;
+                        self.settle_left = more_settle;
+                    } else {
+                        self.displayed_settled = true;
+                        self.settling = false;
+                        self.settle_left = 0;
+                    }
+                } else if self.settling && self.settle_left == 0 && more_settle == 0 {
+                    self.displayed_settled = true;
+                    self.settling = false;
+                } else {
+                    self.displayed_settled = false;
+                }
                 if let Some(distance) = distance {
                     self.focus_at(&request, distance);
                 }
                 self.catch_up();
 
-                if let Some(pending) = self.pending_note.as_ref()
+                if self.displayed_settled
+                    && let Some(pending) = self.pending_note.as_ref()
                     && shot_frame == pending.start
                     && request.camera == pending.camera
                     && request.live.is_none()
@@ -750,19 +819,18 @@ impl RegieApp {
                 }
                 if self.autoplay {
                     self.autoplay = false;
+                    self.stop_settle();
                     if let Some(tx) = tx {
                         self.toggle_play(tx);
                     }
-                } else if self.settle_left > 0
-                    && !self.playing
-                    && self.pending_note.is_none()
-                    && self.held_keys.is_empty()
-                    && self.monitor_drag.is_none()
-                    && self.timeline_drag.is_none()
-                {
-                    self.settle_left -= 1;
-                    if !self.in_flight && self.queued_draw.is_none() {
-                        self.send_draw(self.frame, false);
+                } else if self.settle_left > 0 {
+                    if !self.playing && self.held_keys.is_empty() && self.monitor_drag.is_none() && self.timeline_drag.is_none() {
+                        if !self.in_flight && self.queued_draw.is_none() {
+                            self.settle_left -= 1;
+                            self.send_draw(self.frame, false);
+                        }
+                    } else {
+                        self.stop_settle();
                     }
                 }
                 true
@@ -777,9 +845,11 @@ impl RegieApp {
                 self.autoplay = false;
                 self.in_flight = false;
                 self.queued_draw = None;
+                self.pending_note = None;
                 self.plan = None;
                 self.view = None;
                 self.last_pixels = None;
+                self.displayed_settled = false;
                 let tail: String = message.chars().rev().take(500).collect::<String>().chars().rev().collect();
                 self.loading_message = format!("De scène kon niet worden getoond. Probeer opnieuw met de herlaadknop.\n\n{tail}");
                 self.status = "Laden mislukt".into();
@@ -789,6 +859,9 @@ impl RegieApp {
     }
 
     pub fn send_draw(&mut self, frame: u32, still: bool) {
+        if still {
+            self.stop_settle();
+        }
         let camera = self.camera_at(frame);
         // The point is only where it was in the picture that somebody clicked in.
         self.measuring = self.measuring.filter(|it| it.frame == frame && it.camera == camera);
@@ -836,6 +909,7 @@ impl RegieApp {
     }
 
     pub fn seek(&mut self, frame: u32, still: bool) {
+        self.cancel_pending_note();
         self.stop_flight();
         self.stop_settle();
         self.waiting.clear();
@@ -864,6 +938,7 @@ impl RegieApp {
             self.pause(false);
         }
         self.view = None;
+        self.displayed_settled = false;
         self.status = "Kwaliteit aanpassen…".into();
         self.send_draw(self.frame, true);
     }
@@ -888,6 +963,7 @@ impl RegieApp {
             self.pause(true);
             return;
         }
+        self.cancel_pending_note();
         let Some(plan) = &self.plan else { return };
         let fps = plan.fps.max(1) as f64;
         let (start, end) = self.limits();
@@ -989,6 +1065,7 @@ impl RegieApp {
         self.tab = tab;
         self.ranging_armed = false;
         if tab == SidebarTab::Mocap {
+            self.cancel_pending_note();
             self.open_mocap();
             // The studio is another picture than the scene that was there.
             self.show_studio();
@@ -1015,10 +1092,12 @@ impl RegieApp {
     pub fn stop_settle(&mut self) {
         self.refine_due = None;
         self.settle_left = 0;
+        self.settling = false;
     }
 
     fn schedule_refine(&mut self, tx: Option<&mut Tx>) {
         self.settle_left = 0;
+        self.settling = false;
         self.refine_due = Some(self.clock_now + 0.12);
         if let Some(tx) = tx {
             tx.wake_after(Duration::from_millis(125));
@@ -1223,6 +1302,7 @@ impl RegieApp {
     pub fn on_key_down(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         self.live_mods = ev.mods;
         if ev.key == Key::Escape {
+            self.cancel_pending_note();
             self.stop_flight();
             self.finish_recording();
             self.monitor_drag = None;
@@ -1319,7 +1399,14 @@ impl RegieApp {
                     self.seek(last, true);
                     return true;
                 }
-                Key::Delete | Key::Backspace if self.tab == SidebarTab::Feedback && self.feedback_view == FeedbackView::Notes => {
+                Key::Delete | Key::Backspace if !tx.key_repeat() && self.tab == SidebarTab::Feedback && self.feedback_view == FeedbackView::Notes => {
+                    if self.select_mode {
+                        if !self.selected_notes.is_empty() {
+                            self.delete_selected_notes();
+                            return true;
+                        }
+                        return false;
+                    }
                     if !self.selected_notes.is_empty() {
                         self.delete_selected_notes();
                         return true;
@@ -1532,7 +1619,7 @@ impl RegieApp {
     }
 
     pub fn handle_timeline_drag(&mut self, drag: &Drag, tx: &mut Tx) {
-        if self.plan.is_none() || self.mocap.is_busy() || tx.button() != PointerButton::Primary {
+        if self.plan.is_none() || self.mocap.is_busy() || self.pending_note.is_some() || tx.button() != PointerButton::Primary {
             return;
         }
         match drag.phase {
@@ -1540,17 +1627,9 @@ impl RegieApp {
                 self.open_menu = None;
                 tx.blur();
                 let ranging = self.ranging_armed || tx.mods().shift;
-                // Click a note or open fix marker in the marker band (y: 26..64).
+                // Click an open fix marker or note marker in the marker band (y: 26..64).
+                // Open fix diamonds are drawn on top of notes, so they take hit priority when overlapping.
                 if !ranging && (26.0..=64.0).contains(&drag.y) {
-                    let hit = self.entries().iter().rev().find(|n| {
-                        let x0 = self.timeline_x(n.start as f32, drag.w);
-                        let x1 = self.timeline_x(n.end as f32, drag.w);
-                        drag.x >= x0 - 7.0 && drag.x <= x1 + 7.0
-                    });
-                    if let Some(note) = hit.cloned() {
-                        self.select_note(&note);
-                        return;
-                    }
                     if let Some(plan) = &self.plan {
                         let fix_hit = self
                             .fixes
@@ -1565,6 +1644,15 @@ impl RegieApp {
                             self.jump_to_fix(&fix_id);
                             return;
                         }
+                    }
+                    let hit = self.entries().iter().rev().find(|n| {
+                        let x0 = self.timeline_x(n.start as f32, drag.w);
+                        let x1 = self.timeline_x(n.end as f32, drag.w);
+                        drag.x >= x0 - 7.0 && drag.x <= x1 + 7.0
+                    });
+                    if let Some(note) = hit.cloned() {
+                        self.select_note(&note);
+                        return;
                     }
                 }
                 let at = self.timeline_frame_at(drag.x, drag.w);
@@ -1615,6 +1703,9 @@ impl RegieApp {
         self.leave_mocap();
         self.stop_flight();
         self.stop_settle();
+        self.monitor_drag = None;
+        self.timeline_drag = None;
+        self.around_drag = None;
         self.pause(false);
         self.ranging_armed = false;
         self.measuring = None;
@@ -1622,7 +1713,8 @@ impl RegieApp {
         self.clear_selection();
         let cam = self.camera_at(start);
         self.pending_note = Some(PendingNote { start, end, camera: cam, area, reply_to });
-        if let Some(view) = &self.view
+        if self.displayed_settled
+            && let Some(view) = &self.view
             && view.frame == start
             && self.displayed_camera == cam
             && !self.displayed_face
@@ -1644,6 +1736,7 @@ impl RegieApp {
         let Some(shot) = self.view.clone() else { return };
         let Some(pixels) = self.last_pixels.clone() else { return };
         let mut note = make_note(&plan, pending.start, pending.end, shot.clone(), pending.camera, pending.area);
+        let reply_fix_id = pending.reply_to.as_ref().map(|r| r.fix_id.clone());
         note.reply_to = pending.reply_to;
         let png_path = self.folder.join(format!("{}.png", note.id));
         if let Err(err) = save_annotated_png(&png_path, shot.size, &pixels, pending.area) {
@@ -1659,14 +1752,34 @@ impl RegieApp {
         self.tab = SidebarTab::Feedback;
         self.feedback_view = FeedbackView::Notes;
         self.set_active_note(Some(id));
-        self.persist();
+        let saved = self.persist();
+        if saved && let Some(fix_id) = reply_fix_id {
+            let prev = self.fix_store.statuses.insert(fix_id.clone(), FixStatus::Replied);
+            if !self.persist_fix_store() {
+                match prev {
+                    Some(st) => {
+                        self.fix_store.statuses.insert(fix_id, st);
+                    }
+                    None => {
+                        self.fix_store.statuses.remove(&fix_id);
+                    }
+                }
+            }
+        }
         tx.focus("note-editor", false);
+    }
+
+    fn cancel_pending_note(&mut self) {
+        if self.pending_note.take().is_some() && self.status == "Beeld vastleggen…" {
+            self.status = if !self.entries().is_empty() { "Lokaal opgeslagen".into() } else { "Klaar".into() };
+        }
     }
 
     pub fn select_note(&mut self, note: &Note) {
         if self.plan.is_none() {
             return;
         }
+        self.cancel_pending_note();
         self.leave_mocap();
         self.stop_flight();
         self.stop_settle();
@@ -1675,6 +1788,7 @@ impl RegieApp {
         self.pause(false);
         self.tab = SidebarTab::Feedback;
         self.feedback_view = FeedbackView::Notes;
+        self.active_fix_id = None;
         self.show_original = false;
         self.set_active_note(Some(note.id.clone()));
         self.show_time(note.start);
@@ -1785,9 +1899,9 @@ impl RegieApp {
         let mut removed = Vec::new();
         if let Some(entries) = self.book.get_mut(&name) {
             let mut kept = Vec::with_capacity(entries.len());
-            for note in entries.drain(..) {
+            for (idx, note) in entries.drain(..).enumerate() {
                 if selected.contains(&note.id) {
-                    removed.push(note);
+                    removed.push((idx, note));
                 } else {
                     kept.push(note);
                 }
@@ -1817,23 +1931,26 @@ impl RegieApp {
         {
             let removed = entries.remove(pos);
             self.selected_notes.remove(&id);
-            self.deleted.push(vec![removed]);
+            self.deleted.push(vec![(pos, removed)]);
             self.set_active_note(None);
             self.persist();
         }
     }
 
     pub fn restore_deleted_note(&mut self) {
-        let Some(batch) = self.deleted.pop() else { return };
+        let Some(mut batch) = self.deleted.pop() else { return };
         if batch.is_empty() {
             return;
         }
+        batch.sort_by_key(|(idx, _)| *idx);
         let count = batch.len();
-        let first = batch[0].clone();
+        let first = batch[0].1.clone();
         let name = self.scene_name().to_string();
         if let Some(entries) = self.book.get_mut(&name) {
-            entries.extend(batch);
-            entries.sort_by_key(|n| n.start);
+            for (idx, note) in batch {
+                let at = idx.min(entries.len());
+                entries.insert(at, note);
+            }
         }
         self.select_note(&first);
         if self.persist() && count > 1 {
@@ -1856,7 +1973,7 @@ impl RegieApp {
     }
 
     pub fn persist_fix_store(&mut self) -> bool {
-        let path = self.folder.join("seen_fixes.json");
+        let path = self.folder.join(FIX_STORE_FILE);
         match save_fix_store(&path, &self.fix_store) {
             Ok(()) => true,
             Err(err) => {
@@ -1912,6 +2029,7 @@ impl RegieApp {
         if self.mocap.is_busy() {
             return;
         }
+        self.cancel_pending_note();
         self.leave_mocap();
         self.stop_flight();
         self.stop_settle();
@@ -1928,12 +2046,18 @@ impl RegieApp {
                 self.pending_fix_jump = Some(PendingFixJump { fix_id: fix.id, reply: false });
                 self.open_scene_for_fix(index);
             } else {
+                self.pending_fix_jump = None;
                 self.status = format!("Scène {} niet gevonden", fix.scene);
             }
             return;
         }
 
-        let Some(plan) = &self.plan else { return };
+        let Some(plan) = &self.plan else {
+            // Scene is still loading: replace any earlier queued jump with this one.
+            self.pending_fix_jump = Some(PendingFixJump { fix_id: fix.id, reply: false });
+            return;
+        };
+        self.pending_fix_jump = None;
         let target = fix.anchor.resolve(plan);
         // Always show the new build's real camera, never an old note's camera override.
         self.show_original = !self.proposal_at(target).is_empty();
@@ -1965,9 +2089,18 @@ impl RegieApp {
     }
 
     pub fn accept_fix(&mut self, id: &str) {
-        self.fix_store.statuses.insert(id.to_string(), FixStatus::Accepted);
+        let prev = self.fix_store.statuses.insert(id.to_string(), FixStatus::Accepted);
         if self.persist_fix_store() {
             self.status = "Fix afgevinkt".into();
+        } else {
+            match prev {
+                Some(st) => {
+                    self.fix_store.statuses.insert(id.to_string(), st);
+                }
+                None => {
+                    self.fix_store.statuses.remove(id);
+                }
+            }
         }
     }
 
@@ -1977,27 +2110,34 @@ impl RegieApp {
             return;
         }
         let count = ids.len();
+        let prev = self.fix_store.statuses.clone();
         for id in ids {
             self.fix_store.statuses.insert(id, FixStatus::Accepted);
         }
         if self.persist_fix_store() {
             self.status = if count == 1 { "1 fix afgevinkt".into() } else { format!("{count} fixes afgevinkt") };
+        } else {
+            self.fix_store.statuses = prev;
         }
     }
 
     pub fn reopen_fix(&mut self, id: &str) {
-        self.fix_store.statuses.remove(id);
+        let prev = self.fix_store.statuses.remove(id);
         if self.persist_fix_store() {
             self.status = "Fix heropend".into();
+        } else if let Some(st) = prev {
+            self.fix_store.statuses.insert(id.to_string(), st);
         }
     }
 
     /// Create a follow-up note replying directly to `id`, preserving the prior fix context for `Kopieer alles`.
+    /// Review status (`Replied`) is persisted only after the screenshot and note are saved.
     pub fn reply_to_fix(&mut self, id: &str, tx: &mut Tx) {
         let Some(fix) = self.fixes.iter().find(|f| f.id == id).cloned() else { return };
         if self.mocap.is_busy() {
             return;
         }
+        self.cancel_pending_note();
         if fix.scene != self.scene_name() {
             if let Some(index) = self.scenes.iter().position(|s| s.name == fix.scene) {
                 self.tab = SidebarTab::Feedback;
@@ -2006,18 +2146,31 @@ impl RegieApp {
                 self.pending_fix_jump = Some(PendingFixJump { fix_id: fix.id, reply: true });
                 self.open_scene_for_fix(index);
             } else {
+                self.pending_fix_jump = None;
                 self.status = format!("Scène {} niet gevonden", fix.scene);
             }
             return;
         }
-        let Some(plan) = &self.plan else { return };
-        let target = if self.active_fix_id.as_deref() == Some(id) { self.frame } else { fix.anchor.resolve(plan) };
+        let Some(plan) = &self.plan else {
+            // Scene is still loading: replace any earlier queued jump with this reply.
+            self.active_fix_id = Some(fix.id.clone());
+            self.pending_fix_jump = Some(PendingFixJump { fix_id: fix.id, reply: true });
+            return;
+        };
+        self.pending_fix_jump = None;
+        let already_landed = self.active_fix_id.as_deref() == Some(id) && self.active_note_id.is_none();
+        let target = if already_landed { self.frame } else { fix.anchor.resolve(plan) };
+        if !already_landed {
+            // Never inherit a previous note's area highlight or camera override when replying directly to a fix.
+            self.set_active_note(None);
+            self.active_area = None;
+            self.show_original = !self.proposal_at(target).is_empty();
+        }
+        let area = if already_landed { self.active_area } else { None };
         let original_note = fix.note_id.as_deref().and_then(|nid| self.note_by_id(nid)).map(|n| n.text.clone()).filter(|t| !t.trim().is_empty());
         let reply = FixReply { fix_id: fix.id.clone(), commit: fix.commit.clone(), summary: fix.summary.clone(), original_note };
-        self.fix_store.statuses.insert(fix.id.clone(), FixStatus::Replied);
-        self.persist_fix_store();
         self.active_fix_id = Some(fix.id);
-        self.add_note_with_reply(target, target, self.active_area, Some(reply), tx);
+        self.add_note_with_reply(target, target, area, Some(reply), tx);
     }
 
     pub fn paste_fixes(&mut self, tx: &mut Tx) {
@@ -2045,15 +2198,17 @@ impl RegieApp {
             self.status = "Deze fixes staan er al in".into();
             return 0;
         }
-        let first_id = added[0].id.clone();
-        // Newest pasted items appear first.
+        // Newest pasted items appear first; roll back on persistence failure.
+        let prev_pasted = self.fix_store.pasted.clone();
         added.append(&mut self.fix_store.pasted);
         self.fix_store.pasted = added;
-        self.persist_fix_store();
+        if !self.persist_fix_store() {
+            self.fix_store.pasted = prev_pasted;
+            return 0;
+        }
         self.reload_fixes();
         self.tab = SidebarTab::Feedback;
         self.feedback_view = FeedbackView::Fixes;
-        self.active_fix_id = Some(first_id);
         self.status = if count == 1 { "1 fix geplakt".into() } else { format!("{count} fixes geplakt") };
         count
     }

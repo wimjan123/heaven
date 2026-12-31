@@ -61,8 +61,13 @@ pub struct Blobs {
 impl Blobs {
     pub fn open(path: &Path) -> Result<Self> {
         crate::trail::note(path);
+        Self::open_cache(path)
+    }
+
+    /// Open a `.heav` cache file without registering it in asset trail/hot-reload tracking.
+    pub fn open_cache(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        // SAFETY: baked and raw files are written under a temporary name and moved into place, so nobody changes one that is open.
+        // SAFETY: baked and cache files are written under a temporary name and moved into place, so nobody changes one that is open.
         let map = unsafe { Mmap::map(&file)? };
         Self::parse(map).with_context(|| format!("reading {}", path.display()))
     }

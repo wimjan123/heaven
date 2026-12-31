@@ -6,6 +6,7 @@
 pub mod blob;
 pub mod camera;
 pub mod contact;
+pub mod disk_cache;
 pub mod ground;
 pub mod home;
 pub mod live;
@@ -13,6 +14,7 @@ pub mod pack;
 pub mod prop;
 pub mod raw;
 pub mod seen;
+pub mod trace;
 pub mod trail;
 pub mod ui;
 pub mod wrinkles;
