@@ -19,13 +19,16 @@ python3 tools/setup.py --check --no-dlss
 
 Add `--dlss` instead of `--no-dlss` on an NVIDIA RTX machine with Vulkan C headers installed. Pass `--windows` for cross-compilation tools or `--extras` for `sccache`, `cargo-nextest`, and Arch Vulkan validation layers.
 
-Run structural checks, formatting, clippy, and tests:
+Run the quick checks while editing. Before committing, run the workspace verification from the repository root.
 
 ```bash
-python3 tools/check.py --clippy
-cargo test --workspace --lib
-cargo test -p heaven-clip
+python3 tools/check.py
+tools/verify
 ```
+
+The quick checks cover architecture, documentation, Python tools and Rust formatting. NumPy enables the balance and motion capture tests. Video tests also use FFmpeg and ffprobe. See [focused checks by area](docs/architecture.md#focused-checks) for shorter feedback loops.
+
+`tools/verify` adds Clippy and CPU tests. It includes GPU tests for changes to the renderer or its dependencies, scenes, benchmarks, assets and shaders. It also runs them when there are no changes or no merge base with `origin/master`. Use `tools/verify --needs-gpu` to see the decision, `--full` to include GPU tests explicitly, or `--cpu` on a headless machine.
 
 Inspect a motion clip or `Score` JSON offline from three camera angles with live CoM, ZMP, and ghost-force telemetry:
 
@@ -34,14 +37,7 @@ cargo run -p heaven-clip --example inspect_take -- --score-crate 2 25 --solve --
 python3 tools/motion_preview.py trace.json --sheet sheet.png
 ```
 
-Run the GPU Vulkan and renderer integration tests on a machine with a supported graphics card (omit `HEAVEN_NO_CARD`):
-
-```bash
-cargo test -p heaven-gpu --tests -- --test-threads=1
-cargo test -p heaven-render --tests -- --test-threads=1
-```
-
-Set `HEAVEN_NO_CARD=1` on headless CPU-only machines to skip GPU tests.
+To run just the GPU suites, unset `HEAVEN_NO_CARD` and run `tools/verify --gpu`. Setting `HEAVEN_NO_CARD=1` skips GPU tests even with `--full` or `--gpu`.
 
 ## Documentation
 

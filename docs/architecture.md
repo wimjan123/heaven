@@ -19,7 +19,22 @@ Reference for the crate layout, shader search order, and cache/SDK paths in Heav
 | `heaven-game` | The rules of a game without a window: text with choices (`Story`, `Facts`), what plays when (`Play`), walking (`Walker`, `Roam`), somebody who stands in for a player (`StandIn`), menus, saved games, what he leaves behind in every place (`Traces`), sound, and the trait for a vehicle (`ride`) | `heaven-asset`, `heaven-scene` | Allowed (settings of Windows) |
 | `heaven-play` | The commands of a game: `play`, `try`, `rehearse`, `sync`, `shot`, `film`, `films` and `place`. A game fills in a `Host` with its folders, vehicles and weather, and calls `run`. Scenes and saved games open in a thread of their own while the window shows a picture that the processor paints (`waits.rs`, `Swapchain::still`), so the card has one queue behind a lock. `play` without the name of a scene opens the game that somebody played last and waits for him behind "Continue"; with a name it begins there. `film`, `play --film` and `films` stream GPU NV12 readbacks through a 4-slot async ring to FFmpeg (NVENC or libx264), default to fast low-VRAM 720p/30fps captures (`--final` for archival 1080p native), and support parallel segment workers (`--jobs N`) and warm multi-clip batches (`films`) | `heaven-asset`, `heaven-game`, `heaven-gpu`, `heaven-render`, `heaven-scene` | Allowed (SDL for gamepads) |
 | `heaven-regie` | Native GPU-rendered scene direction workspace built with Rune (`anomalyco/rune`). Drives `heaven-play::Session` + `heaven-render::Readbacks` in-process on a background worker thread, streams RGBA8 frames straight into Rune's `NativeSurface`, plays scene audio in-process via `cpal`, and supports timeline scrubbing, GPU-composited area/range hatching, WASD free-fly camera proposals that each belong to one shot (position, field of view, focus by clicking in the picture, and aperture), local JSON/PNG notes, copying the feedback on the open scene as portable files (instructions plus pictures under `Saved/Regie/Kopie`), and [motion capture](mocap.md) with an iPhone and any browser as camera. A tool: nothing may depend on it | `heaven-asset`, `heaven-clip`, `heaven-game`, `heaven-gpu`, `heaven-play`, `heaven-render`, `heaven-scene` | `#![forbid(unsafe_code)]` |
-| `heaven-bench` | Close-up benchmarks and quality gates for hands, props and ground. A tool: nothing may depend on it | All of them | `#![forbid(unsafe_code)]` |
+| `heaven-bench` | Close-up benchmarks and quality gates for hands, props and ground. No other crate may depend on it | `heaven-asset`, `heaven-anim`, `heaven-bake`, `heaven-clip`, `heaven-gpu`, `heaven-render`, `heaven-tumble` | `#![forbid(unsafe_code)]` |
+
+## Focused checks
+
+Run these from the repository root. Regie's tests use a mock render backend and temporary scene folders.
+
+| Area | Start here | Focused command |
+| --- | --- | --- |
+| Fix anchors, Git history and clipboard formats | [fixes.rs](../crates/heaven-regie/src/fixes.rs) | `cargo test -p heaven-regie --lib fixes::` |
+| Fix navigation, replies and failed saves | [app/review.rs](../crates/heaven-regie/src/app/review.rs), [note files](../crates/heaven-regie/src/model.rs), [failure cases](../crates/heaven-regie/src/tests/review.rs) | `cargo test -p heaven-regie --lib -- fix review` |
+| Playback, camera and progressive rendering | [app state](../crates/heaven-regie/src/app.rs), [worker](../crates/heaven-regie/src/engine.rs), [widgets](../crates/heaven-regie/src/view.rs) | `cargo test -p heaven-regie --lib` |
+| Scene cache validity | [stage construction](../crates/heaven-scene/src/stage.rs), [cache policy](../crates/heaven-scene/src/lib.rs), [plan inputs](../crates/heaven-scene/src/plan.rs) | `cargo test -p heaven-scene --lib -- cache motion_sig` |
+| Body tracking and movement | [live poses](../crates/heaven-anim/src/watched.rs), [recordings](../crates/heaven-anim/src/acted.rs), [body surface](../crates/heaven-anim/src/shell.rs) | `cargo test -p heaven-anim --lib -- watched:: acted:: shell::` |
+| Recording sync and video frames | [sound.py](../tools/mocap/sound.py), [watch.py](../tools/mocap/watch.py) | `python3 -m unittest tools.mocap.test_sound tools.mocap.test_watch` |
+
+The [motion solver tests](../tools/mocap/test_solve.py) run separately with NumPy and Torch using `python3 -m unittest tools.mocap.test_solve`. The [recording guide](mocap.md) covers the models needed to process actual footage.
 
 ## Shader search paths and material looks
 
