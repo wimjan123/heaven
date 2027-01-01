@@ -11,10 +11,12 @@ mod again;
 mod aside;
 mod bed;
 mod blocks;
+mod config;
 mod flakes;
 mod flesh;
 mod frame;
 mod hair;
+mod inspect;
 mod lamps;
 mod lens;
 mod looks;
@@ -28,6 +30,7 @@ mod shared;
 mod sharpen;
 mod smoke;
 mod still;
+mod tracing;
 mod turns;
 mod unlit;
 mod version;
@@ -35,8 +38,7 @@ mod wishes;
 mod words;
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    hash::{DefaultHasher, Hasher},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -45,6 +47,8 @@ use anyhow::{Context, Result, ensure};
 use ash::vk;
 pub use bed::{Pressed, Soft, clod, dust, scatter, trail_dust};
 use blocks::{Blocks, Eye};
+pub use config::{DlssPreset, RenderConfig, Settle, engine_assets_dir, engine_shaders_dir};
+use config::{Kinds, generated_kinds_dir, look_dirs, own, write_kinds};
 pub use flakes::Flakes;
 pub use flesh::{FIRM, Firm, Flesh, cores, firm};
 pub use frame::{
@@ -55,9 +59,12 @@ use glam::{Affine3A, Vec2, Vec3};
 use hair::Hairs;
 pub use hair::{GuidePoint, Hair, HairId, HairLook};
 pub use heaven_asset::wrinkles;
-use heaven_asset::{blob::Blobs, home, pack, packed};
-use heaven_gpu::{Accel, Buffer, Cmd, Compute, Depth, Drawing, Gpu, Image, ImageKind, Mips, Raster, RasterState, Reach, Shaders, Target, Top, dlss, instance};
+use heaven_asset::{blob::Blobs, pack, packed};
+use heaven_gpu::{Accel, Buffer, Cmd, Compute, Depth, Drawing, Gpu, Image, ImageKind, Raster, Reach, Shaders, Target, dlss, instance};
 pub use heaven_gpu::{Blend, Timing, dlss::Quality};
+use inspect::Behind;
+#[cfg(test)]
+use inspect::read_half;
 pub use looks::Looks;
 pub use outside::Outside;
 pub use parcel::{HairParcel, Packer, ShapeParcel, TextureParcel};
@@ -66,48 +73,16 @@ pub use ripples::Ripples;
 use shape::{Shape, Truck};
 pub use smoke::{Ball, Billow, NODES, Smoke};
 pub use still::Still;
+use tracing::{
+    CELLS_WAIT, Cells, CellsPush, MAX_CELLS, MIN_CELLS, MOST_CLUSTERS, Passes, Pictures, Tracing, asks, compile, correct, draw_panes, draw_weather, far_from,
+    halton, inside, lamp, network_inputs, rows, transient, view_of,
+};
 pub use turns::Followed;
 use words::Writer;
 pub use words::{
     Blending, Border, Canvas, Clip, DARK, Eyes, Fill, FontId, Fonts, Glyph, Gradient, Hand, ImageId, Ink, Line, Mix, Part, PassId, Photo, Picture, Place,
     Plane, Rect, Row, Sign, Stroke,
 };
-
-/// DLSS Ray Reconstruction model requested when the first traced picture opens the network.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DlssPreset {
-    /// Let the driver choose.
-    #[default]
-    Default,
-    D = 4,
-    E = 5,
-    F = 6,
-}
-
-/// How the noise goes away.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Settle {
-    /// The network, from a smaller picture. For playing.
-    Network(Quality),
-    /// Our own way, which every card with rays can do. [`Settle::Network`] turns into this where there is no network.
-    Own(Quality),
-    /// So many pictures of the same moment on top of each other. For films, and to hold the network against.
-    Patience(u32),
-}
-
-/// A finished picture on its way back from the card, for a saved game.
-struct Behind {
-    back: Buffer,
-    size: [u32; 2],
-    /// The work of the card that brings it. None before it was asked, and the highest number while that is written.
-    done: Option<u64>,
-}
-
-impl Behind {
-    fn new(gpu: &Gpu, size: [u32; 2]) -> Result<Self> {
-        Ok(Self { back: gpu.buffer("photo read", u64::from(size[0]) * u64::from(size[1]) * 4, Reach::Read)?, size, done: None })
-    }
-}
 
 /// How one picture settles, now that it is known what this card can do.
 #[derive(Clone, Copy)]
@@ -169,247 +144,6 @@ struct Bent {
     takes: Option<Buffer>,
     /// Where its cores are in this picture, once something presses on cloth that is kept off its skin.
     posed: Option<Buffer>,
-}
-
-struct Pictures {
-    size: [u32; 2],
-    visible: Image,
-    /// The first cloth that one sees through, in front of what `visible` shows.
-    veil: Image,
-    depth: Image,
-    surface: Image,
-    color: Image,
-    normal: Image,
-    diffuse: Image,
-    specular: Image,
-    motion: Image,
-    distance: Image,
-    far: Image,
-}
-
-struct Passes {
-    deform: Arc<Compute>,
-    keep: Arc<Compute>,
-    settle_cells: Arc<Compute>,
-    grow_cells: Arc<Compute>,
-    solid: Arc<Raster>,
-    holes: Arc<Raster>,
-    veils: Arc<Raster>,
-    choose: Arc<Compute>,
-    solid_clusters: Arc<Raster>,
-    holed_clusters: Arc<Raster>,
-    patches: Arc<Raster>,
-    panes: Arc<Raster>,
-    streaks: Arc<Raster>,
-    splashes: Arc<Raster>,
-    specks: Arc<Raster>,
-    flakes: Arc<Raster>,
-    gather: Arc<Compute>,
-    shade: Arc<Compute>,
-    hung: Arc<Compute>,
-    leave: Arc<Compute>,
-    repaint: Arc<Compute>,
-    add: Arc<Compute>,
-    bloom: Arc<Compute>,
-    lens: [Arc<Compute>; 5],
-    finish: Arc<Compute>,
-}
-
-/// The table that turns light into the approved colours.
-struct Look {
-    picture: Image,
-    side: f32,
-    low: f32,
-    high: f32,
-}
-
-fn look(gpu: &mut Gpu, path: &Path) -> Result<Look> {
-    #[derive(serde::Deserialize)]
-    struct About {
-        side: u32,
-        low: f32,
-        high: f32,
-    }
-    let file = Blobs::open(path)?;
-    let About { side, low, high } = file.header()?;
-    let picture = gpu.image("look", ImageKind { format: vk::Format::R16G16B16A16_UNORM, size: [side; 3], mips: Mips::One, written: false, drawn: false })?;
-    let bytes = file.bytes("texels")?;
-    let mut staging = gpu.buffer("look", bytes.len() as u64, Reach::Write)?;
-    staging.write(0, bytes);
-    gpu.once(|cmd| {
-        cmd.load(&staging, 0, &picture, 0);
-        cmd.after();
-        Ok(())
-    })?;
-    Ok(Look { picture, side: side as f32, low, high })
-}
-
-/// Minimum and maximum bounce-light hash table sizes (powers of two).
-/// Starts at 512k cells (16 MB) and doubles up to 2M cells (64 MB) via GPU rehash when occupancy exceeds 45%.
-const MIN_CELLS: u32 = 1 << 19;
-const MAX_CELLS: u32 = 1 << 21;
-/// So many pictures without asking for a larger table after the card was full.
-const CELLS_WAIT: u64 = 180;
-
-struct Cells {
-    keys: Buffer,
-    sums: Buffer,
-    means: Buffer,
-    count: u32,
-}
-
-impl Cells {
-    fn new(gpu: &Gpu, count: u32) -> Result<Self> {
-        let n = u64::from(count);
-        Ok(Self {
-            keys: gpu.buffer("cells", n * 8, Reach::Card)?,
-            sums: gpu.buffer("light on its way to cells", n * 16, Reach::Card)?,
-            means: gpu.buffer("light in cells", n * 8, Reach::Card)?,
-            count,
-        })
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
-struct CellsPush {
-    frame: u64,
-    old_keys: u64,
-    old_sums: u64,
-    old_means: u64,
-    new_keys: u64,
-    new_sums: u64,
-    new_means: u64,
-    old_count: u32,
-    new_mask: u32,
-    history: f32,
-    spare: u32,
-}
-
-/// Path to the engine's built-in Slang shaders directory in a source/path/git checkout.
-pub fn engine_shaders_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders")
-}
-
-/// Path to the engine's built-in assets directory (`agx.heav`, `film.heav`, `translate.json`).
-pub fn engine_assets_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")
-}
-
-/// Configuration for creating a [`Renderer`], allowing external games to supply
-/// custom look shader directories, LUT paths, and overlay fonts without modifying the engine.
-pub struct RenderConfig {
-    /// Core engine Slang shaders directory (defaults to [`engine_shaders_dir`]).
-    pub shaders: PathBuf,
-    /// Optional additional shader directories searched before `shaders`, for game-specific `looks/*.slang` files.
-    pub extra_shaders: Vec<PathBuf>,
-    /// Directory containing `agx.heav` and `film.heav` colour LUTs (defaults to [`engine_assets_dir`]).
-    pub assets: PathBuf,
-    /// Initial output picture dimensions `[width, height]`.
-    pub size: [u32; 2],
-    /// Temporal denoising and settling mode.
-    pub settle: Settle,
-    /// Optional font pair for 2D overlay text (defaults to [`Fonts::empty`]).
-    pub fonts: Option<Fonts>,
-}
-
-impl RenderConfig {
-    pub fn new(size: [u32; 2], settle: Settle) -> Self {
-        Self { shaders: engine_shaders_dir(), extra_shaders: Vec::new(), assets: engine_assets_dir(), size, settle, fonts: None }
-    }
-
-    pub fn with_shaders(mut self, shaders: impl Into<PathBuf>) -> Self {
-        self.shaders = shaders.into();
-        self
-    }
-
-    pub fn with_extra_shaders(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.extra_shaders.push(dir.into());
-        self
-    }
-
-    pub fn with_assets(mut self, assets: impl Into<PathBuf>) -> Self {
-        self.assets = assets.into();
-        self
-    }
-
-    pub fn with_fonts(mut self, fonts: Fonts) -> Self {
-        self.fonts = Some(fonts);
-        self
-    }
-}
-
-/// Resources that a canvas, a clear or an unlit scene never needs.
-struct Tracing {
-    passes: Passes,
-    wishes: wishes::Wishes,
-    clusters: Buffer,
-    cluster_args: Buffer,
-    top: Top,
-    cells: Cells,
-    cells_used: u32,
-    /// The most clusters that a picture wanted in one list.
-    crowded: u32,
-    /// The first picture that may ask for a larger table again.
-    cells_wait: u64,
-    /// In the order of [`Curve`].
-    curves: [Look; 2],
-    pictures: Pictures,
-    /// The picture without noise, still as light.
-    clean: Image,
-    sum: Option<Image>,
-    smoke_half: smoke::Half,
-    lens: Option<lens::Pictures>,
-    bloom: Image,
-}
-
-impl Tracing {
-    fn uses_lens(camera: &Camera, size: [u32; 2]) -> bool {
-        camera.lens.is_some_and(|it| lens::active(it, camera.width, size[0].div_ceil(2)))
-    }
-
-    fn new(gpu: &mut Gpu, shaders: &mut Shaders, assets: &Path, size: [u32; 2], settle: Settle, camera: &Camera) -> Result<Self> {
-        Self::new_with_lens(gpu, shaders, assets, size, settle, Self::uses_lens(camera, size))
-    }
-
-    fn new_with_lens(gpu: &mut Gpu, shaders: &mut Shaders, assets: &Path, size: [u32; 2], settle: Settle, with_lens: bool) -> Result<Self> {
-        let _span = heaven_asset::trace::span("render", "render.tracing_new");
-        let share = match settle {
-            Settle::Network(q) | Settle::Own(q) => q.share(),
-            Settle::Patience(_) => 1.0,
-        };
-        let small = size.map(|it| ((it as f32 * share).round() as u32).max(8));
-        let (pictures, clean, bloom, smoke_half, lens) = {
-            let _s = heaven_asset::trace::span("render", "render.transient");
-            transient(gpu, small, size, with_lens)?
-        };
-        let passes = {
-            let _s = heaven_asset::trace::span("render", "render.compile_passes");
-            compile(gpu, shaders)?
-        };
-        let curves = {
-            let _s = heaven_asset::trace::span("render", "render.luts");
-            [look(gpu, &assets.join("agx.heav"))?, look(gpu, &assets.join("film.heav"))?]
-        };
-        Ok(Self {
-            passes,
-            wishes: wishes::Wishes::new(gpu)?,
-            clusters: gpu.buffer("clusters", u64::from(MOST_CLUSTERS) * 24, Reach::Card)?,
-            cluster_args: gpu.buffer("how many clusters", 48, Reach::Card)?,
-            top: gpu.top(2048, 0)?,
-            cells: Cells::new(gpu, MIN_CELLS)?,
-            cells_used: 0,
-            crowded: 0,
-            cells_wait: 0,
-            curves,
-            pictures,
-            clean,
-            bloom,
-            smoke_half,
-            lens,
-            sum: None,
-        })
-    }
 }
 
 pub struct Renderer {
@@ -534,41 +268,9 @@ impl<'a> Sight<'a> {
     }
 }
 
-/// Which looks the large shaders are compiled with: all of them, as in a packed game, so that no scene waits for a build because of
-/// the ones before it. With HEAVEN_PRUNE_KINDS only those of materials that were loaded, which builds faster for whoever edits one
-/// look, and again for each new one.
-struct Kinds {
-    prunes: bool,
-    worn: BTreeSet<String>,
-    /// The shaders do not know yet what is worn.
-    stale: bool,
-}
-
-impl Kinds {
-    fn new(prunes: bool) -> Self {
-        Self { prunes, worn: BTreeSet::new(), stale: prunes }
-    }
-
-    fn wear(&mut self, kind: &str) {
-        if self.prunes && !self.worn.contains(kind) {
-            self.worn.insert(kind.into());
-            self.stale = true;
-        }
-    }
-
-    /// What the shaders have to be compiled with from now on, or none when they stay as they are.
-    fn defines(&mut self) -> Option<Vec<String>> {
-        std::mem::take(&mut self.stale).then(|| ["PRUNE_KINDS".into()].into_iter().chain(self.worn.iter().map(|it| format!("KIND_{it}"))).collect())
-    }
-}
-
 /// The look of cloth that one sees through.
 const VEIL: &str = "veil";
 const MOST_THINGS: u32 = 32768;
-/// Clusters of each kind in one picture. What comes after that is not drawn, and the people and what they hold come last. A slope
-/// full of trees wants more than 130 thousand.
-const MOST_CLUSTERS: u32 = 1 << 19;
-const NEAR: f32 = 0.02;
 /// After so many pictures without them, a sky and smoke give their memory back.
 const RESTS: u32 = 600;
 /// Metres that cloth may be away from where the bones have it. A coat is not longer than this.
@@ -579,204 +281,6 @@ const SHARP: f32 = 0.6;
 const ROW_OF_GROUPS: usize = 32768;
 /// Once in so many pictures the renderer looks who is how near.
 const LOOK_ROUND: u64 = 8;
-
-fn compile(gpu: &Gpu, shaders: &mut Shaders) -> Result<Passes> {
-    let prune = packed().is_none();
-    let mut warm: Vec<(&str, &str, &[(&str, &str)])> = vec![
-        ("deform.slang", "deform", &[]),
-        ("keep.slang", "keep", &[]),
-        ("settle_cells.slang", "settle", &[]),
-        ("settle_cells.slang", "grow", &[]),
-        ("visible.slang", "vertex", &[]),
-        ("visible.slang", "fragment", &[]),
-        ("visible.slang", "vertex", &[("WITH_HOLES", "1")]),
-        ("visible.slang", "fragment", &[("WITH_HOLES", "1")]),
-        ("visible.slang", "vertex", &[("WITH_VEILS", "1")]),
-        ("visible.slang", "fragment", &[("WITH_VEILS", "1")]),
-        ("choose.slang", "choose", &[]),
-        ("cluster.slang", "mesh", &[]),
-        ("cluster.slang", "fragment", &[]),
-        ("cluster.slang", "mesh", &[("WITH_HOLES", "1")]),
-        ("cluster.slang", "fragment", &[("WITH_HOLES", "1")]),
-        ("bloom.slang", "bloom", &[]),
-        ("finish.slang", "finish", &[]),
-        ("words.slang", "vertex", &[]),
-        ("words.slang", "fragment", &[]),
-        ("eyes.slang", "eyes", &[]),
-    ];
-    if !prune {
-        warm.extend_from_slice(&[
-            ("rain.slang", "streaks", &[]),
-            ("rain.slang", "splashes", &[]),
-            ("rain.slang", "specks", &[]),
-            ("rain.slang", "fragment", &[]),
-            ("flakes.slang", "flakes", &[]),
-            ("flakes.slang", "fragment", &[]),
-            ("cluster.slang", "mesh", &[("GLASS", "1")]),
-            ("cluster.slang", "fragment", &[("GLASS", "1")]),
-            ("veils.slang", "veils", &[]),
-            ("repaint.slang", "correct", &[]),
-            ("leave.slang", "leave", &[]),
-            ("add.slang", "add", &[]),
-            ("lens.slang", "remember", &[]),
-            ("lens.slang", "prepare", &[]),
-            ("lens.slang", "tiles", &[]),
-            ("lens.slang", "gather", &[]),
-            ("lens.slang", "mix", &[]),
-        ]);
-    }
-    shaders.warm(&warm);
-    let raster = RasterState { colours: vec![vk::Format::R32G32_UINT], depth: Some(vk::Format::D32_SFLOAT), ..Default::default() };
-    let wet = RasterState { colours: vec![vk::Format::R16G16B16A16_SFLOAT], blend: Blend::Add, ..Default::default() };
-    let panes_state = RasterState {
-        colours: vec![vk::Format::R16G16B16A16_SFLOAT],
-        blend: Blend::Through,
-        depth: Some(vk::Format::D32_SFLOAT),
-        depth_write: false,
-        ..Default::default()
-    };
-    shaders.build_together(gpu, |gpu, shaders| {
-        let compute =
-            |shaders: &mut Shaders, file, entry| if prune { shaders.compute_lazy(gpu, file, entry, &[]) } else { shaders.compute(gpu, file, entry, &[]) };
-        let meshes = |shaders: &mut Shaders, file, entry, defs, state| {
-            if prune { shaders.meshes_lazy(gpu, file, entry, defs, state) } else { shaders.meshes(gpu, file, entry, defs, state) }
-        };
-        Ok(Passes {
-            deform: shaders.compute(gpu, "deform.slang", "deform", &[])?,
-            keep: shaders.compute(gpu, "keep.slang", "keep", &[])?,
-            settle_cells: shaders.compute(gpu, "settle_cells.slang", "settle", &[])?,
-            grow_cells: shaders.compute(gpu, "settle_cells.slang", "grow", &[])?,
-            solid: shaders.raster(gpu, "visible.slang", &[], raster.clone())?,
-            holes: shaders.raster(gpu, "visible.slang", &[("WITH_HOLES", "1")], raster.clone())?,
-            veils: shaders.raster(gpu, "visible.slang", &[("WITH_VEILS", "1")], raster.clone())?,
-            choose: shaders.compute(gpu, "choose.slang", "choose", &[])?,
-            solid_clusters: shaders.meshes(gpu, "cluster.slang", "mesh", &[], raster.clone())?,
-            holed_clusters: shaders.meshes(gpu, "cluster.slang", "mesh", &[("WITH_HOLES", "1")], raster.clone())?,
-            patches: meshes(shaders, "patch.slang", "mesh", &[], raster)?,
-            panes: meshes(shaders, "cluster.slang", "mesh", &[("GLASS", "1")], panes_state)?,
-            streaks: meshes(shaders, "rain.slang", "streaks", &[], wet.clone())?,
-            splashes: meshes(shaders, "rain.slang", "splashes", &[], wet.clone())?,
-            specks: meshes(shaders, "rain.slang", "specks", &[], wet.clone())?,
-            flakes: meshes(shaders, "flakes.slang", "flakes", &[], RasterState { blend: Blend::Over, ..wet })?,
-            // The network may fall back to Own, which has its own split pair. Wait for the actual way.
-            gather: shaders.compute_lazy(gpu, "gather.slang", "gather", &[])?,
-            shade: shaders.compute_lazy(gpu, "shade.slang", "shade", &[])?,
-            hung: compute(shaders, "veils.slang", "veils")?,
-            repaint: compute(shaders, "repaint.slang", "correct")?,
-            leave: compute(shaders, "leave.slang", "leave")?,
-            add: compute(shaders, "add.slang", "add")?,
-            bloom: shaders.compute(gpu, "bloom.slang", "bloom", &[])?,
-            lens: [
-                compute(shaders, "lens.slang", "remember")?,
-                compute(shaders, "lens.slang", "prepare")?,
-                compute(shaders, "lens.slang", "tiles")?,
-                compute(shaders, "lens.slang", "gather")?,
-                compute(shaders, "lens.slang", "mix")?,
-            ],
-            finish: shaders.compute(gpu, "finish.slang", "finish", &[])?,
-        })
-    })
-}
-
-fn transient(gpu: &mut Gpu, small: [u32; 2], full: [u32; 2], with_lens: bool) -> Result<(Pictures, Image, Image, smoke::Half, Option<lens::Pictures>)> {
-    use vk::Format as F;
-    let [sw, sh] = small;
-    let [fw, fh] = full;
-    let drawn = |format| ImageKind { format, size: [sw, sh, 1], mips: Mips::One, written: false, drawn: true };
-    let shown = ImageKind { written: true, ..drawn(F::R32G32_UINT) };
-    let clean_kind = ImageKind { drawn: true, ..ImageKind::work(F::R16G16B16A16_SFLOAT, fw, fh) };
-    let bloom_kind = ImageKind {
-        format: F::R16G16B16A16_SFLOAT,
-        size: [fw / 2, fh / 2, 1],
-        mips: Mips::Given(6.min((fw.min(fh) / 2).ilog2().max(1))),
-        written: true,
-        drawn: false,
-    };
-
-    // Pool A: `surface` + `visible` + `veil` (dead after shade/own.calm) share memory with `clean` (written in settle).
-    let mut pool_a = gpu.alias_images(
-        "frame surface/clean",
-        &[
-            (None, &[("surface", ImageKind::work(F::R32G32B32A32_UINT, sw, sh)), ("visible", drawn(F::R32G32_UINT)), ("veil", shown)]),
-            (None, &[("clean", clean_kind)]),
-        ],
-    )?;
-    let clean = pool_a.pop().unwrap().pop().unwrap();
-    let mut a0 = pool_a.pop().unwrap();
-    let veil = a0.pop().unwrap();
-    let visible = a0.pop().unwrap();
-    let surface = a0.pop().unwrap();
-
-    // Pool B: G-buffer inputs to settle (dead after settle) share memory with smoke half-res intermediates, lens intermediates and bloom.
-    let phase0 = [
-        ("light", ImageKind { drawn: true, ..ImageKind::work(F::R16G16B16A16_SFLOAT, sw, sh) }),
-        ("normal", ImageKind::work(F::R16G16B16A16_SFLOAT, sw, sh)),
-        ("diffuse", ImageKind::work(F::R16G16B16A16_SFLOAT, sw, sh)),
-        ("specular", ImageKind::work(F::R16G16B16A16_SFLOAT, sw, sh)),
-        ("distance", ImageKind::work(F::R16_SFLOAT, sw, sh)),
-    ];
-    let smoke_kinds = smoke::Half::transient_kinds(full);
-    let (color, normal, diffuse, specular, distance, smoke_half, bloom, lens) = if with_lens {
-        let lens_kinds = lens::Pictures::transient_kinds(full);
-        let bloom_phase = [("bloom", bloom_kind)];
-        let mut pool_b = gpu.alias_images(
-            "frame light/post",
-            &[
-                (None, &phase0),
-                (None, &smoke_kinds),
-                (None, &lens_kinds),
-                // `bloom` runs after `lens`, while `lens.out` (index 0 of phase 2) is still read by `bloom` and `finish`.
-                (Some((2, 0)), &bloom_phase),
-            ],
-        )?;
-        let bloom = pool_b.pop().unwrap().pop().unwrap();
-        let [out, half, tiles, blur]: [Image; 4] = pool_b.pop().unwrap().try_into().ok().context("four lens pictures")?;
-        let [s_near, s_far, s_depth]: [Image; 3] = pool_b.pop().unwrap().try_into().ok().context("three smoke pictures")?;
-        let [color, normal, diffuse, specular, distance]: [Image; 5] = pool_b.pop().unwrap().try_into().ok().context("five light pictures")?;
-        let lens = lens::Pictures::from_aliased(gpu, full, [out, half, tiles, blur])?;
-        (color, normal, diffuse, specular, distance, smoke::Half::from_aliased(full, [s_near, s_far, s_depth]), bloom, Some(lens))
-    } else {
-        let bloom_phase = [("bloom", bloom_kind)];
-        let mut pool_b = gpu.alias_images("frame light/post", &[(None, &phase0), (None, &smoke_kinds), (None, &bloom_phase)])?;
-        let bloom = pool_b.pop().unwrap().pop().unwrap();
-        let [s_near, s_far, s_depth]: [Image; 3] = pool_b.pop().unwrap().try_into().ok().context("three smoke pictures")?;
-        let [color, normal, diffuse, specular, distance]: [Image; 5] = pool_b.pop().unwrap().try_into().ok().context("five light pictures")?;
-        (color, normal, diffuse, specular, distance, smoke::Half::from_aliased(full, [s_near, s_far, s_depth]), bloom, None)
-    };
-
-    let pictures = Pictures {
-        size: small,
-        surface,
-        color,
-        normal,
-        diffuse,
-        specular,
-        motion: gpu.image("motion", ImageKind::work(F::R16G16_SFLOAT, sw, sh))?,
-        distance,
-        // How far, and whether a strand of hair is what stands there.
-        far: gpu.image("far", ImageKind::work(F::R32G32_SFLOAT, sw, sh))?,
-        visible,
-        veil,
-        depth: gpu.image("depth", drawn(F::D32_SFLOAT))?,
-    };
-    Ok((pictures, clean, bloom, smoke_half, lens))
-}
-
-/// A row of points that covers a pixel evenly after any number of steps (Halton).
-fn halton(mut index: u32, base: u32) -> f32 {
-    let (mut share, mut out) = (1.0, 0.0);
-    while index > 0 {
-        share /= base as f32;
-        out += share * (index % base) as f32;
-        index /= base;
-    }
-    out
-}
-
-fn rows(place: &Affine3A) -> [[f32; 4]; 3] {
-    let (m, t) = (place.matrix3.transpose(), place.translation);
-    [m.x_axis.extend(t.x).to_array(), m.y_axis.extend(t.y).to_array(), m.z_axis.extend(t.z).to_array()]
-}
 
 impl Renderer {
     /// Create a renderer from a shader directory, using sibling `../assets` (or the engine's built-in LUTs) and empty overlay fonts.
@@ -2095,7 +1599,7 @@ impl Renderer {
                     ..Default::default()
                 };
                 let gives = if self.bends(thing) { self.beds.gives(thing.id, &thing.place) } else { None };
-                let bends = thing.bend.or(gives.is_some().then_some(Bend { first: 0, cage: None, wrinkles: None }));
+                let bends = thing.bend.or_else(|| gives.is_some().then_some(Bend { first: 0, cage: None, wrinkles: None }));
                 let accel = if let Some(bend) = bends {
                     ensure!(bend.first as usize + shape.bones as usize <= frame.bones.len(), "a body has fewer bones than its shape");
                     if let Some(first) = bend.wrinkles {
@@ -2615,125 +2119,9 @@ impl Renderer {
             }
             // The rays of the smoke were the last that say what they met.
             let round = if wishes == 0 { None } else { trace.wishes.end(&cmd) };
-            #[repr(C)]
-            #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-            struct Wet {
-                frame: u64,
-                fall: [f32; 3],
-                many: f32,
-                landing: f32,
-                size: [f32; 2],
-                count: u32,
-                dust: u64,
-                went: [f32; 3],
-                spare: u32,
-            }
             let last = patience.is_none_or(|(turn, count)| turn + 1 == count);
-            // Only what is near enough to see, and never more than the card draws in a moment.
-            let near = |it: &Dust| last && it.middle.distance(camera.eye) < it.half.length() + 9.0;
-            if frame.dust.iter().any(near) {
-                let sent: Vec<(u32, u64)> = frame
-                    .dust
-                    .iter()
-                    .filter(|it| near(it))
-                    .take(8)
-                    .enumerate()
-                    .map(|(index, it)| {
-                        #[repr(C)]
-                        #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-                        struct Row {
-                            middle: [f32; 3],
-                            yaw: f32,
-                            half: [f32; 3],
-                            size: f32,
-                            drift: [f32; 3],
-                            bright: f32,
-                            color: [f32; 3],
-                            salt: u32,
-                        }
-                        let row = Row {
-                            middle: it.middle.to_array(),
-                            yaw: it.yaw,
-                            half: it.half.to_array(),
-                            size: it.size,
-                            drift: it.drift.to_array(),
-                            bright: it.bright,
-                            color: it.color.to_array(),
-                            salt: index as u32,
-                        };
-                        Ok(((it.many * 8.0 * it.half.x * it.half.y * it.half.z).clamp(0.0, 8192.0) as u32, cmd.give(&[row])?))
-                    })
-                    .collect::<Result<_>>()?;
-                cmd.draw(self.size[0], self.size[1], &[Target { image: &trace.clean, clear: None }], None, |drawing| {
-                    for (count, dust) in &sent {
-                        drawing
-                            .with(
-                                &passes.specks,
-                                &Wet {
-                                    frame: at,
-                                    fall: [0.0; 3],
-                                    many: 0.0,
-                                    landing: 0.0,
-                                    size: self.size.map(|it| it as f32),
-                                    count: *count,
-                                    dust: *dust,
-                                    went: [0.0; 3],
-                                    spare: 0,
-                                },
-                            )
-                            .meshes(count.div_ceil(32));
-                    }
-                });
-                cmd.after();
-                cmd.mark("dust");
-            }
-            if let Some(rain) = frame.rain.filter(|_| last) {
-                // As large as BOX and FLOOR in shaders/rain.slang.
-                let (streaks, splashes) = ((rain.many * 40.0 * 40.0 * 18.0) as u32, (rain.landing * 16.0 * 16.0 * 0.16) as u32);
-                let push = |count: u32| Wet {
-                    frame: at,
-                    fall: rain.fall.to_array(),
-                    many: rain.many,
-                    landing: rain.landing,
-                    size: self.size.map(|it| it as f32),
-                    count,
-                    dust: 0,
-                    went: rain.went.to_array(),
-                    spare: 0,
-                };
-                cmd.draw(self.size[0], self.size[1], &[Target { image: &trace.clean, clear: None }], None, |drawing| {
-                    drawing.with(&passes.streaks, &push(streaks)).meshes(streaks.div_ceil(32));
-                    drawing.with(&passes.splashes, &push(splashes)).meshes(splashes.div_ceil(4));
-                });
-                cmd.after();
-                cmd.mark("rain");
-            }
-            if last && frame.flakes.iter().any(|it| it.count() > 0) {
-                #[repr(C)]
-                #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-                struct Snow {
-                    frame: u64,
-                    flakes: u64,
-                    size: [f32; 2],
-                    count: u32,
-                    spare: u32,
-                }
-                let sent = frame
-                    .flakes
-                    .iter()
-                    .enumerate()
-                    .map(|(index, it)| {
-                        let row = cmd.give(&[flakes::Row::of(it, camera, index)])?;
-                        Ok(Snow { frame: at, flakes: row, size: self.size.map(|it| it as f32), count: it.count(), spare: 0 })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                cmd.draw(self.size[0], self.size[1], &[Target { image: &trace.clean, clear: None }], None, |drawing| {
-                    for push in &sent {
-                        drawing.with(&passes.flakes, push).meshes(push.count.div_ceil(32));
-                    }
-                });
-                cmd.after();
-                cmd.mark("flakes");
+            if last {
+                draw_weather(&mut cmd, trace, frame, camera, self.size, at)?;
             }
             if present {
                 let sharp = trace.clean.sampled;
@@ -2782,7 +2170,6 @@ impl Renderer {
     }
 
     /// Draw what one camera sees, up to its light with all of the noise. Only the one that is `shown` tells how long each step took.
-    #[allow(clippy::too_many_arguments)]
     fn see(&mut self, cmd: &mut Cmd, trace: &Tracing, at: u64, sight: &Sight, hair: &hair::Ready, way: Way, glass: bool, shown: bool) -> Result<()> {
         let passes = &trace.passes;
         let shapes = &self.shapes;
@@ -3097,328 +2484,6 @@ impl Renderer {
         cmd.pixels(&trace.passes.finish, &push, self.size[0], self.size[1]);
         cmd.after();
     }
-
-    /// The last picture, on the card.
-    pub fn picture(&self) -> &Image {
-        &self.out
-    }
-
-    /// Keeps the next picture without the words over it. It comes out of [`Self::kept`] a few pictures later, and nobody waits.
-    pub fn keep_next(&mut self, gpu: &Gpu) -> Result<()> {
-        self.behind = Some(Behind::new(gpu, self.size)?);
-        Ok(())
-    }
-
-    /// Nobody wants that picture any more.
-    pub fn keep_none(&mut self) {
-        self.behind = None;
-    }
-
-    /// The picture that was asked for, once the card is done with it.
-    pub fn kept(&mut self, gpu: &Gpu) -> Option<Photo> {
-        let it = self.behind.take_if(|it| it.done.is_some_and(|done| gpu.reached(done)))?;
-        Some(Photo { size: it.size, pixels: it.back.read()[..(it.size[0] * it.size[1] * 4) as usize].to_vec() })
-    }
-
-    /// The last picture as bytes, four a pixel, rows from the top.
-    pub fn read(&self, gpu: &mut Gpu) -> Result<Vec<u8>> {
-        let buffer = gpu.buffer("back", u64::from(self.size[0]) * u64::from(self.size[1]) * 4, Reach::Read)?;
-        gpu.once(|cmd| {
-            cmd.after();
-            cmd.save(&self.out, &buffer);
-            cmd.after();
-            Ok(())
-        })?;
-        Ok(buffer.read()[..(self.size[0] * self.size[1] * 4) as usize].to_vec())
-    }
-
-    /// The light of the last picture before the finish, four numbers a pixel.
-    pub fn read_light(&self, gpu: &mut Gpu) -> Result<Vec<[f32; 4]>> {
-        read_half(gpu, &self.tracing.as_ref().filter(|_| self.view.is_some()).context("no traced picture")?.clean)
-    }
-
-    /// Metres to what stands at a point of the last picture, in shares of it from the top left. None is the sky.
-    pub fn read_distance(&self, gpu: &mut Gpu, at: [f32; 2]) -> Result<Option<f32>> {
-        let far = &self.tracing.as_ref().filter(|_| self.view.is_some()).context("no traced picture")?.pictures.far;
-        let [width, height] = [far.width(), far.height()];
-        let size = u64::from(width) * u64::from(height) * 8;
-        let buffer = gpu.buffer("back", size, Reach::Read)?;
-        gpu.once(|cmd| {
-            cmd.after();
-            cmd.save(far, &buffer);
-            cmd.after();
-            Ok(())
-        })?;
-        // The middle one of a few, because a single pixel can fall between two strands of hair.
-        let near = |share: f32, size: u32| {
-            let middle = (share.clamp(0.0, 1.0) * size as f32) as u32;
-            middle.saturating_sub(2)..(middle + 3).min(size)
-        };
-        let bytes = buffer.read();
-        let mut all: Vec<f32> = near(at[1], height)
-            .flat_map(|y| near(at[0], width).map(move |x| (y as usize * width as usize + x as usize) * 8))
-            .map(|from| f32::from_le_bytes([bytes[from], bytes[from + 1], bytes[from + 2], bytes[from + 3]]))
-            .map(|far| if far > 0.0 { far } else { f32::INFINITY })
-            .collect();
-        all.sort_by(f32::total_cmp);
-        Ok(all.get(all.len() / 2).copied().filter(|far| *far < 1e4))
-    }
-
-    /// How far each pixel of the last picture went since the one before, in pixels of the small picture, and how large that is. For tests.
-    pub fn read_motion(&self, gpu: &mut Gpu) -> Result<(Vec<[f32; 2]>, [u32; 2])> {
-        let pictures = &self.tracing.as_ref().filter(|_| self.view.is_some()).context("no traced picture")?.pictures;
-        let [width, height] = pictures.size;
-        let size = u64::from(width) * u64::from(height) * 4;
-        let buffer = gpu.buffer("back", size, Reach::Read)?;
-        gpu.once(|cmd| {
-            cmd.after();
-            cmd.save(&pictures.motion, &buffer);
-            cmd.after();
-            Ok(())
-        })?;
-        let half = |at: &[u8]| half_to_f32(u16::from_le_bytes([at[0], at[1]]));
-        Ok((buffer.read()[..size as usize].chunks_exact(4).map(|it| [half(it), half(&it[2..])]).collect(), pictures.size))
-    }
-
-    /// Where the points of something that bends were in the last picture, before [`Thing::place`]. For tests.
-    pub fn read_points(&self, gpu: &mut Gpu, id: u64) -> Result<Vec<Vec3>> {
-        let bent = self.bent.get(&id).context("nothing that bends")?;
-        let from = &bent.points[bent.turn];
-        let buffer = gpu.buffer("back", from.size, Reach::Read)?;
-        gpu.once(|cmd| {
-            cmd.after();
-            cmd.copy(from, 0, &buffer, 0, from.size);
-            cmd.after();
-            Ok(())
-        })?;
-        Ok(buffer.read()[..from.size as usize / 12 * 12].chunks_exact(12).map(|it| Vec3::from(bytemuck::pod_read_unaligned::<[f32; 3]>(it))).collect())
-    }
-
-    pub fn size(&self) -> [u32; 2] {
-        self.size
-    }
-
-    /// Before the card closes.
-    pub fn close(self, gpu: &Gpu) {
-        gpu.idle();
-        if let Some(network) = self.network {
-            network.close(gpu);
-        }
-    }
-}
-
-/// A picture of four halves a pixel.
-fn read_half(gpu: &mut Gpu, image: &Image) -> Result<Vec<[f32; 4]>> {
-    let size = u64::from(image.width()) * u64::from(image.height()) * 8;
-    let buffer = gpu.buffer("back", size, Reach::Read)?;
-    gpu.once(|cmd| {
-        cmd.after();
-        cmd.save(image, &buffer);
-        cmd.after();
-        Ok(())
-    })?;
-    let half = |at: &[u8]| half_to_f32(u16::from_le_bytes([at[0], at[1]]));
-    Ok(buffer.read()[..size as usize].chunks_exact(8).map(|it| [half(it), half(&it[2..]), half(&it[4..]), half(&it[6..])]).collect())
-}
-
-fn half_to_f32(bits: u16) -> f32 {
-    let (sign, exponent, rest) = (f32::from(bits >> 15) * -2.0 + 1.0, i32::from(bits >> 10 & 31), f32::from(bits & 1023));
-    match exponent {
-        0 => sign * rest * 2f32.powi(-24),
-        31 => {
-            if rest == 0.0 {
-                sign * f32::INFINITY
-            } else {
-                f32::NAN
-            }
-        }
-        _ => sign * (1.0 + rest / 1024.0) * 2f32.powi(exponent - 15),
-    }
-}
-
-/// Fails when the shaders in this folder belong to another version of the renderer.
-fn own(shaders: &Path) -> Result<()> {
-    let beside = version::of(&shaders.join("../crates/heaven-render/src"));
-    ensure!(beside.is_none_or(|it| it == env!("HEAVEN_RENDER")), "renderer sources changed after compilation; rebuild the binary before restarting");
-    Ok(())
-}
-
-/// Ordered shader directories for look discovery (extra overlays first, core engine shaders last).
-fn look_dirs(shaders: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
-    extra.iter().cloned().chain(std::iter::once(shaders.to_path_buf())).collect()
-}
-
-/// Writable directory under [`home`] for generated `kinds.slang`, keeping engine/Cargo shader trees read-only.
-fn generated_kinds_dir(dirs: &[PathBuf]) -> Result<Option<PathBuf>> {
-    if packed().is_some() {
-        return Ok(None);
-    }
-    let mut hash = DefaultHasher::new();
-    for dir in dirs {
-        let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-        hash.write(canon.to_string_lossy().as_bytes());
-        hash.write_u8(0);
-    }
-    let out = home().join("shaders/gen").join(format!("{:016x}", hash.finish()));
-    std::fs::create_dir_all(&out)?;
-    Ok(Some(out))
-}
-
-fn write_kinds(folder: &Path, looks: &Looks) -> Result<()> {
-    if packed().is_some() {
-        return Ok(());
-    }
-    let (path, text) = (folder.join("kinds.slang"), looks.switch());
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
-        let beside = folder.join(format!(".kinds.{}.slang", std::process::id()));
-        std::fs::write(&beside, text)?;
-        std::fs::rename(beside, path)?;
-    }
-    Ok(())
-}
-
-fn lamp(from: &Lamp) -> shared::Lamp {
-    let (kind, inner, outer) = match from.kind {
-        LampKind::Sphere => (0, 0.0, 0.0),
-        LampKind::Spot { inner, outer } => (1, inner.cos(), outer.cos()),
-        LampKind::Sun => (2, 0.0, 0.0),
-        LampKind::Panel { .. } => (3, 0.0, 0.0),
-    };
-    let (across, up) = if let LampKind::Panel { across, up } = from.kind { (across, up) } else { (Vec3::ZERO, Vec3::ZERO) };
-    shared::Lamp {
-        at: from.at.to_array(),
-        radius: from.radius,
-        power: from.power.to_array(),
-        reach: from.reach,
-        ahead: from.ahead.normalize_or(Vec3::NEG_Z).to_array(),
-        outer,
-        inner,
-        kind,
-        shadow: from.shadow.into(),
-        people_only: from.people_only.into(),
-        across: across.to_array(),
-        up: up.to_array(),
-        mirrored: from.mirrored,
-        housing: from.housing,
-    }
-}
-
-fn far_from(last: &shared::View, camera: &Camera) -> bool {
-    let (eye, ahead, right) = (Vec3::from(last.eye), Vec3::from(last.ahead), Vec3::from(last.right).length());
-    let wide = (camera.width / 2.0).tan();
-    eye.distance(camera.eye) > 1.5 || ahead.dot(camera.turn * Vec3::Y) < 0.6 || !(0.7..1.4).contains(&(wide / right))
-}
-
-/// How a camera looks at a picture of `size`, a little beside the middle of every pixel.
-fn view_of(camera: &Camera, size: [u32; 2], small: [u32; 2], jitter: Vec2) -> shared::View {
-    let wide = (camera.width / 2.0).tan();
-    let tall = wide * size[1] as f32 / size[0] as f32;
-    let axis = |side: Vec3, size: f32| (camera.turn * side * size).to_array();
-    shared::View {
-        eye: camera.eye.to_array(),
-        near: NEAR,
-        right: axis(Vec3::X, wide),
-        up: axis(Vec3::Z, tall),
-        ahead: axis(Vec3::Y, 1.0),
-        jitter: [jitter.x / small[0] as f32, jitter.y / small[1] as f32],
-    }
-}
-
-impl shared::Frame {
-    /// The same for a view that is drawn into other pictures.
-    fn into(self, p: &Pictures) -> Self {
-        Self {
-            color_out: p.color.storage[0],
-            normal_out: p.normal.storage[0],
-            diffuse_out: p.diffuse.storage[0],
-            specular_out: p.specular.storage[0],
-            motion_out: p.motion.storage[0],
-            distance_out: p.distance.storage[0],
-            far: p.far.sampled,
-            far_out: p.far.storage[0],
-            ..self
-        }
-    }
-}
-
-/// What the network reads of one view.
-fn network_inputs<'a>(p: &'a Pictures, output: &'a Image, camera: &Camera, size: [u32; 2], jitter: Vec2, milliseconds: f32, reset: bool) -> dlss::Inputs<'a> {
-    let wide = (camera.width / 2.0).tan();
-    let tall = wide * size[1] as f32 / size[0] as f32;
-    let (r, u, a, e) = (camera.turn * Vec3::X, camera.turn * Vec3::Z, camera.turn * Vec3::Y, camera.eye);
-    dlss::Inputs {
-        color: &p.color,
-        output,
-        depth: &p.far,
-        motion: &p.motion,
-        diffuse: &p.diffuse,
-        specular: &p.specular,
-        normal: &p.normal,
-        distance: &p.distance,
-        scatter: None,
-        // Against 300 stacked pictures, fine detail correlates 0.74 with this sign and 0.65 with the other.
-        jitter: (-jitter).to_array(),
-        world_to_view: [r.x, u.x, a.x, 0.0, r.y, u.y, a.y, 0.0, r.z, u.z, a.z, 0.0, -e.dot(r), -e.dot(u), -e.dot(a), 1.0],
-        view_to_clip: [1.0 / wide, 0.0, 0.0, 0.0, 0.0, 1.0 / tall, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, NEAR, 0.0],
-        milliseconds,
-        reset,
-    }
-}
-
-/// Take the old colour of repainted materials away, see repaint.slang. First per input pixel out of what the network is about to read, and
-/// after it with `size` out of the finished picture.
-fn correct(cmd: &mut Cmd, trace: &Tracing, at: u64, size: Option<[u32; 2]>) {
-    #[repr(C)]
-    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-    struct Push {
-        frame: u64,
-        diffuse: u32,
-        color: u32,
-        out: u32,
-        motion: u32,
-        size: [u32; 2],
-    }
-    let p = &trace.pictures;
-    let out = if size.is_some() { trace.clean.storage[0] } else { u32::MAX };
-    let size = size.unwrap_or(p.size);
-    let push = Push { frame: at, diffuse: p.diffuse.sampled, color: p.color.sampled, out, motion: p.motion.sampled, size };
-    cmd.pixels(&trace.passes.repaint, &push, size[0], size[1]);
-    cmd.after();
-}
-
-/// The glass among the clusters that were chosen last, over what is behind it.
-fn draw_panes(cmd: &mut Cmd, trace: &Tracing, at: u64, behind: &Image) {
-    let (p, clusters, args) = (&trace.pictures, trace.clusters.address + 2 * u64::from(MOST_CLUSTERS) * 8, trace.cluster_args.address + 32);
-    cmd.draw(p.size[0], p.size[1], &[Target { image: behind, clear: None }], Some(Depth { image: &p.depth, clear: None }), |drawing| {
-        drawing.with(&trace.passes.panes, &[at, clusters, args, u64::from(MOST_CLUSTERS)]).meshes_indirect(&trace.cluster_args, 32);
-    });
-    cmd.after();
-}
-
-/// The same as [`instance`], but rays ask at each triangle whether it is there, because patches of ground that gives way lie over it.
-fn asks(accel: u64, rows: [[f32; 4]; 3], index: u32, mask: u8) -> vk::AccelerationStructureInstanceKHR {
-    let flags = vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE | vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE;
-    vk::AccelerationStructureInstanceKHR {
-        instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, flags.as_raw() as u8),
-        ..instance(accel, rows, index, mask)
-    }
-}
-
-/// Whether a ball can be in the picture.
-fn inside(view: &shared::View, at: Vec3, radius: f32) -> bool {
-    let (right, up, ahead) = (Vec3::from(view.right), Vec3::from(view.up), Vec3::from(view.ahead));
-    let there = at - Vec3::from(view.eye);
-    if there.dot(ahead) < -radius {
-        return false;
-    }
-    [
-        ahead * right.length() - right.normalize(),
-        ahead * right.length() + right.normalize(),
-        ahead * up.length() - up.normalize(),
-        ahead * up.length() + up.normalize(),
-    ]
-    .iter()
-    .all(|side| there.dot(side.normalize()) > -radius)
 }
 
 #[cfg(test)]
