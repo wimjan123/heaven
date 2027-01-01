@@ -50,7 +50,6 @@ impl Limb {
 
     /// The same for a limb that may go straighter, because it was so already. A knee that stands out further than `clear` metres keeps
     /// its own way.
-    #[allow(clippy::too_many_arguments)]
     pub fn reach_within(&self, skeleton: &Skeleton, pose: &mut Pose, posed: &mut Posed, goal: Vec3, turn: Quat, longest: f32, clear: f32) -> f32 {
         let [a, b, c] = self.joints(posed);
         let (upper, lower) = (a.distance(b), b.distance(c));

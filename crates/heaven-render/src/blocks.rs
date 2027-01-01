@@ -766,7 +766,6 @@ impl Blocks {
 
     /// Tell `each` about every block of a thing: how it goes to the card, its parts, what rays meet and the panes by themselves, and what may be drawn.
     /// `under` has the beds that lie over each block, or nothing when there are none.
-    #[allow(clippy::too_many_arguments)]
     pub fn stand(
         &self,
         mesh: usize,

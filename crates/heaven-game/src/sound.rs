@@ -137,7 +137,7 @@ impl Score {
         };
         let whole = 0.0..f64::from(plan.frames()) / plan.fps() + 1.0;
         let mut sounds = Vec::new();
-        for sound in plan.sounds(whole.clone()).iter().filter(|it| !it.file.is_empty()) {
+        for sound in plan.sounds(whole).iter().filter(|it| !it.file.is_empty()) {
             let part = if !sound.speaker.is_empty() {
                 Part::Voices
             } else if sound.seconds > WHOLE {

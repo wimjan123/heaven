@@ -1791,7 +1791,6 @@ impl Game {
 
     /// Everything over the picture. `heads` are the points between the eyes of everybody whose face can be seen, and
     /// `passed` counts real seconds since the last picture.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         plan: &Plan,

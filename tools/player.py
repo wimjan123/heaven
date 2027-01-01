@@ -8,7 +8,7 @@ gets `--tells`, and says there what is on its screen. Everything that goes wrong
 cue and the second, and `shots` has a picture for every few seconds.
 """
 
-import argparse, json, math, os, select, signal, socket, struct, subprocess, sys, tempfile, threading, time
+import argparse, json, math, os, signal, socket, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 KEYS = dict(esc=1, enter=28, w=17, a=30, s=31, d=32, e=18, c=46, space=57, shift=42, up=103, down=108, left=105, right=106, f11=87,

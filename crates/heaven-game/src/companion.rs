@@ -129,7 +129,7 @@ const HAILS: (f32, f32) = (5.0, 0.2);
 const HEAD: f32 = 1.55;
 
 /// Her way through one cue.
-pub(crate) struct Track {
+struct Track {
     from: f64,
     fps: f32,
     treads: Vec<Tread>,
@@ -235,7 +235,7 @@ fn left(lies: &Lies) -> Vec3 {
 }
 
 /// What she sees of him, on the axes of the place where the strip begins.
-pub(crate) struct Sees<'a> {
+struct Sees<'a> {
     feet: Vec3,
     /// He looks at her from close by.
     attends: bool,
@@ -357,7 +357,6 @@ impl Mind {
         self.aside == 0.0 && self.blocked < leads.yields
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn sees_him(&mut self, leads: &Leads, track: &Track, here: f32, lag: f32, attends: bool, stands: bool, seconds: f32) {
         self.lags = if lag > leads.near { self.lags + seconds } else { 0.0 };
         self.attended = if attends { self.attended + seconds } else { 0.0 };

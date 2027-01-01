@@ -1599,7 +1599,7 @@ fn reaches(at: &[Vec3], fps: f32) -> Vec<Reached> {
             let fastest = way.clone().max_by(|a, b| speed[*a].total_cmp(&speed[*b])).unwrap_or(first);
             let dip = DIP * speed[fastest];
             let (mut peaks, mut low, mut high, mut rises) = (0, 0.0f32, 0.0f32, true);
-            for i in way.clone() {
+            for i in way {
                 if rises {
                     high = high.max(speed[i]);
                     if speed[i] < high - dip && high > low + dip {

@@ -115,7 +115,7 @@ fn parse_segment(text: &str) -> Result<Range<i64>> {
 }
 
 /// Splits `0..total` into `jobs` contiguous, non-empty integer frame ranges whose union is exact `0..total`.
-pub(crate) fn partition_frames(total: i64, jobs: usize) -> Vec<Range<i64>> {
+fn partition_frames(total: i64, jobs: usize) -> Vec<Range<i64>> {
     let parts = jobs.max(1).min(total.max(1) as usize) as i64;
     let base = total / parts;
     let extra = total % parts;
@@ -348,7 +348,7 @@ pub(crate) fn record_stretch(
 }
 
 /// Renders exact integer frame indices `frames` relative to `origin` (seconds) at `fps`.
-pub(crate) fn record_frames(
+fn record_frames(
     session: &mut Session,
     scene: &str,
     shot: &Shot,

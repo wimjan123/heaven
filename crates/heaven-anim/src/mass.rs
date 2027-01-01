@@ -510,7 +510,6 @@ fn rest_points(human: &Human) -> Vec<(u16, f32)> {
 }
 
 /// The points that stand on the ground in one picture, written into a reusable buffer.
-#[allow(clippy::too_many_arguments)]
 fn fill_stand(
     prints: &[[[(u16, Vec3); 4]; 2]; 2],
     rests: &[(u16, f32)],

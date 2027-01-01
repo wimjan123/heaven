@@ -874,7 +874,6 @@ impl Walker {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn foot(&mut self, side: usize, now: &Now, before: f32, round: f32, stands: f32, mix: &Mix, ground: &dyn Fn(Vec2) -> f32, dt: f32) {
         let clock = |phase: f32| (phase - 0.5 * side as f32).rem_euclid(1.0);
         let (was, own) = (clock(before), clock(self.phase));

@@ -290,7 +290,7 @@ impl Library {
                     if placed {
                         self.owned.brings(look.0.textures.values().cloned());
                     }
-                    for (_, step, made) in self.bays.iter().filter(|(of, _)| of.0 == id).map(|(of, made)| (of.0, of.1, *made)).collect::<Vec<_>>() {
+                    for (&(_, step), &made) in self.bays.iter().filter(|(of, _)| of.0 == id) {
                         let mut lit = look.0.clone();
                         lit.values.insert("bay".into(), vec![step as f32 / 100.0]);
                         renderer.repaint(made, lit);
@@ -585,9 +585,8 @@ impl Library {
         let new: HashSet<String> = names.filter(|it| !it.is_empty() && self.materials.get(it).is_none_or(lacks)).collect();
         let found: Vec<_> = new.into_iter().map(|name| (self.look(&name), name)).map(|(look, name)| (name, look)).collect();
         self.bring(gpu, renderer, &found.iter().filter_map(|(_, it)| it.as_ref()).collect::<Vec<_>>())?;
-        for (name, material) in found.into_iter().filter(|it| !self.materials.contains_key(&it.0)).collect::<Vec<_>>() {
-            let id = material.map(|(it, _)| renderer.material(it));
-            self.materials.insert(name, id);
+        for (name, material) in found {
+            self.materials.entry(name).or_insert_with(|| material.map(|(it, _)| renderer.material(it)));
         }
         Ok(())
     }

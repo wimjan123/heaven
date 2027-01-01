@@ -301,7 +301,6 @@ impl Smokes {
     }
 
     /// Everything that this picture shows, or nothing when there is none.
-    #[allow(clippy::too_many_arguments)]
     pub fn ready(
         &mut self,
         cmd: &mut Cmd,

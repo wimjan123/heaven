@@ -152,7 +152,6 @@ impl Guide {
 
     /// Lets time pass for somebody who walks. `busy` is while anybody speaks or he can answer, and `acts` while he does something.
     /// On something that he drives only the thoughts are left.
-    #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
         roam: &Roam,

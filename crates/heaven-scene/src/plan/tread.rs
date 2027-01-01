@@ -147,7 +147,7 @@ mod tests {
                 _ => turn(0.0),
             };
             let places = [0.0, -4.0 * frame as f32, 0.0, 0.0, 0.0, 90.0];
-            places.into_iter().chain(bones.iter().flat_map(|it| own(it)).collect::<Vec<_>>()).collect::<Vec<f32>>()
+            places.into_iter().chain(bones.iter().flat_map(|it| own(it))).collect::<Vec<f32>>()
         });
         std::fs::write(folder.join("Body.bin"), rows.flat_map(f32::to_le_bytes).collect::<Vec<_>>()).unwrap();
         let falls = (0..=90).flat_map(|frame| [100.0, 0.0, if frame < 60 { 300.0 } else { 300.0 - 10.0 * (frame - 60) as f32 }, 0.0, 0.0, 0.0, 1.0]);
