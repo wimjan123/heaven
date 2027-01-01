@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
 from pathlib import Path
@@ -267,14 +269,16 @@ class MotionPreviewTests(unittest.TestCase):
             b_path.write_text(json.dumps(make_synthetic_trace(source="after", with_physics=True, slide_mm=0.2)), encoding="utf-8")
 
             single_png = tmp_path / "single.png"
-            rc = mp.main([str(b_path), "--sheet", str(single_png), "--frames", "4", "--width", "1000"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = mp.main([str(b_path), "--sheet", str(single_png), "--frames", "4", "--width", "1000"])
             self.assertEqual(rc, 0)
             raw = single_png.read_bytes()
             self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
             self.assertGreater(len(raw), 4000)
 
             cmp_png = tmp_path / "compare.png"
-            rc = mp.main(["--compare", str(a_path), str(b_path), "--sheet", str(cmp_png), "--frames", "2", "--width", "1000"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = mp.main(["--compare", str(a_path), str(b_path), "--sheet", str(cmp_png), "--frames", "2", "--width", "1000"])
             self.assertEqual(rc, 0)
             craw = cmp_png.read_bytes()
             self.assertTrue(craw.startswith(b"\x89PNG\r\n\x1a\n"))
@@ -290,7 +294,7 @@ class MotionPreviewTests(unittest.TestCase):
             video_mp4 = tmp_path / "out.mp4"
 
             with patch.object(mp.shutil, "which", return_value=None):
-                with self.assertRaisesRegex(SystemExit, "ffmpeg"):
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "ffmpeg"):
                     mp.main([str(trace_path), "--sheet", str(sheet_svg), "--video", str(video_mp4), "--frames", "2", "--width", "900"])
             self.assertTrue(sheet_svg.is_file())
             self.assertFalse(video_mp4.exists())
