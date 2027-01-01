@@ -23,13 +23,16 @@ Reference for the crate layout, shader search order, and cache/SDK paths in Heav
 
 ## Focused checks
 
-Run these from the repository root. Regie's tests use a mock render backend and temporary scene folders.
+Run these from the repository root. In a fresh worktree without `target/`, run `tools/warm-target seed` once first so Cargo reuses cached dependencies. Regie's tests use a mock render backend and temporary scene folders.
 
 | Area | Start here | Focused command |
 | --- | --- | --- |
 | Fix anchors, Git history and clipboard formats | [fixes.rs](../crates/heaven-regie/src/fixes.rs) | `cargo test -p heaven-regie --lib fixes::` |
-| Fix navigation, replies and failed saves | [app/review.rs](../crates/heaven-regie/src/app/review.rs), [note files](../crates/heaven-regie/src/model.rs), [failure cases](../crates/heaven-regie/src/tests/review.rs) | `cargo test -p heaven-regie --lib -- fix review` |
+| Fix navigation, replies, bulk delete and failed saves | [app/review.rs](../crates/heaven-regie/src/app/review.rs), [note files](../crates/heaven-regie/src/model.rs), [failure cases](../crates/heaven-regie/src/tests/review.rs) | `cargo test -p heaven-regie --lib -- fix review delete` |
 | Playback, camera and progressive rendering | [app state](../crates/heaven-regie/src/app.rs), [worker](../crates/heaven-regie/src/engine.rs), [widgets](../crates/heaven-regie/src/view.rs) | `cargo test -p heaven-regie --lib` |
+| Look shaders, `kinds.slang` and shader paths (CPU) | [looks.rs](../crates/heaven-render/src/looks.rs), [shader.rs](../crates/heaven-gpu/src/shader.rs) | `HEAVEN_NO_CARD=1 cargo test -p heaven-render --lib looks:: && cargo test -p heaven-gpu --lib shader::` |
+| Material repaints and temporal history (GPU) | [repaint.md](repaint.md), [repaint.slang](../shaders/repaint.slang), [light.rs](../crates/heaven-render/tests/light.rs) | `HEAVEN_PRUNE_KINDS=1 cargo test -p heaven-render --test light repaint_ -- --test-threads=1` |
+| Hand-prop metrics, palm grips and benchmark gate | [handling.rs](../crates/heaven-anim/src/handling.rs), [fingers.rs](../crates/heaven-clip/src/scene/fingers.rs), [gate.rs](../crates/heaven-bench/src/gate.rs) | `cargo nextest run -p heaven-anim --test handling && cargo nextest run -p heaven-clip --test palms --test holds && cargo run -q -p heaven-bench -- gate` |
 | Scene cache validity | [stage construction](../crates/heaven-scene/src/stage.rs), [cache policy](../crates/heaven-scene/src/lib.rs), [plan inputs](../crates/heaven-scene/src/plan.rs) | `cargo test -p heaven-scene --lib -- cache motion_sig` |
 | Body tracking and movement | [live poses](../crates/heaven-anim/src/watched.rs), [recordings](../crates/heaven-anim/src/acted.rs), [body surface](../crates/heaven-anim/src/shell.rs) | `cargo test -p heaven-anim --lib -- watched:: acted:: shell::` |
 | Recording sync and video frames | [sound.py](../tools/mocap/sound.py), [watch.py](../tools/mocap/watch.py) | `python3 -m unittest tools.mocap.test_sound tools.mocap.test_watch` |
@@ -44,7 +47,7 @@ Each material kind is a Slang file under `shaders/looks/` defining a struct impl
 2. `Renderer::with_config` writes the generated switch module `kinds.slang` into a writable directory under `heaven_asset::home()/shaders/gen/<hash>/`. Engine shader directories stay read-only.
 3. `Shaders::with_paths` passes `[generated_dir, extra_shaders..., shaders]` to both the in-process Slang compiler and the `slangc` fallback. Look imports from `kinds.slang` and custom modules imported by game looks resolve across `extra_shaders` before `shaders`; sibling imports inside core engine shaders resolve from `shaders/` first (matching Slang's import order).
 4. `Renderer::refresh` watches every directory in that search list and recompiles changed passes live.
-5. The large shaders (`gather`, `shade`, veils and glass) are compiled with every look, in a checkout as in a packed game. So one build serves all scenes, whatever the order in which somebody visits them, and pictures and timings come from the shaders that ship. `HEAVEN_PRUNE_KINDS=1` compiles in only the kinds of materials that were loaded so far. That builds faster for whoever edits one look, but every kind that joins them builds these shaders again and holds up the picture. A packed game ignores it. `HEAVEN_TIMES=1` prints each build.
+5. The large shaders (`gather`, `shade`, veils and glass) are compiled with every look, in a checkout as in a packed game. So one build serves all scenes, whatever the order in which somebody visits them, and pictures and timings come from the shaders that ship. `HEAVEN_PRUNE_KINDS=1` compiles in only the kinds of materials that were loaded so far for the unsplit passes (`Own`'s split passes stay unpruned). That builds faster for whoever edits one look, but every kind that joins them builds these shaders again and holds up the picture. A packed game ignores it. `HEAVEN_TIMES=1` prints each build.
 
 ## Cache and SDK path precedence
 

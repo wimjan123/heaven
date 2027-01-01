@@ -15,11 +15,7 @@ Use `--dlss` instead of `--no-dlss` on an NVIDIA RTX Linux machine with Vulkan C
 
 ## Rules
 
-- Keep the repository completely game-agnostic. Parameterize game-specific settings through `heaven_asset::App`, `heaven_render::RenderConfig`, `heaven_asset::Fonts`, and `heaven_bake::Translate`.
-- Follow the crate layering enforced by [tests/test_architecture.py](tests/test_architecture.py) and documented in [docs/architecture.md](docs/architecture.md).
-- Keep `#![forbid(unsafe_code)]` on every crate except `heaven-asset` and `heaven-gpu`, and inherit `[lints] workspace = true` in every crate manifest.
-- Never mutate `shaders/` at runtime; generated shader files belong under `heaven_asset::home()`.
-- Keep the Slang version synchronized across `tools/setup.py`, `crates/heaven-gpu/build.rs`, and `crates/heaven-gpu/src/shader.rs`.
+Follow the repository guardrails in [AGENTS.md](AGENTS.md), enforced by [tests/test_architecture.py](tests/test_architecture.py) and documented in [docs/architecture.md](docs/architecture.md): keep engine sources game-agnostic, respect crate layering and per-crate unsafe policies, keep `shaders/` read-only at runtime, and keep the Slang version synchronized.
 
 ## Verification
 

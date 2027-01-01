@@ -57,6 +57,7 @@ A test plays this one. The others are in [crates/heaven-bench/scenes](../crates/
 
 | File | Shows |
 | --- | --- |
+| `lift_bottle` | One person lifts a bottle from a table and sets it back |
 | `pinch_from_box` | Two people: one holds a box, the other takes a rod out of a slot and brings it to her lips |
 | `lips_and_back` | From lips to a hand and back |
 | `flip_lid` | One hand holds a case, opens its lid and turns a wheel on it |
@@ -64,6 +65,7 @@ A test plays this one. The others are in [crates/heaven-bench/scenes](../crates/
 | `drop_soft`, `drop_long` | A limp thing that falls, and a long one that ends exactly somewhere |
 | `step_in` | A boot that goes in toe first |
 | `prints` | Ground that gives way |
+| `hold_hands`, `hold_hands_walking`, `hold_hand_in_bed`, `hand_on_hand` | Person-to-person hand holds (standing, walking, lying down, and hand on hand) |
 
 ## The scene
 
