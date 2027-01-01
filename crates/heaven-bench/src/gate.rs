@@ -2,7 +2,14 @@
 //!
 //! That list only ever gets stricter by itself. To loosen a number or a limit somebody has to edit the file, and everybody sees that.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use heaven_anim::handling::{HandlingLimits, METRICS, Metric};
@@ -281,8 +288,42 @@ pub fn table(rows: &[Row]) -> String {
     out
 }
 
+/// Concise gate report: shows only notable (failing, improved, known) rows unless `all` is true.
+pub fn report(rows: &[Row], cases: usize, all: bool) -> String {
+    let mut out = String::new();
+    let bad = rows.iter().filter(|it| !it.says.is_fine()).count();
+    if all {
+        out.push_str(&table(rows));
+        out.push('\n');
+    } else {
+        let notable: Vec<Row> = rows.iter().filter(|it| !matches!(it.says, Says::Fine)).cloned().collect();
+        if !notable.is_empty() {
+            out.push_str(&table(&notable));
+            out.push('\n');
+        }
+    }
+    let unit = if cases == 1 { "scene" } else { "scenes" };
+    if bad == 0 {
+        out.push_str(&format!("{cases} {unit}, {} checks: nothing got worse.", rows.len()));
+    } else {
+        out.push_str(&format!("{bad} of {} checks across {cases} {unit} are not as they should be.", rows.len()));
+    }
+    out
+}
+
+fn worker_count(tasks: usize) -> usize {
+    let requested = std::env::var("HEAVEN_BENCH_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
+    let default = std::thread::available_parallelism().map(usize::from).unwrap_or(4).clamp(1, 6);
+    requested.unwrap_or(default).min(tasks.max(1))
+}
+
 /// Works every scene out, or only one, and says whether all is well.
 pub fn run(only: Option<&str>, write: bool) -> Result<bool> {
+    run_with(only, write, false)
+}
+
+/// Same as [`run`], printing every `ok` row as well when `all` is true (or when `only` selects one scene).
+pub fn run_with(only: Option<&str>, write: bool, all: bool) -> Result<bool> {
     let names: Vec<String> = match only {
         Some(name) => vec![name.into()],
         None => crate::case::names()?,
@@ -295,16 +336,28 @@ pub fn run(only: Option<&str>, write: bool) -> Result<bool> {
         }
         (name.clone(), found.map(|it| it.0).map_err(|why| format!("{why:#}")))
     };
-    let found: BTreeMap<String, Found> = std::thread::scope(|scope| {
-        let look = &look;
-        // A few at a time, because each of them takes a whole core.
-        let mut out = BTreeMap::new();
-        for some in names.chunks(3) {
-            let threads: Vec<_> = some.iter().map(|name| scope.spawn(move || look(name))).collect();
-            out.extend(threads.into_iter().map(|it| it.join().unwrap_or_else(|why| std::panic::resume_unwind(why))));
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(BTreeMap::new());
+    let workers = worker_count(names.len());
+    std::thread::scope(|scope| {
+        let (names, look, next, results) = (&names, &look, &next, &results);
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(move || {
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(name) = names.get(idx) else { break };
+                        let entry = look(name);
+                        results.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.0, entry.1);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap_or_else(|why| std::panic::resume_unwind(why));
         }
-        out
     });
+    let found = results.into_inner().unwrap_or_else(|e| e.into_inner());
     let path = path();
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let mut benchmarks: Benchmarks = serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
@@ -313,9 +366,8 @@ pub fn run(only: Option<&str>, write: bool) -> Result<bool> {
         std::fs::write(&path, serde_json::to_string_pretty(&benchmarks)? + "\n")?;
     }
     let rows = compare(&found, &benchmarks, only.is_none());
-    println!("{}", table(&rows));
+    println!("{}", report(&rows, names.len(), all || only.is_some()));
     let bad = rows.iter().filter(|it| !it.says.is_fine()).count();
-    println!("{}", if bad == 0 { "Nothing got worse.".to_owned() } else { format!("{bad} of {} lines are not as they should be.", rows.len()) });
     Ok(bad == 0)
 }
 
@@ -456,5 +508,21 @@ mod tests {
         let rows = compare(&all, &benchmarks, true);
         let says = |case: &str, number: &str| rows.iter().find(|it| it.case == case && it.number == number).unwrap().says.clone();
         assert_eq!((says("one", "pad_in"), says("one", "pad_off")), (Says::Fine, Says::Worse));
+    }
+
+    #[test]
+    fn concise_report_hides_ok_rows_and_keeps_notable_rows() {
+        let benchmarks = Benchmarks { about: String::new(), cases: BTreeMap::from([("one".to_owned(), written(&[("pad_off", 1.0), ("pad_in", 1.0)]))]) };
+        let ok_rows = compare(&BTreeMap::from([("one".to_owned(), found(&[("pad_off", 1.0), ("pad_in", 1.0)]))]), &benchmarks, true);
+        let brief = report(&ok_rows, 1, false);
+        assert_eq!(brief, "1 scene, 2 checks: nothing got worse.");
+        let full = report(&ok_rows, 1, true);
+        assert!(full.contains("pad_off") && full.contains("pad_in") && full.contains("nothing got worse."));
+
+        let bad_rows = compare(&BTreeMap::from([("one".to_owned(), found(&[("pad_off", 1.5), ("pad_in", 1.0)]))]), &benchmarks, true);
+        let concise_bad = report(&bad_rows, 1, false);
+        assert!(concise_bad.contains("pad_off") && concise_bad.contains("WORSE"));
+        assert!(!concise_bad.contains("pad_in"), "passing row should be omitted in concise output");
+        assert!(concise_bad.contains("1 of 2 checks across 1 scene"));
     }
 }

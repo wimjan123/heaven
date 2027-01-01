@@ -30,15 +30,21 @@ class VerifyGpuTriggerTest(unittest.TestCase):
         subprocess.run(["git", "update-ref", "refs/remotes/origin/master", "HEAD"], cwd=tmp, check=True)
         return tmp
 
-    def needs_gpu(self, repo: Path, *extra_args: str, no_card: bool = False) -> bool:
+    def needs_flag(self, repo: Path, flag: str, *extra_args: str, no_card: bool = False) -> bool:
         env = os.environ.copy()
         if no_card:
             env["HEAVEN_NO_CARD"] = "1"
         else:
             env.pop("HEAVEN_NO_CARD", None)
-        res = subprocess.run([str(repo / "tools/verify"), "--needs-gpu", *extra_args], cwd=repo, env=env, capture_output=True, text=True)
+        res = subprocess.run([str(repo / "tools/verify"), flag, *extra_args], cwd=repo, env=env, capture_output=True, text=True)
         self.assertIn(res.returncode, (0, 1), res.stderr)
         return res.returncode == 0
+
+    def needs_gpu(self, repo: Path, *extra_args: str, no_card: bool = False) -> bool:
+        return self.needs_flag(repo, "--needs-gpu", *extra_args, no_card=no_card)
+
+    def needs_handling(self, repo: Path, *extra_args: str) -> bool:
+        return self.needs_flag(repo, "--needs-handling", *extra_args)
 
     def test_triggers_gpu_for_transitive_gpu_crate_dependencies(self):
         for rel in [
@@ -65,10 +71,15 @@ class VerifyGpuTriggerTest(unittest.TestCase):
             "docs/architecture.md",
             "README.md",
             "AGENTS.md",
+            "CONTRIBUTING.md",
+            ".ignore",
+            ".config/nextest.toml",
+            "benchmarks/handling.json",
             "tools/check.py",
             "tests/test_architecture.py",
             "crates/heaven-game/src/lib.rs",
             "crates/heaven-play/src/lib.rs",
+            "crates/heaven-regie/src/lib.rs",
         ]:
             with self.subTest(path=rel):
                 repo = self.make_repo()
@@ -76,6 +87,53 @@ class VerifyGpuTriggerTest(unittest.TestCase):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("# changed\n")
                 self.assertFalse(self.needs_gpu(repo), f"expected GPU skip for {rel}")
+
+    def test_handling_gate_triggers_for_motion_and_bench_changes_only(self):
+        for rel in [
+            "crates/heaven-asset/src/prop.rs",
+            "crates/heaven-anim/src/handling.rs",
+            "crates/heaven-tumble/src/world.rs",
+            "crates/heaven-clip/src/scene.rs",
+            "crates/heaven-bench/src/gate.rs",
+            "benchmarks/handling.json",
+            "assets/grounds.json",
+            "Cargo.toml",
+        ]:
+            with self.subTest(trigger=rel):
+                repo = self.make_repo()
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# changed\n")
+                self.assertTrue(self.needs_handling(repo), f"expected handling gate for {rel}")
+        for rel in [
+            "docs/architecture.md",
+            "crates/heaven-regie/src/app.rs",
+            "crates/heaven-render/src/lib.rs",
+            "shaders/frame.slang",
+        ]:
+            with self.subTest(skip=rel):
+                repo = self.make_repo()
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# changed\n")
+                self.assertFalse(self.needs_handling(repo), f"expected handling gate skip for {rel}")
+
+    def test_scene_gpu_test_filter_covers_every_heaven_no_card_test_in_heaven_scene(self):
+        import re
+
+        root = VERIFY.parents[1]
+        verify_text = VERIFY.read_text()
+        found = set()
+        for rs in sorted((root / "crates/heaven-scene/src").rglob("*.rs")):
+            text = rs.read_text()
+            if "HEAVEN_NO_CARD" not in text:
+                continue
+            mod = rs.relative_to(root / "crates/heaven-scene/src").with_suffix("").as_posix().replace("/", "::")
+            for m in re.finditer(r"#\[test\]\s*fn\s+(\w+)\s*\([^)]*\)\s*\{([^}]*HEAVEN_NO_CARD)", text, re.S):
+                found.add(f"{mod}::tests::{m.group(1)}")
+        self.assertTrue(found, "expected at least one GPU test in crates/heaven-scene/src")
+        for test_name in sorted(found):
+            self.assertIn(test_name, verify_text, f"Add {test_name} to SCENE_GPU_TESTS in tools/verify")
 
     def test_respects_no_card_and_explicit_flags(self):
         repo = self.make_repo()

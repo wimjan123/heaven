@@ -28,7 +28,7 @@ tools/verify
 
 The quick checks cover architecture, documentation, Python tools and Rust formatting. NumPy enables the balance and motion capture tests. Video tests also use FFmpeg and ffprobe. See [focused checks by area](docs/architecture.md#focused-checks) for shorter feedback loops.
 
-`tools/verify` adds Clippy and CPU tests. It includes GPU tests for changes to the renderer or its dependencies, scenes, benchmarks, assets and shaders. It also runs them when there are no changes or no merge base with `origin/master`. Use `tools/verify --needs-gpu` to see the decision, `--full` to include GPU tests explicitly, or `--cpu` on a headless machine.
+`tools/verify` adds Clippy and CPU tests. It automatically runs the handling benchmark gate for motion/handling/benchmark changes and GPU tests for changes to the renderer or its dependencies, scenes, assets and shaders (or when there are no changes or no merge base with `origin/master`). Use `--needs-gpu` / `--needs-handling` to inspect decisions, `--full` to force both, `--handling` or `--gpu` for one suite, or `--cpu` on a headless machine.
 
 Inspect a motion clip or `Score` JSON offline from three camera angles with live CoM, ZMP, and ghost-force telemetry:
 

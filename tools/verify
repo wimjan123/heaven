@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Unified, fast verification for Heaven Engine.
 #
-#   tools/verify          structural checks, clippy, CPU tests, plus GPU tests whenever any GPU-reachable crate/asset/shader changed
-#   tools/verify --full   always include GPU tests (heaven-gpu, heaven-render, heaven-scene, heaven-bench picture)
-#   tools/verify --cpu    skip GPU tests explicitly
-#   tools/verify --gpu    run GPU tests only
-#   tools/verify --needs-gpu  print yes/no (exit 0/1) for whether auto mode would run GPU tests
+#   tools/verify                structural checks, clippy, CPU tests, plus handling gate and GPU tests whenever relevant files changed
+#   tools/verify --full         always include handling gate and GPU tests
+#   tools/verify --cpu          skip GPU tests explicitly (still runs auto handling gate)
+#   tools/verify --gpu          run GPU tests only
+#   tools/verify --handling     run the handling benchmark gate only
+#   tools/verify --verbose      stream full passing output for GPU test binaries
+#   tools/verify --needs-gpu       print yes/no (exit 0/1) for whether auto mode would run GPU tests
+#   tools/verify --needs-handling  print yes/no (exit 0/1) for whether auto mode would run the handling gate
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,28 +21,29 @@ mkdir -p "$__GL_SHADER_DISK_CACHE_PATH"
 
 mode="auto"
 needs_gpu_only=0
+needs_handling_only=0
+verbose=0
 for arg in "$@"; do
     case "$arg" in
         --full) mode="full" ;;
         --cpu) mode="cpu" ;;
         --gpu) mode="gpu" ;;
+        --handling) mode="handling" ;;
+        --verbose) verbose=1 ;;
         --needs-gpu) needs_gpu_only=1 ;;
-        -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+        --needs-handling) needs_handling_only=1 ;;
+        -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
         *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
 done
 
-wants_gpu() {
-    [[ -z "${HEAVEN_NO_CARD:-}" ]] || return 1
-    case "$mode" in
-        full|gpu) return 0 ;;
-        cpu) return 1 ;;
-    esac
-    local base changed file
+changed_files() {
+    local base
     base="$(git merge-base origin/master HEAD 2>/dev/null || true)"
     if [[ -z "$base" ]]; then
-        return 0
+        return 1
     fi
+    local changed
     changed="$({
         git diff --no-renames --name-only "$base" 2>/dev/null || true
         git diff --no-renames --name-only --cached 2>/dev/null || true
@@ -47,6 +51,20 @@ wants_gpu() {
         git ls-files --others --exclude-standard 2>/dev/null || true
     } | sed '/^$/d' | sort -u)"
     if [[ -z "$changed" ]]; then
+        return 1
+    fi
+    printf '%s\n' "$changed"
+    return 0
+}
+
+wants_gpu() {
+    [[ -z "${HEAVEN_NO_CARD:-}" ]] || return 1
+    case "$mode" in
+        full|gpu) return 0 ;;
+        cpu|handling) return 1 ;;
+    esac
+    local changed file
+    if ! changed="$(changed_files)"; then
         return 0
     fi
     # Safe-by-default: skip GPU tests only when every changed file is strictly outside
@@ -56,7 +74,24 @@ wants_gpu() {
         if [[ "$file" == "tools/verify" ]]; then
             return 0
         fi
-        if [[ ! "$file" =~ ^(docs/|tests/|\.github/|README\.md$|AGENTS\.md$|tools/|crates/heaven-(game|play|regie)/) ]]; then
+        if [[ ! "$file" =~ ^(docs/|tests/|\.github/|tools/|crates/heaven-(game|play|regie)/|benchmarks/handling\.json$|\.config/nextest\.toml$|README\.md$|AGENTS\.md$|CONTRIBUTING\.md$|SECURITY\.md$|LICENSE$|NOTICE$|\.gitignore$|\.ignore$|\.editorconfig$|rustfmt\.toml$) ]]; then
+            return 0
+        fi
+    done <<< "$changed"
+    return 1
+}
+
+wants_handling() {
+    case "$mode" in
+        full|handling) return 0 ;;
+        gpu) return 1 ;;
+    esac
+    local changed file
+    if ! changed="$(changed_files)"; then
+        return 0
+    fi
+    while IFS= read -r file; do
+        if [[ "$file" =~ ^(crates/heaven-(asset|anim|tumble|clip|bench)/|benchmarks/handling\.json$|assets/grounds\.json$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|tools/verify$) ]]; then
             return 0
         fi
     done <<< "$changed"
@@ -73,6 +108,16 @@ if [[ "$needs_gpu_only" == "1" ]]; then
     fi
 fi
 
+if [[ "$needs_handling_only" == "1" ]]; then
+    if wants_handling; then
+        echo "yes"
+        exit 0
+    else
+        echo "no"
+        exit 1
+    fi
+fi
+
 target="${CARGO_TARGET_DIR:-$root/target}"
 [[ ! -x "$root/tools/warm-target" ]] || "$root/tools/warm-target" seed "$target" || true
 
@@ -81,7 +126,12 @@ if wants_gpu; then
     run_gpu=1
 fi
 
-if [[ "$mode" != "gpu" ]]; then
+run_handling=0
+if wants_handling; then
+    run_handling=1
+fi
+
+if [[ "$mode" != "gpu" && "$mode" != "handling" ]]; then
     python3 tools/check.py --clippy
     echo "==> CPU unit and integration tests"
     if command -v cargo-nextest >/dev/null 2>&1; then
@@ -100,12 +150,29 @@ if [[ "$mode" != "gpu" ]]; then
     fi
 fi
 
+if [[ "$run_handling" == "1" ]]; then
+    echo "==> Handling benchmark gate"
+    if [[ "$mode" != "handling" && -x "$target/debug/heaven-bench" ]]; then
+        "$target/debug/heaven-bench" gate
+    else
+        cargo run -q -p heaven-bench -- gate
+    fi
+fi
+
 if [[ "$run_gpu" == "1" ]]; then
     echo "==> GPU unit and integration tests (in-process per binary with shared Gpu/Renderer)"
     # Build once under the unified --workspace feature set so Cargo never recompiles between crates,
     # then run each GPU test binary in-process (--test-threads=1) so static GPU/Renderer state stays warm.
-    python3 - <<'PY'
-import json, subprocess, sys
+    HEAVEN_VERIFY_VERBOSE="$verbose" python3 - <<'PY'
+import json, os, subprocess, sys, time
+
+# GPU-only unit test filter for heaven-scene (its remaining unit tests already run in the CPU suite).
+# Kept in sync with HEAVEN_NO_CARD guards in crates/heaven-scene/src/ by tools/test_verify.py.
+SCENE_GPU_TESTS = [
+    "library::tests::what_is_packed_side_by_side_arrives_as_one_by_one",
+]
+
+verbose = os.environ.get("HEAVEN_VERIFY_VERBOSE") == "1"
 
 build = subprocess.run(
     ["cargo", "test", "--workspace", "--lib", "--tests", "--no-run", "--message-format=json"],
@@ -131,22 +198,36 @@ for line in build.stdout.splitlines():
         return f"/{p}#" in pkg or f"/{p}@" in pkg or f" {p} " in pkg
     if is_pkg("heaven-gpu") or is_pkg("heaven-render"):
         kind_tag = "lib" if "lib" in kinds else "test"
-        bins.append((f"{name} ({kind_tag})", exe))
+        bins.append((f"{name} ({kind_tag})", exe, ["--test-threads=1"]))
     elif is_pkg("heaven-scene") and "lib" in kinds:
-        bins.append(("heaven-scene (lib)", exe))
+        bins.append(("heaven-scene (lib gpu)", exe, [*SCENE_GPU_TESTS, "--exact", "--test-threads=1"]))
     elif is_pkg("heaven-bench") and "test" in kinds and name == "picture":
-        bins.append((f"heaven-bench::{name}", exe))
+        bins.append((f"heaven-bench::{name}", exe, ["--test-threads=1"]))
 
 if not bins:
     sys.exit("No GPU test binaries found in workspace build output")
 
-for label, exe in sorted(bins):
-    print(f"==> gpu test: {label}", flush=True)
-    res = subprocess.run([exe, "--test-threads=1"])
+t_all = time.monotonic()
+for label, exe, args in sorted(bins):
+    t0 = time.monotonic()
+    if verbose:
+        print(f"==> gpu test: {label}", flush=True)
+        res = subprocess.run([exe, *args])
+        if res.returncode != 0:
+            sys.exit(res.returncode)
+        continue
+    res = subprocess.run([exe, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    dt = time.monotonic() - t0
     if res.returncode != 0:
+        print(f"FAIL {label} ({dt:.2f}s)\n{res.stdout}", end="", flush=True)
         sys.exit(res.returncode)
+    summary = next((l.strip() for l in reversed(res.stdout.splitlines()) if l.startswith("test result:")), "ok")
+    print(f"  ok   {label:30s} {summary} ({dt:.2f}s)", flush=True)
+
+if not verbose:
+    print(f"==> GPU tests passed ({len(bins)} binaries in {time.monotonic() - t_all:.1f}s)", flush=True)
 PY
-else
+elif [[ "$mode" != "handling" ]]; then
     echo "==> GPU integration tests skipped (no GPU/render/shader changes; pass --full to force)"
 fi
 

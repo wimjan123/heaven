@@ -27,11 +27,11 @@ People are drawn out of the same bones and radii that the numbers use, so the sk
 ## Gate
 
 ```bash
-cargo run -p heaven-bench -- gate            # or: python3 tools/check.py --handling
+cargo run -p heaven-bench -- gate            # or: tools/verify --handling (pass --all for every ok row)
 cargo run -p heaven-bench -- gate --write
 ```
 
-With `--case <name>` it also says first what is wrong, with who, when and how much.
+With `--case <name>` it prints every row for that scene and says first what is wrong, with who, when and how much. Without `--case`, `gate` prints only failing, improved, or known rows plus a summary line (pass `--all` for the full table).
 
 It works out every scene, measures it and holds it against [benchmarks/handling.json](../benchmarks/handling.json). It needs no card. It fails when
 

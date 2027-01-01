@@ -7,8 +7,22 @@ slow-timeout = { period = "30s", terminate-after = 20 }
 # The longest ones first, or the last of them runs alone at the end.
 [[profile.default.overrides]]
 filter = """
-package(heaven-clip) & binary(play) & (test(=a_small_change_of_the_box_keeps_the_same_smooth_turn) | test(/^a_hand_lifts_puts_back_and_takes_again_/) | test(/^either_pair_of_pads_can_take_the_rod_from_the_lips_twice_/))
+package(heaven-clip) & binary(play) & (
+    test(=a_small_change_of_the_box_keeps_the_same_smooth_turn)
+    | test(=the_same_seven_scenes_work_at_film_and_display_rates)
+    | test(=prints::a_step_reaches_the_box_that_landed_in_a_print)
+    | test(=either_hand_and_either_person_can_take_the_rod)
+    | test(=the_reach_follows_the_box_at_a_different_distance_or_angle)
+    | test(=a_missed_hand_is_named_and_measured)
+    | test(/^a_hand_lifts_puts_back_and_takes_again_/)
+    | test(/^either_pair_of_pads_can_take_the_rod_from_the_lips_twice_/)
+)
 | package(heaven-clip) & (binary(palms) | binary(holds))
+| package(heaven-bench) & test(=figure::tests::no_point_is_left_behind_when_she_moves)
+| package(heaven-anim) & binary(sink) & test(=each_sole_and_its_print_agree_while_standing_and_walking)
+| package(heaven-anim) & binary(muscle) & test(=she_stays_a_body_whatever_the_game_says)
+| package(heaven-anim) & binary(bed) & test(=the_same_motion_gives_the_same_depth_and_spray_at_any_rate)
+| package(heaven-regie) & test(=mocap::tests::a_camera_that_is_early_late_or_gone_never_holds_anything_up)
 """
 priority = 50
 

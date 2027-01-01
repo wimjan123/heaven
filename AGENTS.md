@@ -32,7 +32,7 @@ Run before committing or opening a PR:
 tools/verify
 ```
 
-`tools/verify` seeds `target/`, runs `tools/check.py --clippy`, runs all workspace CPU tests (via `cargo-nextest` when installed), and automatically runs the Vulkan GPU suites (`heaven-gpu`, `heaven-render`, `heaven-scene`, `heaven-bench::picture`) unless every changed file is strictly under `docs/`, `tests/`, `.github/`, `README.md`, `AGENTS.md`, `tools/` (except `tools/verify`), or `crates/heaven-{game,play,regie}/`. Pass `--full` to force GPU suites, `--gpu` for GPU only, or `--cpu` on machines without a Vulkan 1.3 ray-query GPU. When changing handling, motion, or benchmarks, also run `cargo run -q -p heaven-bench -- gate` (required in CI).
+`tools/verify` seeds `target/`, runs `tools/check.py --clippy`, runs all workspace CPU tests (`cargo-nextest`), and automatically runs the handling benchmark gate (`heaven-bench gate`) and Vulkan GPU suites (`heaven-gpu`, `heaven-render`, `heaven-scene` GPU test, `heaven-bench::picture`) whenever relevant files changed. Pass `--full` to force both, `--gpu` or `--handling` for one suite, `--verbose` for full GPU test logs, or `--cpu` without a Vulkan 1.3 ray-query GPU.
 
 ## Merge rule
 
