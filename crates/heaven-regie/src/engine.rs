@@ -349,6 +349,80 @@ impl Drop for GpuBackend {
     }
 }
 
+/// RAII handle for an in-flight `prepare_scene` child process and its temporary stderr log file.
+/// Ensures the child is terminated and the temporary log is removed on every exit path.
+struct PrepChild {
+    child: std::process::Child,
+    log_path: PathBuf,
+    program: String,
+    reaped: bool,
+}
+
+enum PrepOutcome {
+    Ready,
+    Failed(String),
+    Cancelled { quit: bool },
+}
+
+impl PrepChild {
+    fn spawn(program: &str, args: &[String], scene: &str, root: &Path, generation: u64) -> std::result::Result<Self, String> {
+        let log_path = std::env::temp_dir().join(format!("heaven-regie-prepare-{}-{generation}.log", std::process::id()));
+        let stderr_cfg = match std::fs::File::create(&log_path) {
+            Ok(file) => std::process::Stdio::from(file),
+            Err(_) => std::process::Stdio::null(),
+        };
+        match std::process::Command::new(program).args(args).arg(scene).current_dir(root).stdout(std::process::Stdio::null()).stderr(stderr_cfg).spawn() {
+            Ok(child) => Ok(Self { child, log_path, program: program.to_owned(), reaped: false }),
+            Err(why) => {
+                let _ = std::fs::remove_file(&log_path);
+                Err(format!("Kan {program} niet starten: {why}"))
+            }
+        }
+    }
+
+    fn wait_for(mut self, scene: &str, shared: &SharedWorker) -> PrepOutcome {
+        let _s_prep = trace::span_detail("worker", "worker.prepare_scene_wait", || scene.to_owned());
+        let mut polls = 0u32;
+        loop {
+            let (quit, superseded) = shared.mailbox.lock().map_or((true, false), |b| (b.quit, b.open.is_some()));
+            if quit || superseded {
+                return PrepOutcome::Cancelled { quit };
+            }
+            match self.child.try_wait() {
+                Ok(Some(status)) if status.success() => {
+                    self.reaped = true;
+                    return PrepOutcome::Ready;
+                }
+                Ok(Some(status)) => {
+                    self.reaped = true;
+                    let raw = std::fs::read_to_string(&self.log_path).unwrap_or_default();
+                    let stderr = raw.trim();
+                    let message = if stderr.is_empty() { format!("Voorbereiden van {scene} mislukt (exit {status}).") } else { stderr.to_string() };
+                    return PrepOutcome::Failed(message);
+                }
+                Ok(None) => {
+                    polls += 1;
+                    let ms = if polls < 25 { 2 } else { 10 };
+                    thread::sleep(std::time::Duration::from_millis(ms));
+                }
+                Err(why) => {
+                    return PrepOutcome::Failed(format!("Wachten op {} mislukt: {why}", self.program));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PrepChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let _ = std::fs::remove_file(&self.log_path);
+    }
+}
+
 fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, shared: Arc<SharedWorker>) {
     let mut session: Option<Session> = None;
     let mut atlas: Option<Atlas> = None;
@@ -392,83 +466,32 @@ fn worker_main(host: Host, surface: NativeSurface, prepare_scene: Vec<String>, s
             summary = None;
             // Start prepare_scene immediately as an asynchronous OS child process so Vulkan/Session/DLSS
             // initialization runs concurrently while prepare_scene checks or updates scene inputs.
-            let mut prep_child: Option<(std::process::Child, std::path::PathBuf, String)> = None;
+            let mut prep_child: Option<PrepChild> = None;
             if let Some((program, args)) = prepare_scene.split_first() {
                 shared.push_event(RenderEvent::Progress { generation, text: "De bewegingen en de tijdlijn voorbereiden…".into() });
-                let log_path = std::env::temp_dir().join(format!("heaven-regie-prepare-{}-{generation}.log", std::process::id()));
-                let stderr_cfg = match std::fs::File::create(&log_path) {
-                    Ok(file) => std::process::Stdio::from(file),
-                    Err(_) => std::process::Stdio::null(),
-                };
-                match std::process::Command::new(program)
-                    .args(args)
-                    .arg(&scene)
-                    .current_dir(&host.root)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(stderr_cfg)
-                    .spawn()
-                {
-                    Ok(child) => prep_child = Some((child, log_path, program.clone())),
-                    Err(why) => {
-                        let _ = std::fs::remove_file(&log_path);
-                        shared.push_event(RenderEvent::Failed { generation, message: format!("Kan {program} niet starten: {why}") });
+                match PrepChild::spawn(program, args, &scene, &host.root, generation) {
+                    Ok(child) => prep_child = Some(child),
+                    Err(message) => {
+                        shared.push_event(RenderEvent::Failed { generation, message });
                         continue;
                     }
                 }
             }
-            if session.is_none() || atlas.is_none() {
-                let init_res = ensure_session_and_atlas(&host, &mut session, &mut atlas);
-                if let Err(why) = init_res {
-                    if let Some((mut child, log_path, _)) = prep_child.take() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = std::fs::remove_file(&log_path);
-                    }
-                    shared.push_event(RenderEvent::Failed { generation, message: format!("{why:#}") });
-                    continue;
-                }
+            if (session.is_none() || atlas.is_none())
+                && let Err(why) = ensure_session_and_atlas(&host, &mut session, &mut atlas)
+            {
+                shared.push_event(RenderEvent::Failed { generation, message: format!("{why:#}") });
+                continue;
             }
-            if let Some((mut child, log_path, program)) = prep_child.take() {
-                let _s_prep = trace::span_detail("worker", "worker.prepare_scene_wait", || scene.clone());
-                let mut prepared_ok = false;
-                let mut polls = 0u32;
-                loop {
-                    let (quit, superseded) = shared.mailbox.lock().map_or((true, false), |b| (b.quit, b.open.is_some()));
-                    if quit || superseded {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = std::fs::remove_file(&log_path);
-                        if quit {
-                            return;
-                        }
-                        break;
+            if let Some(child) = prep_child.take() {
+                match child.wait_for(&scene, &shared) {
+                    PrepOutcome::Ready => {}
+                    PrepOutcome::Failed(message) => {
+                        shared.push_event(RenderEvent::Failed { generation, message });
+                        continue;
                     }
-                    match child.try_wait() {
-                        Ok(Some(status)) if status.success() => {
-                            prepared_ok = true;
-                            break;
-                        }
-                        Ok(Some(status)) => {
-                            let raw = std::fs::read_to_string(&log_path).unwrap_or_default();
-                            let stderr = raw.trim();
-                            let message = if stderr.is_empty() { format!("Voorbereiden van {scene} mislukt (exit {status}).") } else { stderr.to_string() };
-                            shared.push_event(RenderEvent::Failed { generation, message });
-                            break;
-                        }
-                        Ok(None) => {
-                            polls += 1;
-                            let ms = if polls < 25 { 2 } else { 10 };
-                            thread::sleep(std::time::Duration::from_millis(ms));
-                        }
-                        Err(why) => {
-                            shared.push_event(RenderEvent::Failed { generation, message: format!("Wachten op {program} mislukt: {why}") });
-                            break;
-                        }
-                    }
-                }
-                let _ = std::fs::remove_file(&log_path);
-                if !prepared_ok {
-                    continue;
+                    PrepOutcome::Cancelled { quit: true } => return,
+                    PrepOutcome::Cancelled { quit: false } => continue,
                 }
             }
             shared.push_event(RenderEvent::Progress { generation, text: "Scène en geluid laden. De eerste keer kan dit enkele minuten duren.".into() });
