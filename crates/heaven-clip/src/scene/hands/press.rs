@@ -236,7 +236,7 @@ pub(super) fn boundaries(s: &Script, m: &Motion, tip: Reach, person: &mut Acted)
             (1. - fraction * (1. - u), pp)
         });
         let mut end = goal.clone();
-        let mut sample = goal.clone();
+        let mut sample = goal;
         let mut cost = |boundary: &mut Pose| {
             boundary.place(&h.skeleton, &mut end);
             let Some(d) = heaven_anim::anatomy::finger(h, &end, side, f) else {

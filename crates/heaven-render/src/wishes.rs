@@ -5,7 +5,7 @@ use anyhow::Result;
 use heaven_gpu::{Buffer, Cmd, Gpu, Reach};
 
 /// As many textures as the table of the card has room for.
-pub(crate) const TEXTURES: usize = 8192;
+const TEXTURES: usize = 8192;
 /// Blocks behind these always count as seen.
 pub(crate) const BLOCKS: usize = 1 << 15;
 

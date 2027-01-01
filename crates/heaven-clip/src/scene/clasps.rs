@@ -82,7 +82,6 @@ impl Meets {
     }
 
     /// `much` of it, and drawn `along` by so many metres in the world.
-    #[allow(clippy::too_many_arguments)]
     fn put(&self, h: &Human, limits: &anatomy::Limits, side: usize, pose: &mut Pose, far: f32, much: f32, along: Vec3) {
         let limb = h.arm[side];
         let mut full = pose.clone();

@@ -764,7 +764,6 @@ impl Beds {
     }
 
     /// Pick how fine every patch is, and put them all in the picture. `patient` does everything at once, however long that takes.
-    #[allow(clippy::too_many_arguments)]
     pub fn stand(
         &mut self,
         cmd: &mut Cmd,
@@ -804,7 +803,6 @@ impl Beds {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn stand_one(
         &mut self,
         cmd: &mut Cmd,

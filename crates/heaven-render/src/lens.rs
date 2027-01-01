@@ -80,7 +80,6 @@ impl Pictures {
     }
 
     /// Returns the number of the picture as the lens sees it, which is `from` when all of it is sharp.
-    #[allow(clippy::too_many_arguments)]
     pub fn run(&mut self, cmd: &mut Cmd, passes: &[Arc<Compute>; 5], lens: Lens, width: f32, from: u32, far: u32, motion: u32, cut: bool) -> u32 {
         let [w, h] = [self.half.width(), self.half.height()];
         let long = SENSOR / 2.0 / (width / 2.0).tan();

@@ -187,7 +187,7 @@ impl Course {
         ensure!(!self.legs.is_empty(), "a course without legs");
         let (mut at, mut speed, mut faces) = (Vec2::ZERO, Vec2::ZERO, 0.0f32);
         let skeleton = walker.moves().human.skeleton.clone();
-        let mut out = Take::new(skeleton.clone(), fps, Vec::new());
+        let mut out = Take::new(skeleton, fps, Vec::new());
         let mut gaze: Vec<[f32; 8]> = Vec::new();
         let mut melt = Melt::default();
         let grips = if self.legs.iter().any(|leg| !leg.reaches.is_empty()) { Grips::open(data)? } else { Grips::default() };

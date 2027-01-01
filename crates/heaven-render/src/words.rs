@@ -622,7 +622,6 @@ impl Writer {
         Ok(mark)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn text(&mut self, cmd: &mut Cmd, text: &str, font: FontId, em: f32, at: Vec2, apart: f32, shadow: bool, ink: Ink, stand: Stand) -> Result<()> {
         // Rasterize the same glyph phase throughout a translation. Switching phase at integer
         // origins makes every letter jump between a filtered outline and a new rasterization.

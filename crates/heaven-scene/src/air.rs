@@ -310,7 +310,6 @@ impl Kind {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn smoke(&self, id: u64, at: Vec3, way: Vec3, much: f32, size: f32, wind: Wind, seconds: f64, ages: [f32; 2]) -> Smoke {
         let seed = (id % 977) as f32 * 0.137;
         let mut balls = self.balls(at, way, much, size, wind, seconds, ages, seed);
