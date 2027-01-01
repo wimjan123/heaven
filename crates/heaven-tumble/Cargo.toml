@@ -15,8 +15,5 @@ rayon.workspace = true
 # The same numbers on every computer, also between Linux and Windows. No other crate may use it: see tests/test_architecture.py.
 rapier3d = { version = "0.36.1", default-features = false, features = ["dim3", "f32", "std", "enhanced-determinism"] }
 
-[dev-dependencies]
-serde_json.workspace = true
-
 [lints]
 workspace = true

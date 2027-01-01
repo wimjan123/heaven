@@ -16,10 +16,10 @@ glam.workspace = true
 memmap2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-cpal = "0.18"
+cpal.workspace = true
 # The clock of this computer, for when somebody saved a game.
-jiff = "1"
-png = "0.18"
+jiff.workspace = true
+png.workspace = true
 
 [dev-dependencies]
 heaven-anim.workspace = true

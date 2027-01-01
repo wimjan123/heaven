@@ -42,7 +42,7 @@ impl FixSource {
     }
 }
 
-/// Local review state stored per fix ID in `Saved/Regie/seen_fixes.json`.
+/// Local review state stored per fix ID in `Saved/Regie/.seen_fixes.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FixStatus {

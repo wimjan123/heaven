@@ -526,16 +526,11 @@ fn load_prints_cache(path: &Path, expected_kinds: usize) -> Option<CachedKinds> 
 }
 
 impl Prints {
-    /// `people` has how each of the cast is built and how far what she stands on is under her bare soles. `lies` is how the place of the plan
-    /// lies in this one, for a place that a scene goes on to. `brought` is hidden again afterwards.
-    #[allow(dead_code)]
-    pub fn new(gives: &[Gives], plan: &Plan, ground: &mut Ground, brought: &[Brought], lies: Option<&Stands>, people: &[Option<(Built, f32)>]) -> Result<Self> {
-        Self::build(gives, plan, GroundArg::Mut(ground), brought, lies, None, || people.iter().collect())
-    }
-
-    /// Same as [`Self::new`] with a content-hashed disk cache under `heaven_asset::home()/cache/prints`
+    /// Builds prints with a content-hashed disk cache under `heaven_asset::home()/cache/prints`
     /// and lazy `Built` construction so cache hits skip both skeleton building and solid raycasting.
-    /// `build_people` returns `(people, cacheable)`; persistence is suppressed when `cacheable` is `false`.
+    /// `build_people` returns `(people, cacheable)` where each entry has how that character is built and how far
+    /// what she stands on is under her bare soles; persistence is suppressed when `cacheable` is `false`.
+    /// `lies` is how the place of the plan lies in this one, for a place that a scene goes on to. `brought` is hidden again afterwards.
     pub fn open_cached(
         gives: &[Gives],
         plan: &Plan,

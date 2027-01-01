@@ -75,6 +75,33 @@ class DocsTests(unittest.TestCase):
                 missing.append(str(example.relative_to(ROOT)))
         self.assertEqual(missing, [], "Document every tool script and crate example in docs/ or README.md:\n" + "\n".join(missing))
 
+    def test_scenes_doc_lists_every_benchmark_scene(self):
+        doc = (ROOT / "docs/scenes.md").read_text()
+        missing = [p.stem for p in sorted((ROOT / "crates/heaven-bench/scenes").glob("*.json")) if f"`{p.stem}`" not in doc]
+        self.assertEqual(missing, [], "Document every benchmark scene in docs/scenes.md:\n" + "\n".join(missing))
+
+    def test_architecture_doc_unsafe_policy_matches_guardrail(self):
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import test_architecture  # noqa: E402
+
+        doc = (ROOT / "docs/architecture.md").read_text()
+        pure = set(test_architecture.PURE_CRATES)
+        seen_crates = set()
+        mismatches = []
+        for line in doc.splitlines():
+            m = re.match(r"^\|\s*`(heaven-[a-z]+)`\s*\|.*\|\s*([^|]+?)\s*\|$", line)
+            if not m:
+                continue
+            crate, policy = m.group(1), m.group(2)
+            seen_crates.add(crate)
+            doc_forbids = "#![forbid(unsafe_code)]" in policy
+            if doc_forbids != (crate in pure):
+                mismatches.append(f"{crate}: docs={policy!r}, PURE_CRATES={crate in pure}")
+        self.assertEqual(seen_crates, set(test_architecture.ALLOWED_CRATE_DEPS), "docs/architecture.md unsafe policy table must cover every workspace crate")
+        self.assertEqual(mismatches, [], "docs/architecture.md unsafe policy drifted from tests/test_architecture.py:\n" + "\n".join(mismatches))
+
 
 if __name__ == "__main__":
     unittest.main()

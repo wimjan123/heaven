@@ -1,0 +1,6 @@
+# Exclude lockfiles, legal boilerplate, and SVG assets from ripgrep/fd code searches.
+# Git still tracks these files; pass --no-ignore to search them explicitly.
+/Cargo.lock
+/LICENSE
+/NOTICE
+/assets/icon.svg

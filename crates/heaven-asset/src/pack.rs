@@ -80,7 +80,7 @@ impl Texels {
     }
 }
 
-/// How a surface looks. `kind` picks the function in shaders/surface.slang, and that function names what it reads.
+/// How a surface looks. `kind` selects `shaders/looks/<kind>.slang` (compiled via generated `kinds.slang`), which defines the fields it reads.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Material {

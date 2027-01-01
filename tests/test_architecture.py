@@ -27,7 +27,7 @@ ALLOWED_CRATE_DEPS = {
     # Interactive scene direction desktop app built on Rune. A tool: nothing may depend on it.
     "heaven-regie": {"heaven-asset", "heaven-clip", "heaven-game", "heaven-gpu", "heaven-play", "heaven-render", "heaven-scene"},
     # A tool for whoever works on the engine. It may see everything, and nothing may see it.
-    "heaven-bench": {"heaven-asset", "heaven-anim", "heaven-bake", "heaven-clip", "heaven-gpu", "heaven-render", "heaven-tumble"},
+    "heaven-bench": {"heaven-asset", "heaven-anim", "heaven-clip", "heaven-gpu", "heaven-render"},
 }
 
 # Only one crate knows the physics library, so another one would only change that crate.

@@ -864,15 +864,12 @@ name = "heaven-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytemuck",
  "glam 0.34.4",
  "heaven-anim",
  "heaven-asset",
- "heaven-bake",
  "heaven-clip",
  "heaven-gpu",
  "heaven-render",
- "heaven-tumble",
  "serde",
  "serde_json",
 ]
@@ -1012,7 +1009,6 @@ dependencies = [
  "heaven-asset",
  "rapier3d",
  "rayon",
- "serde_json",
 ]
 
 [[package]]
