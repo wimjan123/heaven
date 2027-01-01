@@ -45,8 +45,8 @@ fn run(args: Vec<String>) -> Result<bool> {
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--case" => name = Some(next::<String>(&mut args, &flag)?),
-            "--write" => write = true,
-            "--all" => all = true,
+            "--write" if what.as_deref() == Some("gate") => write = true,
+            "--all" if what.as_deref() == Some("gate") => all = true,
             _ if what.as_deref() != Some("show") => bail!("{flag} is nothing that this knows\n{HELP}"),
             "--played" => file = Some(next::<PathBuf>(&mut args, &flag)?),
             "--out" => wanted.out = next(&mut args, &flag)?,
@@ -77,6 +77,19 @@ fn run(args: Vec<String>) -> Result<bool> {
         _ => {
             println!("{HELP}");
             Ok(what.is_none())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_only_flags_are_rejected_by_show() {
+        for flag in ["--all", "--write"] {
+            let err = run(vec!["show".into(), flag.into()]).unwrap_err().to_string();
+            assert!(err.contains(flag), "expected {flag} in error: {err}");
         }
     }
 }

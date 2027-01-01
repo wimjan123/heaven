@@ -27,7 +27,8 @@ People are drawn out of the same bones and radii that the numbers use, so the sk
 ## Gate
 
 ```bash
-cargo run -p heaven-bench -- gate            # or: tools/verify --handling (pass --all for every ok row)
+cargo run -p heaven-bench -- gate            # pass --all for every ok row
+tools/verify --handling                      # runs the same gate
 cargo run -p heaven-bench -- gate --write
 ```
 

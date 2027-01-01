@@ -88,15 +88,18 @@ class DocsTests(unittest.TestCase):
 
         doc = (ROOT / "docs/architecture.md").read_text()
         pure = set(test_architecture.PURE_CRATES)
+        seen_crates = set()
         mismatches = []
         for line in doc.splitlines():
             m = re.match(r"^\|\s*`(heaven-[a-z]+)`\s*\|.*\|\s*([^|]+?)\s*\|$", line)
             if not m:
                 continue
             crate, policy = m.group(1), m.group(2)
+            seen_crates.add(crate)
             doc_forbids = "#![forbid(unsafe_code)]" in policy
             if doc_forbids != (crate in pure):
                 mismatches.append(f"{crate}: docs={policy!r}, PURE_CRATES={crate in pure}")
+        self.assertEqual(seen_crates, set(test_architecture.ALLOWED_CRATE_DEPS), "docs/architecture.md unsafe policy table must cover every workspace crate")
         self.assertEqual(mismatches, [], "docs/architecture.md unsafe policy drifted from tests/test_architecture.py:\n" + "\n".join(mismatches))
 
 
